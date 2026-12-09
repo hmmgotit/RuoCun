@@ -8,7 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Container, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -81,11 +81,11 @@ class ToolRegistry:
     def countMcpTools(self) -> int:
         return self.countByPrefix("mcp__")
 
-    def searchAndActivateMcp(self, query: str) -> str:
+    def searchAndActivateMcp(self, query: str, *, denied: Container[str] = ()) -> str:
         q = query.strip().lower()
         if not q:
             return "请提供搜索关键词。"
-        hits = [tool for tool in self._tools.values() if tool.name.startswith("mcp__")
+        hits = [tool for tool in self._tools.values() if tool.name not in denied and tool.name.startswith("mcp__")
                 and (q in tool.name.lower() or q in tool.description.lower())]
         if not hits:
             return f"没有 MCP 工具匹配「{query}」。"
@@ -96,6 +96,14 @@ class ToolRegistry:
     def isMcpVisible(self, name: str) -> bool:
         return not name.startswith("mcp__") or name in self._activated_mcp
 
+    def searchTools(self, query: str, lang: str | None, denied: Container[str]) -> str:
+        deferred = self.searchAndActivateDeferred(query, lang, denied=denied)
+        if not self.countMcpTools():
+            return deferred
+        external = self.searchAndActivateMcp(query, denied=denied)
+        hits = [value for value in (deferred, external) if not value.startswith("没有")]
+        return "\n\n".join(hits) if hits else external
+
     def restoreMcpVisibility(self, names: Sequence[str]) -> None:
         self._activated_mcp.update(name for name in names if name.startswith("mcp__") and name in self._tools)
 
@@ -104,7 +112,7 @@ class ToolRegistry:
         hideUnactivatedDeferred: bool = False,
     ) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
-        for tool in self._tools.values():
+        for tool in tuple(self._tools.values()):
             if predicate is not None and not predicate(tool):
                 continue
             deferred = tool.shouldDefer and tool.name not in self._activated_deferred
@@ -126,13 +134,13 @@ class ToolRegistry:
         self._activated_deferred.update(name for name in names
                                         if (tool := self.get(name)) is not None and tool.shouldDefer)
 
-    def searchAndActivateDeferred(self, query: str, lang: str | None = None) -> str:
+    def searchAndActivateDeferred(self, query: str, lang: str | None = None, *, denied: Container[str] = ()) -> str:
         q = query.strip().lower()
         if not q:
             return "请提供搜索关键词。"
         hits: list[str] = []
         for tool in self._tools.values():
-            if not tool.shouldDefer or tool.name in self._activated_deferred:
+            if not tool.shouldDefer or tool.name in self._activated_deferred or tool.name in denied:
                 continue
             description = tool.descriptionEn if lang == "en" and tool.descriptionEn else tool.description
             if q not in tool.name.lower() and q not in description.lower():

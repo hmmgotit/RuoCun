@@ -22,7 +22,12 @@ from ..session.archive import digest
 from ..session.contract import RuntimeRecord, StoreError
 from ..session.project_history import project_history
 from .project_projection import history_version, memory_versions
-from .project_store import _RULE_CORRECTIONS, ProjectMemory, _workspace_key
+from .project_store import (
+    _RULE_CORRECTIONS,
+    ProjectMemory,
+    _workspace_key,
+    retire_tool_origins,
+)
 from .secrets import findSecrets
 
 if TYPE_CHECKING:
@@ -342,7 +347,7 @@ class HistoryStore:
                 conn.execute("DELETE FROM history_vectors WHERE owner=? AND cloud=1", (key,))
             return bool(changed)
 
-    def rows(self, source: Path | None = None) -> tuple[HistoryRow, ...]:
+    def rows(self, source: Path | None = None, *, complete_turns: bool = False) -> tuple[HistoryRow, ...]:
         key = self._source_key(source)
         with self._connection() as conn:
             entry = self._source(conn, key) if conn is not None and key else None
@@ -350,9 +355,13 @@ class HistoryStore:
                 return ()
             path = Path(entry["path"])
             self._signers[path] = entry["owner"], entry["signing_key"]
-            records = conn.execute(
-                _SELECT + "WHERE s.owner=? " + _VISIBLE_DEPENDENCIES + "ORDER BY o.timestamp_ms, o.rowid, s.start", (key,),
-            )
+            # A partial turn cannot reliably distinguish a controller request from its data.
+            # Explicit archive lookups still return every authorized surviving range.
+            intact = """AND NOT EXISTS (SELECT 1 FROM history_forgotten_ranges f
+                WHERE f.owner=s.owner AND f.session_id=s.session_id AND f.message_id IN (o.turn_message,s.message_id))
+                """ if complete_turns else ""
+            records = conn.execute(_SELECT + "WHERE s.owner=? " + _VISIBLE_DEPENDENCIES + intact
+                                   + "ORDER BY o.timestamp_ms, o.rowid, s.start", (key,))
             return tuple(_to_row(path, row) for row in records)
 
     def reference(self, row: HistoryRow, start: int | None = None, end: int | None = None) -> str:
@@ -572,6 +581,7 @@ class HistoryStore:
                                  AND start<? AND end>?""", (*key, end, start)).fetchall()
             if not spans:
                 return False
+            retire_tool_origins(conn, *key)
             conn.execute("INSERT OR IGNORE INTO history_forgotten_ranges VALUES(?,?,?,?,?)", (*key, start, end))
             conn.execute("""DELETE FROM history_spans WHERE owner=? AND session_id=? AND message_id=?
                          AND start<? AND end>?""", (*key, end, start))
@@ -591,6 +601,7 @@ class HistoryStore:
             if conn is None or self._owner(conn) is None:
                 return False
             key = self.project.workspace_key, session_id
+            retire_tool_origins(conn, *key)
             changed = conn.execute("INSERT OR IGNORE INTO history_forgotten_sessions VALUES (?,?)", key).rowcount
             conn.execute("DELETE FROM history_origins WHERE owner=? AND session_id=?", key)
             conn.execute("DELETE FROM history_vectors WHERE owner=? AND session_id=?", key)

@@ -5,12 +5,22 @@ import asyncio
 import math
 import re
 from collections import Counter, defaultdict
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 
+from .history_evidence import task_history_query
 from .inject import StartupMemorySnapshot
-from .project_projection import mark_memory
+from .project_clues import CLUE_KINDS
+from .project_navigation import (
+    matches_repository,
+    matching_symbols,
+    rank_navigation,
+    root_test_entry,
+    test_entry,
+    test_entry_request,
+)
+from .project_projection import LOCAL_SOURCE, UNAVAILABLE_REMOTE, mark_memory
 from .project_store import ProjectMemory, ProjectRecord
 from .project_vectors import (
     VectorSource,
@@ -120,7 +130,9 @@ async def _candidates(
 
 
 def _vector_sources(items: list[_Hit]) -> list[VectorSource]:
-    return [VectorSource(i.identity, i.version, (i.title + "\n" + i.text)[:8192]) for i in items]
+    return [VectorSource(i.identity, i.version, (i.title + "\n" + i.text)[:8192],
+                         i.record.source_status if i.record and i.record.remote_source else None)
+            for i in items]
 
 
 def _live_versions(store: MemoryStore, project: ProjectMemory) -> set[tuple[str, str]]:
@@ -142,15 +154,38 @@ async def rebuildProjectIndex(store: MemoryStore, project: ProjectMemory) -> str
 
 
 async def renderProjectRecord(project: ProjectMemory, row: ProjectRecord, query: str | None = None) -> str:
-    state = await asyncio.to_thread(row.source_status)
+    return await asyncio.to_thread(formatProjectRecord, project, row, query)
+
+
+def _navigation_body(row: ProjectRecord, query: str | None = None) -> str:
+    label = {"path_clue": "已读取文件", "test_clue": "已读取测试入口", "command_clue": "曾运行的测试命令"}[row.kind]
+    value = row.text if row.kind == "command_clue" else row.source
+    symbols = matching_symbols(row, query) if query and row.kind != "command_clue" else []
+    location = f"当时读到的相关符号：{', '.join(symbols)}。\n" if symbols else ""
+    if row.kind == "command_clue" and re.fullmatch(r"\[exit -?\d+\]", row.condition):
+        location = f"上次执行结果：{row.condition}。\n"
+    return (f"[项目线索 {row.id} v{row.version}] {label}：{value}\n{location}"
+            f"工具回执：{row.source_id}；当时版本：{row.source_hash or '未绑定'}。请按当前任务核对。")
+
+
+def formatProjectRecord(project: ProjectMemory, row: ProjectRecord, query: str | None = None) -> str:
+    if row.kind in CLUE_KINDS:
+        if not row.clue_available(project.cwd):
+            return f"{row.id} v{row.version} （项目线索的来源当前无法核实。）"
+        return _navigation_body(row, query)
+    state = row.source_status()
+    if row.remote_source is not None and state == "来源无法核实":
+        return f"{row.id} v{row.version} {UNAVAILABLE_REMOTE}"
     notice = "\n来源状态：" + state
+    if row.remote_source is None and project.remote_checks is not None and row.source_hash:
+        notice += LOCAL_SOURCE
     if state == "来源已变":
         notice += _CHANGED
     if Path(row.workspace) != project.cwd:
         notice += "\n来自关联工作区，当前工作区的实现与适用条件仍需核对。"
     body = row.text if query is None else _excerpt(row.text, query)
     return (f"[工程摘录 {row.id} v{row.version} · {row.kind}] 证据：{row.source_id}\n"
-            + (f"文件或来源：{row.source}\n" if row.source else "")
+            + (f"文件或来源：{row.source_description()}\n" if row.source else "")
             + (f"适用条件：{row.condition}\n" if row.condition else "")
             + body + notice)
 
@@ -158,7 +193,7 @@ async def renderProjectRecord(project: ProjectMemory, row: ProjectRecord, query:
 async def buildProjectRecall(
     store: MemoryStore, project: ProjectMemory, query: str, *, startup: StartupMemorySnapshot | None = None,
     maxItems: int = 2, maxChars: int = 2400, excludeFullText: Collection[tuple[str, str]] = (),
-    allow_remote: bool = True,
+    allow_remote: bool = True, include_clues: bool = True,
 ) -> TaskRecallResult:
     """自动补充固定使用默认预算；主动查阅可显式传入自己的上限。"""
     if type(maxItems) is not int or type(maxChars) is not int or min(maxItems, maxChars) < 0:
@@ -168,6 +203,11 @@ async def buildProjectRecall(
     if not query or maxItems == 0 or maxChars <= len(header):
         return TaskRecallResult()
     items, stale, changed, foreign = await _candidates(store, project, startup, excludeFullText)
+    if not include_clues:
+        items = [i for i in items if i.record is None or i.record.kind not in CLUE_KINDS]
+    else:
+        items = [i for i in items if i.record is None or i.record.kind not in CLUE_KINDS
+                 or await asyncio.to_thread(i.record.clue_available, project.cwd)]
     dense = await semanticScores(project, _vector_sources(items), query, lambda: _live_versions(store, project),
                                  allow_remote=allow_remote)
     ranked = _rank(query, items, dense)
@@ -207,3 +247,68 @@ async def buildProjectRecall(
                             ids=tuple(identity for identity, _ in versions), versions=tuple(versions),
                             candidates=len(items), matched=len(ranked), stale=stale,
                             changed=changed, foreign=foreign, skipped=len(ranked)-len(blocks))
+
+async def buildProjectClueRecall(
+    project: ProjectMemory, query: str, *, maxItems: int = 2, maxChars: int = 2400,
+    exclude_keys: Collection[str] = (), clue_readable: Callable[[str], bool] | None = None,
+) -> TaskRecallResult:
+    """Search local navigation terms without calling a model, encoder, or shell."""
+    if type(maxItems) is not int or type(maxChars) is not int or min(maxItems, maxChars) < 0:
+        raise ValueError("任务记忆预算必须是非负整数。")
+    header = "[同仓项目线索 · 按当前工作区复核]\n"
+    query = task_history_query(query)
+    if not query or not maxItems or maxChars <= len(header) or not matches_repository(query, project.cwd):
+        return TaskRecallResult()
+    query = query[:_QUERY_LIMIT]
+    rows = await asyncio.to_thread(project.visible)
+    items = [row for row in reversed(rows) if row.kind in CLUE_KINDS and Path(row.workspace) == project.cwd
+             and row.id not in exclude_keys and row.navigation_key() not in exclude_keys]
+    launchers = {row.id: launcher for row in items if (launcher := test_entry(row))}
+    requested, direct = test_entry_request(query)
+    entries = [(row, "") for row in items if requested and row.id in launchers and root_test_entry(row)]
+    ordinary = [row for row in items if row.id not in launchers
+                and (row.kind != "command_clue" or not requested or direct)]
+    locations = rank_navigation(ordinary, query, project.cwd.name)
+    ranked = entries + locations if direct else locations + entries
+    keys: set[str] = set()
+    versions = []
+    blocks: list[str] = []
+    used = len(header)
+    entry_sent = locations_done = False
+    for row, directory in ranked:
+        launcher = launchers.get(row.id, ())
+        if launcher and entry_sent:
+            continue
+        if directory and blocks:
+            locations_done = True
+        if not launcher and locations_done:
+            continue
+        if row.navigation_key() in keys:
+            continue
+        current = await asyncio.to_thread(project.get, row.id)
+        if current != row or not await asyncio.to_thread(row.clue_available, project.cwd, clue_readable):
+            continue
+        if launcher:
+            body = (f"[项目线索 {row.id} v{row.version}] 曾在项目根目录使用测试入口：{' '.join(launcher)}。\n"
+                    f"按本题选择测试。工具回执：{row.source_id}。")
+        elif directory:
+            body = (f"[项目线索 {row.id} v{row.version}] 源码查找范围：{directory}/\n"
+                    f"依据：之前在该目录下读取过文件，当前路径可核验。工具回执：{row.source_id}。")
+        else:
+            body = _navigation_body(row, query)
+        block = mark_memory(row.id, str(row.version), body)
+        addition = len(block) + (2 if blocks else 0)
+        if used + addition > maxChars:
+            continue
+        used += addition
+        blocks.append(block)
+        versions.append((row.id, str(row.version)))
+        keys.add(row.navigation_key())
+        entry_sent |= bool(launcher)
+        locations_done |= bool(directory)
+        if len(blocks) == maxItems:
+            break
+    matched = len({row.id for row, _ in ranked})
+    return TaskRecallResult(text=header + "\n\n".join(blocks) if blocks else "",
+                            ids=tuple(i for i, _ in versions), versions=tuple(versions),
+                            candidates=len(items), matched=matched, skipped=matched - len(blocks))

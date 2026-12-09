@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from ..hooks.hooks import HookRuntime
     from ..lsp.manager import LspManager
     from ..memory.memory_audit import MemoryAuditSink
+    from ..memory.project_clues import ReadReceipt
     from ..permissions.host_retry import HostRetry
     from ..platform.shell_lifetime import ShellTaskLifetime
     from ..platform.shell_plan import ShellExecutionPlan
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
     from .fetch_extract import PageExtraction
     from .managed_shell import ManagedShellManager
     from .registry import ToolRegistry, ToolSnapshot
+    from .test_action import TestReceipt
     from .tool_audit import ToolAuditSink
     from .web_network import FetchImpl
 
@@ -124,6 +126,10 @@ class ToolContext:
     historySourceRefs: tuple[str, ...] = ()
     webAccess: WebAccess = field(default_factory=WebAccess)
     persistFileRecoveryEvidence: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+    toolCallId: str | None = None
+    projectReadReceipts: dict[str, ReadReceipt] | None = None
+    projectTestReceipts: dict[str, TestReceipt] | None = None
+    projectSourceReadable: Callable[[str], bool] | None = None
 
     @property
     def executionRoot(self) -> str:

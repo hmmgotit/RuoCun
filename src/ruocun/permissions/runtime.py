@@ -39,10 +39,11 @@ from ..platform.sandbox_policy import (
     sandboxEnvironment,
 )
 from ..platform.shell_lifetime import ShellLease, ShellTaskLifetime
-from ..platform.shell_plan import ShellExecutionPlan, prepareShellPlan
+from ..platform.shell_plan import ShellExecutionPlan, buildShellPlan, prepareShellPlan
 from ..session.contract import AcceptedInput
 from ..session.session import Session
 from ..tools.push_branch import requestedPush
+from ..tools.test_action import test_command_args, test_directory
 from ..tools.tool_batch import BatchCall
 from ..tools.types import Tool, ToolRejected
 from .audit import auditDecision
@@ -55,7 +56,7 @@ from .engine import (
 )
 from .gate import Classifier, MessageSource, PermissionGate
 from .host_retry import HostRequest, HostRetry, outputTarget
-from .identity import rememberRule, toCcIdentity
+from .identity import deniedToolNames, rememberRule, toCcIdentity
 from .perm_audit import PermAuditSink, PermDecision, createPermAuditSink
 from .project_review import ProjectReview
 from .project_review import entries as projectEntries
@@ -209,8 +210,8 @@ class PermissionRuntime:
         self._auditDirectory: Path | None = None
         self._auditEnv: Mapping[str, str] = {}
         self._redact: Callable[[str], str] = redactSecrets
-        self._shellPlans: ContextVar[Mapping[tuple[str, str], ShellExecutionPlan]] = ContextVar("shell_plans", default=MappingProxyType({}))
-        self._approvedShellPlans: ContextVar[Mapping[tuple[str, str], ShellExecutionPlan]] = ContextVar("approved_shell_plans", default=MappingProxyType({}))
+        self._shellPlans: ContextVar[Mapping[tuple[str, str, str], ShellExecutionPlan]] = ContextVar("shell_plans", default=MappingProxyType({}))
+        self._approvedShellPlans: ContextVar[Mapping[tuple[str, str, str], ShellExecutionPlan]] = ContextVar("approved_shell_plans", default=MappingProxyType({}))
         self.gate = PermissionGate(self.getMode, self.getRules, prompt, self._remember, self._sessionAllow.append,
                                    canClassify=self._canClassify, interactive=self._interactive)
 
@@ -225,7 +226,7 @@ class PermissionRuntime:
         return tuple(sorted(_canonical(file) for file in self._ruleFiles))
 
     def getShellPlan(self, command: str, cwd: str, shell: str = "native") -> ShellExecutionPlan:
-        plan = self._approvedShellPlans.get().get((shell, command))
+        plan = self._approvedShellPlans.get().get((shell, command, _canonical(cwd)))
         if plan is None or _canonical(plan.cwd) != _canonical(cwd):
             raise ToolRejected("Shell执行计划未获批准或工作目录已改变，命令未执行。")
         return plan
@@ -353,6 +354,32 @@ class PermissionRuntime:
         """恢复核验不会发起审批，也不会读取当前要求人工许可的文件。"""
         effect = self._recoveryFileEffect("Read", relative_path)
         return effect is not None and (self._pendingTask is None or not self._pendingTask.blocks(effect))
+
+    def mayRecallTestCommand(self, workspace: Path, cwd: str, argv: tuple[str, ...]) -> bool:
+        """Check the observed invocation and its projected launcher without executing either."""
+        from ..memory.project_test_invocation import pytest_launcher
+
+        if not workspace.is_relative_to(self.cwd) or self.getMode() == "plan":
+            return False
+        try:
+            directory = test_directory(workspace, cwd)
+            for arg in argv[1:]:
+                name = arg.partition("::")[0]
+                if name.endswith(".py") or name.rstrip("/") in {"test", "tests"}:
+                    target = (directory / name).resolve().relative_to(self.cwd)
+                    if not self.mayReadForRecovery(target.as_posix()):
+                        return False
+            launcher = pytest_launcher(argv)
+            for args in dict.fromkeys((argv, launcher) if launcher else (argv,)):
+                command = test_command_args({"test": {"cwd": cwd, "argv": list(args)}})["command"]
+                plan = buildShellPlan(command, str(directory), environ=self._executionEnv)
+                matching = self._restrictionMatcher("Bash", json.dumps({"command": command}), plan)
+                if (matching(self.getRules()["ask"]) or self._shellDecision(plan) != "allow"
+                        or self._task.denies_shell(plan) or self._pendingTask and self._pendingTask.denies_shell(plan)):
+                    return False
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return True
 
     def mayMergeForRecovery(self, input_id: str, relative_path: str, original_args: str) -> bool:
         """只允许原任务仍有效且常规权限门直接放行的局部 Edit。"""
@@ -556,6 +583,9 @@ class PermissionRuntime:
                 rules[kind] = list(dict.fromkeys([*rules[kind], *parent_rules[kind]]))
         return rules
 
+    def deniedTools(self) -> set[str]:
+        return deniedToolNames(self.getRules()["deny"])
+
     def planExitMode(self) -> PermissionMode:
         return self._planReturn
 
@@ -648,7 +678,8 @@ class PermissionRuntime:
         decisions = BatchDecisions()
         requests: list[ApprovalRequest] = []
         force_human: set[str] = set()
-        plans: dict[tuple[str, str], ShellExecutionPlan] = {}
+        plans: dict[tuple[str, str, str], ShellExecutionPlan] = {}
+        plan_keys: dict[str, tuple[str, str, str]] = {}
         unavailable: set[str] = set()
         host_requests: dict[str, tuple[str, HostRequest]] = {}
         guards: dict[str, Callable[[], bool]] = {}
@@ -662,10 +693,19 @@ class PermissionRuntime:
                 if shell not in ("native", "linux") or shell == "linux" and call.tool.name != "Bash":
                     unavailable.add(call.call_id)
                     continue
-                key = (shell, command)
+                directory = executionCwd or self.cwd
+                if call.tool.name == "Bash" and "test" in args:
+                    try:
+                        directory = test_directory(workspaceRoot or self.cwd, args["test"]["cwd"])
+                    except (OSError, ValueError):
+                        decisions.reasons[call.call_id] = "测试工作目录不可用。"
+                        unavailable.add(call.call_id)
+                        continue
+                key = (shell, command, _canonical(directory))
+                plan_keys[call.call_id] = key
                 if key not in plans:
                     try:
-                        prepared_plan = await prepareShellPlan(command, str(executionCwd or self.cwd),
+                        prepared_plan = await prepareShellPlan(command, str(directory),
                                                                environ=self._executionEnv, shell=shell)
                     except (OSError, ValueError) as error:
                         detail = redactSecrets(self._redact(str(error)))
@@ -692,8 +732,7 @@ class PermissionRuntime:
                 decisions[call.call_id] = False
                 continue
             shell_args = json.loads(raw) if tool.name in {"Bash", "Monitor"} else {}
-            command = shell_args.get("command")
-            plan = plans.get((shell_args.get("shell", "native"), command)) if isinstance(command, str) else None
+            plan = plans[plan_keys[call.call_id]] if call.call_id in plan_keys else None
             file_effect = FileEffect.for_tool(tool.name, raw, executionCwd or self.cwd)
             if tool.name == "Bash" and ("stdoutFile" in shell_args or "hostRetry" in shell_args):
                 try:
@@ -845,9 +884,7 @@ class PermissionRuntime:
                 else:
                     self.hostRetry.grant(token, request, partial(current, call_id))
         decisions.checks = {key: partial(current, key) for key in guards if decisions.get(key)}
-        approved = {(args.get("shell", "native"), args["command"]) for call in calls
-                    if call.tool.name in {"Bash", "Monitor"} and decisions.get(call.call_id)
-                    for args in (json.loads(call.raw_args),)}
+        approved = {key for call_id, key in plan_keys.items() if decisions.get(call_id)}
         self._approvedShellPlans.set(MappingProxyType({key: plan for key, plan in plans.items() if key in approved}))
         if self._audit is not None:
             for call in calls:
@@ -857,8 +894,7 @@ class PermissionRuntime:
                 source = self.gate.lastApprovalSource(call.call_id) if wasAsked else "rule"
                 self._audit.decided(call.tool.name, call.tool.capability, auditDecisionKind, source or "human")
                 if call.tool.capability in ("write", "exec"):
-                    arguments = json.loads(call.raw_args) if call.tool.name in {"Bash", "Monitor"} else {}
-                    audited_plan = plans.get((arguments.get("shell", "native"), arguments.get("command", "")))
+                    audited_plan = plans.get(plan_keys[call.call_id]) if call.call_id in plan_keys else None
                     auditDecision(self.cwd, datetime.now(timezone.utc).isoformat(), {
                         "tool": call.tool.name, "capability": call.tool.capability,
                         "decision": "allow" if allowed else "deny",
@@ -943,7 +979,8 @@ class PermissionRuntime:
         if scope not in {"once", "task", "background"} or scope == "task" and not self._task.input_id:
             raise ToolRejected("额外目录授权范围无效或尚无已接纳的任务。")
         shell = "linux" if plan.wslDistribution else "native"
-        if (shell, plan.command) not in self._approvedShellPlans.get() and ("linux", plan.command) in self._approvedShellPlans.get():
+        if ((shell, plan.command, _canonical(plan.cwd)) not in self._approvedShellPlans.get()
+                and ("linux", plan.command, _canonical(plan.cwd)) in self._approvedShellPlans.get()):
             shell = "linux"
         approved = self.getShellPlan(plan.command, plan.cwd, shell)
         root_path = approved.workspaceRoot or str(self.cwd.resolve())
@@ -1129,6 +1166,7 @@ async def createPermissionRuntime(
     cliConfig: PermissionsConfig, ask: Callable[[str], Awaitable[str]], *,
     interactive: bool, env: Mapping[str, str], yolo: bool = False,
     readOnlyRoots: Sequence[str | Path] = (),
+    controlFiles: Sequence[Path] = (),
     executionEnv: Mapping[str, str] | None = None,
     approvalPrompt: ApprovalPrompt | None = None,
     projectTrusted: bool | None = None,
@@ -1159,6 +1197,7 @@ async def createPermissionRuntime(
                                 yolo or auto_approve(env), tuple(Path(root) for root in readOnlyRoots),
                                 await loadAlwaysApproved(_approval_file(cwd, userRoot)), executionEnv=executionEnv,
                                 sandboxPolicy=sandboxPolicy, userRoot=userRoot)
+    runtime._ruleFiles.update(path.resolve() for path in controlFiles)
     await runtime._reload()
     if runtime._rules.get("defaultMode") == "plan":
         session.mode = "plan"

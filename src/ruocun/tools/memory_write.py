@@ -85,6 +85,8 @@ def makeMemoryWriteTool(
             return receipt
         records = await asyncio.to_thread(project.visible)
         record = next((item for item in records if item.id == identity), None)
+        if record is None and set(_PROJECT_ID.findall(request)) == {identity}:
+            record = await asyncio.to_thread(project.get, identity, for_management=True)
         if ((record is None or record.version != version)
                 and await asyncio.to_thread(project.completed_mutation, operation, identity)):
             return receipt

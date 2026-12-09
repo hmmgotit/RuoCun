@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,10 +17,13 @@ from ..platform.file_contract import AtomicFileError
 from ..platform.windows.durable_file import PrivateDirectory, verify_private_file
 from ..tools.paths import resolveInWorkspace
 from .hash import contentHash
+from .project_clues import CLUE_KINDS, PATH_KINDS, command_parts, local_file
 from .secrets import findSecrets
 
 if TYPE_CHECKING:
     import sqlite3
+
+    from .remote_checks import RemoteChecks, RemoteSource
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,27 +37,62 @@ class ProjectRecord:
     version: int
     source_id: str
     workspace: str
+    remote_source: RemoteSource | None = None
+    remote_checks: RemoteChecks | None = field(default=None, repr=False, compare=False)
 
     def source_status(self) -> str:
-        return _source_status(Path(self.workspace), self.source, self.source_hash)
+        if self.remote_source is not None:
+            if self.remote_checks is None:
+                return "来源无法核实"
+            return self.remote_checks.status(self.remote_source, self.source_hash)
+        return self.local_source_revision()[0]
+
+    def local_source_revision(self) -> tuple[str, str | None]:
+        return _local_source_revision(Path(self.workspace), self.source, self.source_hash)
+
+    def navigation_key(self) -> str:
+        if self.kind in PATH_KINDS:
+            return "path:" + self.source
+        return "command:" + self.text if self.kind == "command_clue" else ""
+
+    def clue_available(self, workspace: Path, readable: Callable[[str], bool] | None = None) -> bool:
+        if Path(self.workspace) != workspace or self.kind not in CLUE_KINDS:
+            return False
+        if self.remote_source is not None:
+            return bool(self.remote_checks and self.remote_checks.navigation_fingerprint(self.remote_source))
+        if self.source and readable is not None and not readable(self.source):
+            return False
+        if self.kind in PATH_KINDS or self.source:
+            return local_file(workspace, workspace / self.source)
+        return True
+
+    def source_description(self) -> str:
+        origin = self.remote_source
+        if origin is None:
+            return self.source
+        return (f"{origin.backend} · context={origin.context} · target={origin.target} · "
+                f"root={origin.root} · path={origin.path} · SHA-256={self.source_hash}")
 
 
-def _source_status(workspace: Path, source: str, fingerprint: str) -> str:
+def _local_source_revision(workspace: Path, source: str, fingerprint: str) -> tuple[str, str | None]:
+    """Check the stored text fingerprint and identify changed bytes from the same file read."""
     if not source or source in {"user_stated", "inferred"}:
-        return "用户陈述" if source == "user_stated" else "会话证据"
+        return ("用户陈述" if source == "user_stated" else "会话证据"), None
     try:
         path = Path(resolveInWorkspace(str(workspace), source.partition("#")[0]))
         if not path.is_file():
-            return "来源无法核实"
+            return "来源无法核实", None
         if not fingerprint:
-            return "未记录文件指纹"
+            return "未记录文件指纹", None
         with path.open("rb") as saved:
             raw = saved.read(256 * 1024 + 1)
         if len(raw) > 256 * 1024:
-            return "来源无法核实"
-        return "来源一致" if contentHash(raw.decode("utf-8", "replace")) == fingerprint else "来源已变"
+            return "来源无法核实", None
+        if contentHash(raw.decode("utf-8", "replace")) == fingerprint:
+            return "来源一致", None
+        return "来源已变", hashlib.sha256(raw).hexdigest()
     except (OSError, ValueError):
-        return "来源无法核实"
+        return "来源无法核实", None
 
 
 def _digest(*parts: str) -> str:
@@ -99,6 +138,40 @@ _RULE_CORRECTIONS = """CREATE TABLE IF NOT EXISTS project_rule_corrections (
     owner TEXT, source_id TEXT, record TEXT, version INTEGER, corrected_at INTEGER,
     PRIMARY KEY(owner, source_id)
 )"""
+_REMOTE_SOURCES = """CREATE TABLE IF NOT EXISTS project_remote_sources (
+    record TEXT PRIMARY KEY REFERENCES records(id), backend TEXT NOT NULL, context TEXT NOT NULL,
+    target TEXT NOT NULL, root TEXT NOT NULL, path TEXT NOT NULL
+)"""
+
+
+_TOOL_ORIGINS = """CREATE TABLE IF NOT EXISTS project_tool_origins (
+    record TEXT NOT NULL REFERENCES records(id), owner TEXT NOT NULL, session_id TEXT NOT NULL,
+    message_id TEXT NOT NULL, PRIMARY KEY(record,session_id,message_id)
+)"""
+
+
+def retire_tool_origins(conn: sqlite3.Connection, owner: str, session_id: str, message_id: str | None = None) -> None:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='project_tool_origins'").fetchone():
+        return
+    affected = conn.execute("""SELECT DISTINCT record FROM project_tool_origins
+        WHERE owner=? AND session_id=? AND (? IS NULL OR message_id=?)""",
+        (owner, session_id, message_id, message_id)).fetchall()
+    for (identity,) in affected:
+        _retire(conn, identity)
+
+
+def _has_remote_sources(conn: sqlite3.Connection) -> bool:
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_remote_sources'").fetchone())
+
+
+def _discard_remote_source(conn: sqlite3.Connection, identity: str) -> None:
+    if _has_remote_sources(conn):
+        conn.execute("DELETE FROM project_remote_sources WHERE record=?", (identity,))
+
+
+def _discard_tool_origins(conn: sqlite3.Connection, identity: str) -> None:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='project_tool_origins'").fetchone():
+        conn.execute("DELETE FROM project_tool_origins WHERE record=?", (identity,))
 
 
 def _discard_vector(conn: sqlite3.Connection, identity: str) -> None:
@@ -111,15 +184,22 @@ def _retire(conn: sqlite3.Connection, identity: str) -> None:
     conn.execute("UPDATE records SET text='', condition='', source='', source_hash='', source_id='',"
                  " kind='', active=0, version=version+1 WHERE id=? AND active=1", (identity,))
     _discard_vector(conn, identity)
+    _discard_remote_source(conn, identity)
+    _discard_tool_origins(conn, identity)
 
 
 class ProjectMemory:
-    def __init__(self, user_root: Path, cwd: Path) -> None:
+    def __init__(self, user_root: Path, cwd: Path, *, remote_checks: RemoteChecks | None = None,
+                 source_readable: Callable[[Path, str], bool] | None = None,
+                 command_readable: Callable[[Path, str, tuple[str, ...]], bool] | None = None) -> None:
+        self.source_readable = source_readable
+        self.command_readable = command_readable
         self.user_root = user_root.absolute()
         self.cwd = cwd.resolve(strict=True)
         self._key = _workspace_key(self.cwd)
         self._directory = self.user_root / "engineering-memory"
         self._database = self._directory / "projects.sqlite3"
+        self.remote_checks = remote_checks
 
     @contextmanager
     def _connection(self, *, create: bool = False, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -226,7 +306,7 @@ class ProjectMemory:
         if size > config[0]:
             return False
         choices = conn.execute(f"SELECT id,{_CONTENT_SIZE} FROM records WHERE owner=? AND active=1 AND id!=? "
-                               "AND kind IN ('observation','failure') AND last_used<? ORDER BY last_used,id",
+                               "AND kind IN ('observation','failure','path_clue','test_clue','command_clue') AND last_used<? ORDER BY last_used,id",
                                (self._key, keep, int(time.time()) - _EXPIRE_UNUSED_AFTER))
         evicted = []
         for identity, length in choices:
@@ -239,16 +319,23 @@ class ProjectMemory:
         return False
 
     def capture(self, text: str, *, source_id: str, kind: str, source: str = "",
-                source_hash: str = "", condition: str = "") -> str | None:
+                source_hash: str = "", condition: str = "", remote_source: RemoteSource | None = None) -> str | None:
         return self.capture_result(text, source_id=source_id, kind=kind, source=source,
-                                   source_hash=source_hash, condition=condition)[0]
+                                   source_hash=source_hash, condition=condition, remote_source=remote_source)[0]
 
     def capture_result(self, text: str, *, source_id: str, kind: str, source: str = "",
-                       source_hash: str = "", condition: str = "") -> tuple[str | None, bool]:
+                       source_hash: str = "", condition: str = "",
+                       remote_source: RemoteSource | None = None,
+                       origins: tuple[tuple[str, str], ...] = ()) -> tuple[str | None, bool]:
         if (not self.enabled or not text.strip() or not source_id.strip()
-                or kind not in {"rule", "verified", "failure", "observation"}):
+                or kind not in {"rule", "verified", "failure", "observation"} | CLUE_KINDS):
             return None, False
-        fields = (text, kind, source, source_hash, condition, source_id)
+        fields: tuple[str, ...] = (text, kind, source, source_hash, condition, source_id)
+        if remote_source is not None:
+            if (self.remote_checks is None or source != remote_source.path or not source
+                    or not re.fullmatch(r"[a-f0-9]{64}", source_hash)):
+                return None, False
+            fields += (remote_source.backend, remote_source.context, remote_source.target, remote_source.root)
         if (any(findSecrets(value) or "\0" in value for value in fields) or len(text) > 4096
                 or len(condition) > 1000 or len(source_id) > 512 or len(source) > 512):
             return None, False
@@ -257,25 +344,44 @@ class ProjectMemory:
             existing = conn.execute("SELECT active FROM records WHERE id=?", (identity,)).fetchone()
             if existing is not None:
                 return (identity if existing["active"] else None), False
-            if kind == "verified" and source_hash and _source_status(self.cwd, source, source_hash) != "来源一致":
+            if (remote_source is None and kind == "verified" and source_hash
+                    and _local_source_revision(self.cwd, source, source_hash)[0] != "来源一致"):
                 return None, False
+            if origins and conn.execute("SELECT 1 FROM sqlite_master WHERE name='history_forgotten_ranges'").fetchone():
+                for sid, message_id in origins:
+                    if conn.execute("""SELECT 1 FROM history_forgotten_sessions WHERE owner=? AND session_id=?
+                        UNION ALL SELECT 1 FROM history_forgotten_ranges WHERE owner=? AND session_id=? AND message_id=?
+                        LIMIT 1""", (self._key, sid, self._key, sid, message_id)).fetchone():
+                        return None, False
             if not self._reserve(conn, len((text + condition + source).encode())):
                 return None, False
             conn.execute("INSERT INTO records VALUES(?,?,?,?,?,?,?,1,?,1,?)",
                          (identity, self._key, text, kind, source, source_hash, condition, source_id, int(time.time())))
+            if origins:
+                conn.execute(_TOOL_ORIGINS)
+                conn.executemany("INSERT OR IGNORE INTO project_tool_origins VALUES(?,?,?,?)",
+                                 ((identity, self._key, sid, message_id) for sid, message_id in origins))
+            if remote_source is not None:
+                conn.execute(_REMOTE_SOURCES)
+                conn.execute("INSERT INTO project_remote_sources VALUES(?,?,?,?,?,?)", (
+                    identity, remote_source.backend, remote_source.context, remote_source.target,
+                    remote_source.root, remote_source.path))
         return identity, True
 
     def visible(self) -> list[ProjectRecord]:
         return self._read_records(None)
 
-    def _read_records(self, identity: str | None) -> list[ProjectRecord]:
+    def _read_records(self, identity: str | None, *, for_management: bool = False) -> list[ProjectRecord]:
         if not self.enabled:
             return []
         with self._connection() as conn:
-            rows = conn.execute("""
+            remote = _has_remote_sources(conn)
+            columns = ", s.backend,s.context,s.target,s.root,s.path" if remote else ""
+            join = "LEFT JOIN project_remote_sources s ON s.record=r.id" if remote else ""
+            rows = conn.execute(f"""
                 SELECT r.id,r.text,r.kind,r.source,r.source_hash,r.condition,r.version,r.source_id,
-                       p.path AS workspace,r.owner
-                FROM records r JOIN projects p ON p.key=r.owner
+                       p.path AS workspace,r.owner {columns}
+                FROM records r JOIN projects p ON p.key=r.owner {join}
                 WHERE r.active=1 AND p.enabled=1 AND (:id IS NULL OR r.id=:id) AND
                     (r.owner=:workspace OR EXISTS(SELECT 1 FROM links l
                         WHERE l.reader=:workspace AND l.producer=r.owner)
@@ -287,16 +393,31 @@ class ProjectMemory:
             for row in rows:
                 data = dict(row)
                 owner = data.pop("owner")
+                if remote:
+                    origin = {key: data.pop(key) for key in ("backend", "context", "target", "root", "path")}
+                    if origin["backend"] is not None:
+                        from .remote_checks import RemoteSource
+                        data.update(remote_source=RemoteSource(**origin), remote_checks=self.remote_checks)
                 try:
                     if owner != self._key and _workspace_key(Path(data["workspace"])) != owner:
                         continue
                 except (ValueError, OSError):
                     continue
+                source = data["source"]
+                if (not for_management and source not in {"", "user_stated", "inferred"} and not data.get("remote_source")
+                        and self.source_readable is not None
+                        and not self.source_readable(Path(data["workspace"]), source.partition("#")[0])):
+                    continue
+                if not for_management and data["kind"] == "command_clue" and self.command_readable is not None:
+                    command = command_parts(data["text"])
+                    if command is None or not self.command_readable(Path(data["workspace"]), *command):
+                        continue
                 records.append(ProjectRecord(**data))
             return records
 
-    def get(self, identity: str) -> ProjectRecord | None:
-        return next(iter(self._read_records(identity)), None)
+    def get(self, identity: str, *, for_management: bool = False) -> ProjectRecord | None:
+        # A user can withdraw an identified entry without permission to reread its source file.
+        return next(iter(self._read_records(identity, for_management=for_management)), None)
 
     def get_by_source_id(self, source_id: str) -> ProjectRecord | None:
         return self.get("pm-" + _digest(self._key, source_id)[:32])
@@ -307,6 +428,11 @@ class ProjectMemory:
         if (expected_version != 1 or not self.enabled or not text.strip() or len(text) > 4096
                 or findSecrets(text) or "\0" in text):
             return False
+        original = self.get(identity)
+        if original is None:
+            return False
+        if original.remote_source is not None and original.source_status() != "来源一致":
+            return False
         with self._connection(write=True) as conn:
             entry = conn.execute("""
                 SELECT kind,condition FROM records WHERE owner=? AND id=? AND source_id=? AND version=1
@@ -315,7 +441,7 @@ class ProjectMemory:
             if entry is None:
                 return False
             user_statement = entry["kind"] == "rule" and source in ("", "user_stated") and not source_hash
-            if not user_statement and _source_status(self.cwd, source, source_hash) != "来源一致":
+            if original.remote_source is None and not user_statement and _local_source_revision(self.cwd, source, source_hash)[0] != "来源一致":
                 return False
             if not self._reserve(conn, len((text + source + entry["condition"]).encode()), keep=identity):
                 return False
@@ -344,18 +470,21 @@ class ProjectMemory:
         if not self.enabled or not text.strip() or len(text) > 4096 or findSecrets(text):
             return False
         with self._connection(write=True) as conn:
-            row = conn.execute("SELECT version,condition,source_id FROM records WHERE id=? AND owner=? AND active=1",
+            row = conn.execute("SELECT version,condition,source_id,kind FROM records WHERE id=? AND owner=? AND active=1",
                                (identity, self._key)).fetchone()
             if row is None or (expected_version is not None and expected_version != row[0]):
                 return False
-            if not self._reserve(conn, len((text + "user_stated" + row["condition"]).encode()), keep=identity):
+            condition = "" if row["kind"] in CLUE_KINDS else row["condition"]
+            if not self._reserve(conn, len((text + "user_stated" + condition).encode()), keep=identity):
                 return False
             # 明确更正来自当前用户。先前技术结论的源码指纹不能为新正文背书。
-            conn.execute("UPDATE records SET text=?, kind='rule', source='user_stated', source_hash='',"
-                         "version=version+1, last_used=? WHERE id=?", (text, int(time.time()), identity))
+            conn.execute("UPDATE records SET text=?, condition=?, kind='rule', source='user_stated', source_hash='',"
+                         "version=version+1, last_used=? WHERE id=?", (text, condition, int(time.time()), identity))
             conn.execute(_RULE_CORRECTIONS)
             conn.execute("INSERT OR REPLACE INTO project_rule_corrections VALUES(?,?,?,?,?)",
                          (self._key, row["source_id"], identity, row["version"] + 1, int(time.time())))
+            _discard_remote_source(conn, identity)
+            _discard_tool_origins(conn, identity)
             _discard_vector(conn, identity)
             if operation_id:
                 conn.execute("INSERT INTO mutation_receipts VALUES(?,?)", (operation_id, identity))
@@ -386,13 +515,19 @@ class ProjectMemory:
     def publish(self, identity: str, workspace: Path) -> bool:
         if not self.enabled:
             return False
+        original = self.get(identity)
+        if original is None:
+            return False
+        if original.remote_source is not None and original.source_status() != "来源一致":
+            return False
         with self._connection(write=True) as conn:
             target = self._target(conn, workspace)
             item = conn.execute("SELECT version,source,source_hash FROM records WHERE id=? AND owner=? AND active=1 "
                                 "AND kind IN ('verified','rule')", (identity, self._key)).fetchone()
-            if item is None:
+            if item is None or item["version"] != original.version:
                 return False
-            if item["source_hash"] and _source_status(self.cwd, item["source"], item["source_hash"]) != "来源一致":
+            if (original.remote_source is None and item["source_hash"]
+                    and _local_source_revision(self.cwd, item["source"], item["source_hash"])[0] != "来源一致"):
                 return False
             conn.execute("INSERT INTO publications VALUES(?,?,?) ON CONFLICT(target,record) "
                          "DO UPDATE SET version=excluded.version", (target, identity, item["version"]))
@@ -410,6 +545,8 @@ class ProjectMemory:
             """, (self._key, identity, expected_version, expected_version)).rowcount
             if changed:
                 _discard_vector(conn, identity)
+                _discard_remote_source(conn, identity)
+                _discard_tool_origins(conn, identity)
                 if operation_id:
                     conn.execute("INSERT INTO mutation_receipts VALUES(?,?)", (operation_id, identity))
             return bool(changed)

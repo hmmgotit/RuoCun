@@ -137,6 +137,23 @@ class MemoryAuditSink:
         self._write({"kind": "task_recalled", "ts": time.time_ns() // 1_000_000,
                      "ids": list(ids), "statistics": statistics})
 
+    def clue_lookup(self, input_id: str, trigger: str, call_id: str, ids: list[str]) -> None:
+        self._write({"kind": "clue_lookup", "ts": time.time_ns() // 1_000_000,
+                     "input": input_id, "trigger": trigger, "trigger_call": call_id, "ids": ids})
+
+    def clue_sent(self, input_id: str, request: int, identity: str, source: str,
+                  trigger: str, trigger_call: str, evidence: str, attempt: int, http_status: int) -> None:
+        self._write({"kind": "clue_sent", "ts": time.time_ns() // 1_000_000,
+                     "input": input_id, "request": request, "id": identity, "source": source,
+                     "trigger": trigger, "trigger_call": trigger_call, "evidence": evidence,
+                     "attempt": attempt, "http_status": http_status})
+
+    def clue_action(self, input_id: str, request: int, identity: str, call_id: str, tool: str,
+                    outcome: str, exit_code: int | None = None) -> None:
+        self._write({"kind": "clue_action", "ts": time.time_ns() // 1_000_000,
+                     "input": input_id, "request": request, "id": identity, "call": call_id,
+                     "tool": tool, "outcome": outcome, "exit_code": exit_code})
+
     def distilled(self, extracted: int, added: int, updated: int) -> None:
         self._write({"kind": "distilled", "ts": time.time_ns() // 1_000_000,
                      "extracted": extracted, "added": added, "updated": updated})

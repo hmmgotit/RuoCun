@@ -4,7 +4,7 @@
 
 **Coding Agent 工程参考实现**
 
-[![发布 v2.5.0](https://img.shields.io/badge/Release-v2.5.0-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.5.0)
+[![发布 v2.6.0](https://img.shields.io/badge/Release-v2.6.0-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.6.0)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](docs/install-and-recovery.md)
 [![Windows x64 安装包](https://img.shields.io/badge/Windows-x64-2563A8)](docs/install-and-recovery.md)
 [![MIT 许可证](https://img.shields.io/badge/License-MIT-596575)](LICENSE)
@@ -25,6 +25,21 @@
 若存是一套可运行的终端编码智能体，为已经接触过 Agent 或 Harness、想读懂一套完整工程的开发者而做。
 
 这套 21 章中文学习笔记面向写过代码、调过 API、大致了解 function calling 的读者。每章结合源码和项目案例，讲清 Agent harness 的关键设计与取舍，说明为什么这样选、条件变了该怎么判断。学完能用具体例子回答相关面试题。
+
+## v2.6.0 跨题记忆对照
+
+在由 CL-Bench Codebase Adaptation 派生的 19 题评测中，若存 v2.6.0 的冻结候选开启跨题记忆后 **19/19 通过，151 个官方步骤，累计奖励 15.700**。
+
+| 评测配置 | 通过数 | 官方步数 | 累计奖励 |
+| --- | ---: | ---: | ---: |
+| 若存 v2.6.0 开启跨题记忆 | 19/19 | 151 | **15.700** |
+| 若存 v2.6.0 关闭跨题记忆 | 18/19 | 180 | 14.075 |
+| DSH 开启组 | 19/19 | 200 | 14.475 |
+| DSH 关闭组 | 19/19 | 242 | 13.425 |
+| 若存 v2.5.1 历史有状态组 | 18/19 | 224 | 13.225 |
+| 若存 v2.5.1 历史无状态组 | 19/19 | 232 | 13.675 |
+
+若存同版开启比关闭多通过 1 题、少 29 步、多 1.625 分。DeepSeek Harness（DSH）对照沿用本轮模型、题面、题序、裁判和官方计步。v2.5.1 历史轮使用含部分实现提示的上游原题面，跨版本分差作描述性比较。[评测方法与比较边界](docs/cl-bench-memory-v260.md)
 
 ## 五题缓存对照
 
@@ -96,11 +111,11 @@ Terminal-Bench 2.1 是第三方基准，通过 Harbor 在独立容器中评测 A
 
 ## 快速开始
 
-当前 wheel 面向 **Windows x64 / CPython 3.11**。下载 wheel，在文件所在目录打开 PowerShell，安装到独立环境。[v2.5.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.5.0) · [v2.4.3 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.3) · [v2.4.2 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.2) · [v2.4.1 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.1) · [v2.4.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.0) · [v2.3.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0) · [v2.2.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.2.0) · [v2.1.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.1.0) · [v2.0.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
+当前 wheel 面向 **Windows x64 / CPython 3.11**。下载 wheel，在文件所在目录打开 PowerShell，安装到独立环境。[v2.6.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.6.0) · [v2.5.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.5.0) · [v2.4.3 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.3) · [v2.4.2 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.2) · [v2.4.1 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.1) · [v2.4.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.0) · [v2.3.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0) · [v2.2.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.2.0) · [v2.1.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.1.0) · [v2.0.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
 
 ```powershell
 py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .\ruocun-2.5.0-py311-none-win_amd64.whl
+.\.venv\Scripts\python.exe -m pip install .\ruocun-2.6.0-py311-none-win_amd64.whl
 .\.venv\Scripts\python.exe -m ruocun --cwd "C:\path\to\project"
 ```
 

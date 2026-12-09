@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -79,10 +80,16 @@ async def _grep(args: dict[str, Any], ctx: ToolContext) -> str:
         path = args.get("path", "undefined")
         return (f"Error: {path} is outside your workspace. Approve access in the permission prompt to search it."
                 if ctx.lang == "en" else f"Error: {path} 在工作区之外，未获授权访问。可在权限提示中批准。")
-    return await asyncio.to_thread(_search, root, args, ctx)
+    if ctx.projectReadReceipts is None or not ctx.toolCallId or ctx.subagentDepth or credentialFile(root):
+        return await asyncio.to_thread(_search, root, args, ctx)
+    worker = replace(ctx, projectReadReceipts={})
+    result = await asyncio.to_thread(_search, root, args, worker, capture_file=True)
+    if worker.projectReadReceipts and not ctx.signal.is_set():
+        ctx.projectReadReceipts.update(worker.projectReadReceipts)
+    return result
 
 
-def _search(root: str, args: dict[str, Any], ctx: ToolContext) -> str:
+def _search(root: str, args: dict[str, Any], ctx: ToolContext, *, capture_file: bool = False) -> str:
     flags = re.IGNORECASE if args.get("ignore_case") else 0
     if args.get("multiline"):
         flags |= re.DOTALL
@@ -102,6 +109,7 @@ def _search(root: str, args: dict[str, Any], ctx: ToolContext) -> str:
     out: list[str] = []
     truncated = False
     total = 0
+    file_text = None
 
     for scanned, (absolute, relative) in enumerate(walkFiles(root), 1):
         if ctx.signal.is_set():
@@ -121,6 +129,8 @@ def _search(root: str, args: dict[str, Any], ctx: ToolContext) -> str:
             continue
         if "\0" in raw:
             continue
+        if capture_file and absolute == root and mode == "content":
+            file_text = raw
         lines = raw.split("\n")
         def hits() -> Iterator[tuple[int, int, str, int, int]]:
             if args.get("multiline"):
@@ -186,7 +196,16 @@ def _search(root: str, args: dict[str, Any], ctx: ToolContext) -> str:
         result += f"\n…(已截断,超过 {maximum} 条)"
     if skip:
         result += f"\n(跳过前 {skip} 条,共 {total} 条匹配)"
-    return _clamp(result)
+    result = _clamp(result)
+    if file_text is not None and ctx.projectReadReceipts is not None and ctx.toolCallId:
+        from ..memory.project_clues import ReadReceipt
+
+        prefix = re.compile(r"^" + re.escape(Path(root).name) + r":(\d+):(?:[>\-] )?(.*)$")
+        shown = [f"{m[1]}\t{m[2]}" for line in result.splitlines() if (m := prefix.match(line))]
+        receipt = ReadReceipt.from_read(ctx.executionRoot, root, file_text, shown) if shown else None
+        if receipt is not None:
+            ctx.projectReadReceipts[ctx.toolCallId] = receipt
+    return result
 
 
 _PROPERTIES: dict[str, Any] = {

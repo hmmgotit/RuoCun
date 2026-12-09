@@ -63,10 +63,12 @@ def test_child_claim_is_published_as_local_evidence_only_after_main_reads_the_so
         cli(tmp_path, "核对当前重试上限。\n/exit\n", url=url)
         assert any(r.get("model") == "synthetic-child" for r in requests)
     records = project.visible()
-    assert len(records) == 1
-    assert records[0].kind == "observation" and records[0].source == "policy.py"
-    assert "RETRY_LIMIT = 7" in records[0].text and records[0].source_hash
-    assert "UNRELATED_SETTING" not in records[0].text and private not in records[0].text
+    assert sorted(row.kind for row in records) == ["observation", "path_clue"]
+    observation, = [row for row in records if row.kind == "observation"]
+    clue, = [row for row in records if row.kind == "path_clue"]
+    assert observation.source == clue.source == clue.text == "policy.py"
+    assert "RETRY_LIMIT = 7" in observation.text and observation.source_hash
+    assert all("UNRELATED_SETTING" not in row.text and private not in row.text for row in records)
 
 
 def test_child_in_an_independent_worktree_cannot_read_the_parent_record(tmp_path):
@@ -157,3 +159,29 @@ def test_branch_switch_and_return_verify_source_and_delivered_file(tmp_path):
         memory_receipt = next(m["content"] for m in requests[1]["messages"] if m["role"] == "tool")
         assert status in memory_receipt, memory_receipt
         assert (workspace / output_name).read_text(encoding="utf-8") == expected
+
+
+def test_response_to_changed_local_source_tracks_each_new_revision(tmp_path):
+    from ruocun.memory.hash import contentHash
+    from ruocun.memory.project_store import ProjectMemory
+
+    cli(tmp_path, "/memory project enable\n/exit\n")
+    workspace = tmp_path / "work"
+    source = workspace / "policy.py"
+    source.write_text("VALUE = 1", encoding="utf-8")
+    project = ProjectMemory(tmp_path / "account/.ruocun", workspace)
+    assert project.capture("上次核查 policy。", source_id="synthetic/proof", kind="verified",
+                           source=source.name, source_hash=contentHash("VALUE = 1"))
+    source.write_text("VALUE = 2", encoding="utf-8")
+
+    def respond(_body, n):
+        if n == 2:
+            source.write_text("VALUE = 3", encoding="utf-8")
+        return {"content": "SECOND-REVISION-ONLY" if n == 1 else "完成。"}
+
+    with model(respond) as (url, wire):
+        cli(tmp_path, "核对 policy。\n继续。\n再继续。\n/exit\n", url=url)
+    assert len(wire) == 3
+    assert "来源已变" in str(wire[0]["messages"])
+    assert "SECOND-REVISION-ONLY" in str(wire[1]["messages"])
+    assert "SECOND-REVISION-ONLY" not in str(wire[2]["messages"])

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -30,6 +31,7 @@ from .execute import Approval, Registry, ShellToolOutput, looksFailed, permitted
 from .fetch_url import fetchUrlTool
 from .paths import approvedPath, fileIOSlots
 from .read_file import readFileTool
+from .test_action import test_command_args
 from .types import Tool, ToolContext, ToolRejected, allowedInPlan
 from .web_search import webSearchTool
 from .write_file import writeFileTool
@@ -187,6 +189,13 @@ async def executeToolBatch(
         decision: HookDecision | None = None
         try:
             if tool is not None and hooks is not None:
+                if name == "Bash":
+                    try:
+                        hook_args = json.loads(raw)
+                    except ValueError:
+                        hook_args = None
+                    if isinstance(hook_args, dict) and "test" in hook_args:
+                        raw = json.dumps(test_command_args(hook_args), ensure_ascii=False)
                 hook_ctx = RunCtx(hook_cwd, tool_name=name, args_json=raw, payload={"tool": name, "args": raw})
                 selected = hooks.matching("PreToolUse", hook_ctx)
                 if selected:
@@ -199,6 +208,9 @@ async def executeToolBatch(
                     results[call_id] = _message(call_id, _CANCELLED)
                     continue
             args = registry.validate(name, raw)
+            if name == "Bash" and "test" in args:
+                args = test_command_args(args)
+                raw = json.dumps(args, ensure_ascii=False)
             if tool is not None and hooks is not None:
                 post = hooks.matching("PostToolUse", RunCtx(hook_cwd, tool_name=name, args_json=raw))
                 if post:
@@ -312,7 +324,9 @@ async def executeToolBatch(
             else:
                 # 给每次 Read 单独留出图片结果槽，避免并行读取串用结果。
                 # 读取基线、取消信号和技能回调继续使用业务循环的共享上下文。
-                call_ctx = replace(dispatch_ctx, currentImageData=None) if tool.name == "Read" else dispatch_ctx
+                call_ctx = replace(dispatch_ctx, currentImageData=None, toolCallId=call_id) if tool.name == "Read" else dispatch_ctx
+                if tool.name in {"Grep", "Bash", "RemoteCheck"}:
+                    call_ctx = replace(call_ctx, toolCallId=call_id)
                 if tool.name in {"Bash", "Monitor", "FetchLockedWheels", "PushBranch"}:
                     call_ctx = replace(call_ctx, sandboxEnabled=ctx.currentSandboxEnabled(), sessionSandboxEnabled=None)
                 started_at, trace_ok = time.monotonic(), False

@@ -60,3 +60,83 @@ async def run():
 
 asyncio.run(run())
 ''')
+
+
+def test_automatic_history_projects_prior_runner_turns_to_verifiable_observations(tmp_path):
+    _run(tmp_path, r'''
+import hashlib, json, os
+from ruocun.memory.history_search import recall_task_history, search_history
+from ruocun.memory.history_store import HistoryStore
+from ruocun.memory.project_projection import filter_projection, memory_versions
+from ruocun.memory.project_store import ProjectMemory
+from ruocun.platform.windows.durable_file import ensure_private_dir
+from ruocun.session.conversation import Conversation
+from ruocun.session.session import Session
+
+def turn(marker, task, observation=None):
+    return json.dumps({'prompt': task, 'instructions': 'One action starting with ' + marker,
+                       'last_observation': observation}, ensure_ascii=False)
+
+async def run():
+    project = ProjectMemory(root/'account', root)
+    store = HistoryStore(project)
+    store.enable()
+    workspace_id = hashlib.sha256(os.path.normcase(str(root.resolve())).encode()).hexdigest()[:20]
+    base = project.user_root/'sessions'/workspace_id
+    ensure_private_dir(base.parent)
+    ensure_private_dir(base)
+    common = 'List files and run the checker. Return a JSON action.'
+    for sid, issue, evidence in [
+        ('past', 'Recover the previous invoice', 'src/billing/cursor.py:19: InvoiceCursor.advance'),
+        ('other', 'Resolve repeated flag', common),
+        ('current', 'InvoiceCursor.advance', 'InvoiceCursor.advance should not retrieve this active session'),
+    ]:
+        session = Session('system', 'synthetic', env={})
+        convo = await Conversation.open(base/sid, sid, root, runtime, session, '', resume=False)
+        marker = sid + '_synthetic_tag'
+        for text in [turn(marker, common+'\n'+issue), turn(marker, 'Next?', evidence),
+                     'Resend one action for '+marker+' as JSON.']:
+            ticket = await convo.queue_user(session, text)
+            await convo.consume_user(session, ticket.input_id)
+            await convo.replace_context(session, [*session.messages, {'role':'assistant', 'content':
+                marker+' {"command":"edit InvoiceCursor.advance","thought":"old proposed change"}'}])
+        await convo.close()
+        store.capture(runtime, sid)
+
+    query = turn('fresh', common+'\n'+'Find InvoiceCursor.advance')
+    evidence = await recall_task_history(project, query, 'current')
+    assert 'src/billing/cursor.py:19: InvoiceCursor.advance' in evidence, evidence
+    assert 'old proposed change' not in evidence and 'synthetic_tag' not in evidence
+    refs = memory_versions([{'role':'system','content':evidence}])
+    assert len(refs) == 1 and store.read(refs[0][0], context=0).text == 'src/billing/cursor.py:19: InvoiceCursor.advance'
+    assert not await recall_task_history(project, turn('fresh', 'Next?', 'InvoiceCursor.advance again'), 'current')
+    assert not await recall_task_history(project, 'Resend one action for fresh as JSON.', 'current')
+    unrelated = turn('fresh', common+'\n'+'Render RTF diagrams with parallel edges and curved shapes')
+    assert not await recall_task_history(project, unrelated, 'current')
+    assert any('past_synthetic_tag' in hit.text for hit in await search_history(project, 'past_synthetic_tag'))
+    assert store.forget(refs[0][0])
+    assert not store.permits(refs[0][0])
+    projected = filter_projection([{'role':'system','content':evidence}], lambda ref, _: store.permits(ref))
+    assert 'InvoiceCursor.advance' not in projected[0]['content']
+
+    # Cutting only the last word can leave a prefix starting at zero, with no second
+    # span. The prefix still contains its old action marker and must not become a new task.
+    session = Session('system', 'synthetic', env={})
+    convo = await Conversation.open(base/'partial', 'partial', root, runtime, session, '', resume=False)
+    original = json.dumps({'instructions':'Return one action starting with ArchiveCursorMarker',
+                           'last_observation':None, 'prompt':'Inspect ArchiveCursorMarker. Redact this last note.'})
+    ticket = await convo.queue_user(session, original)
+    await convo.consume_user(session, ticket.input_id)
+    await convo.close()
+    store.capture(runtime, 'partial')
+    source = next(row for row in store.rows() if row.session_id == 'partial')
+    tail = original.index('Redact')
+    prefix = store.reference(source, 0, tail)
+    assert store.forget(store.reference(source, tail, len(original)))
+    assert store.read(prefix, context=0).text == original[:tail]
+    raw_hits = await search_history(project, 'ArchiveCursorMarker')
+    assert any(hit.session_id == 'partial' and 'ArchiveCursorMarker' in hit.text for hit in raw_hits)
+    assert 'ArchiveCursorMarker' not in await recall_task_history(project, 'Inspect ArchiveCursorMarker', 'current')
+
+asyncio.run(run())
+''')

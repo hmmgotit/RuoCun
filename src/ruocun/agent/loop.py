@@ -257,7 +257,7 @@ async def run_turn(
         if opts["tools"]:
             opts["parallelToolCalls"] = True
         opts["extra"] = {**options.get("extra", {}), "reasoning_effort": policy.reasoning_effort}
-        forced = retry_reasoning and not forcing_unsupported
+        forced = retry_reasoning and not forcing_unsupported and bool(opts["tools"])
         if retry_reasoning:
             opts["extra"]["reasoning_effort"] = "low"
             opts["maxTokens"] = cast(int, policy.empty_retry_max_tokens)
@@ -315,7 +315,8 @@ async def run_turn(
             if wait_control is not None:
                 wait_control.runtime.modelRequested()
             response = await asyncio.to_thread(
-                request, opts, ResilientContext(cancel=ctx.signal.is_set, on_delta=receive_delta),
+                request, opts, ResilientContext(cancel=ctx.signal.is_set, on_delta=receive_delta,
+                    available_tool_names=(lambda: {tool["function"]["name"] for tool in api_tools()}) if api_tools else None),
             )
         except Exception as exc:
             request_error, response = exc, None
@@ -397,7 +398,8 @@ async def run_turn(
             retry_reasoning = stream.empty_truncation
             forcing_unsupported = False
             if retry_reasoning:
-                session.messages.append({"role": "system", "content": EMPTY_TRUNCATION_NOTE})
+                note = EMPTY_TRUNCATION_NOTE if opts["tools"] else "上次生成耗完预算。请利用已有信息直接给出简短答复。"
+                session.messages.append({"role": "system", "content": note})
                 await save()
                 if notice:
                     notice("[思考耗尽输出预算，提示收敛后重试…]")

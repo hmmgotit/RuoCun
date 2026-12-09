@@ -11,7 +11,6 @@ from urllib.parse import urlsplit
 
 from ..session.contract import ArchiveImport, RunRecord, task_inbox_messages
 from ..session.recovery import AgentContinuation, repairToolPairs
-from ..tools.tools_for_mode import apiToolsForMode
 from .worktree import directory_identity
 
 if TYPE_CHECKING:
@@ -29,8 +28,7 @@ def agentRecoveryMaterial(prepared: PreparedAgentRun, messages: list[dict[str, A
     endpoint_safe = (location.scheme in {"https", "http"} and bool(location.hostname)
                      and not any((location.username, location.password, location.query, location.fragment)))
     mode = prepared.permission.getMode()
-    tools = (list(prepared.exact_tools.api_tools) if prepared.exact_tools is not None else
-             apiToolsForMode(prepared.registry, "plan" if mode == "plan" else "normal", prepared.ctx.lang))
+    tools = prepared.apiTools()
     effective_tools = json.dumps(tools, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return {
         "format": 1, "model": prepared.session.model, "agentType": prepared.definition.agent_type,

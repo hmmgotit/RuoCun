@@ -189,11 +189,13 @@ class ContextManager:
         budget = self._budget_from_body(body)
         return estimateRequestTokens(body), budget.threshold_tokens
 
-    async def before_request(self, options: StreamChatOptions) -> StreamChatOptions:
+    async def before_request(self, options: StreamChatOptions, *, supplement: str = "") -> StreamChatOptions:
         """核对当前完整请求。需要压缩时，要求结果确实缩短上下文后再继续。"""
         for attempt in range(3):
             await self._ensureRuntimeContext()
             current = cast(StreamChatOptions, {**options, "messages": copy.deepcopy(self.session.messages)})
+            if supplement:
+                current["messages"].append({"role": "system", "content": supplement})
             # 发请求的调用方会加流式回调，留给压缩的请求快照需保持独立。
             prepared = self.prepare_request(current).copy()
             before, threshold = self._measure_request(prepared)
@@ -203,6 +205,8 @@ class ContextManager:
                 break
             await self.compact(request_options=prepared)
             following = cast(StreamChatOptions, {**prepared, "messages": copy.deepcopy(self.session.messages)})
+            if supplement:
+                following["messages"].append({"role": "system", "content": supplement})
             if estimateRequestTokens(self.request_body(following)) >= before:
                 raise CompactionFailed("上下文超出预算且没有可安全缩小的历史，原文保留；本轮停止。")
         raise CompactionFailed("有界压缩后上下文仍超出预算，已保存进展；本轮停止。")

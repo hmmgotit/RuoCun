@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..memory.hash import contentHash
+from ..memory.project_clues import ReadReceipt, command_payload, test_path
 from ..memory.project_store import ProjectMemory
+from ..memory.project_test_invocation import PIPE_ATTEMPT, PIPE_FAILURE
+from ..memory.remote_checks import RemoteReceipt, RemoteSource
 from ..memory.secrets import findSecrets
 from ..session.archive import digest
 from ..session.contract import RuntimeRecord
 from ..session.project_history import project_history
+from ..tools.test_action import TestReceipt
 from .controlled_learning import MAX_SOURCE_BYTES, _relative_source, learningEvidence
 from .project_reflection import (
     apply_project_reflection as apply_project_reflection,
@@ -95,11 +100,36 @@ def prepare_project_reflection(
     return {"workspace": project.workspace_key, "targets": targets} if targets else {}
 
 
+def _unique_receipts(messages: Sequence[Mapping[str, Any]], start: int, *tools: str) -> dict[str, tuple[int, int]]:
+    """Pair each backend receipt with one completed tool call in the accepted main archive."""
+    calls: dict[str, tuple[str, int]] = {}
+    matched: dict[str, tuple[int, int]] = {}
+    ambiguous: set[str] = set()
+    for index in range(start + 1, len(messages)):
+        message = messages[index]
+        if message.get("role") == "assistant":
+            for call in message.get("tool_calls") or ():
+                if isinstance(call, dict) and isinstance(identity := call.get("id"), str):
+                    if identity in calls:
+                        ambiguous.add(identity)
+                    fn = call.get("function")
+                    calls[identity] = (fn.get("name", "") if isinstance(fn, dict) else "", index)
+        if message.get("role") == "tool" and isinstance(identity := message.get("tool_call_id"), str):
+            if identity in calls and calls[identity][0] in tools:
+                if identity in matched:
+                    ambiguous.add(identity)
+                matched[identity] = (calls[identity][1], index)
+    return {key: index for key, index in matched.items() if key not in ambiguous}
+
+
 def capture_project_turn(
     project: ProjectMemory, messages: Sequence[dict[str, Any]], *, session_id: str,
     lineage: Sequence[str], original_user: Any = None,
     source_snapshots: Mapping[str, Mapping[str, str]] | None = None, scope: str = "main",
     selected_sources: set[str] | None = None,
+    remote_receipts: Mapping[str, RemoteReceipt] | None = None,
+    read_receipts: Mapping[str, ReadReceipt] | None = None,
+    test_receipts: Mapping[str, TestReceipt] | None = None,
 ) -> dict[str, int]:
     """仅消费已确认投影的最后一轮。归档原文序号在恢复、元数据升级时不变。"""
     counts = _counts()
@@ -111,10 +141,16 @@ def capture_project_turn(
         return counts
     counts["scanned"] = 1
 
-    def publish(text: str, source_id: str, kind: str, **details: str) -> None:
+    def publish(text: str, source_id: str, kind: str, *, source: str, condition: str,
+                source_hash: str = "", remote_source: RemoteSource | None = None,
+                positions: tuple[int, ...] = ()) -> None:
         if selected_sources is not None and source_id not in selected_sources:
             return
-        identity, added = project.capture_result(text, source_id=source_id, kind=kind, **details)
+        identity, added = project.capture_result(text, source_id=source_id, kind=kind, source=source,
+                                                source_hash=source_hash, condition=condition,
+                                                remote_source=remote_source, origins=tuple(
+                                                    (session_id, lineage[i].rsplit("v", 1)[0] + "v1")
+                                                    for i in positions))
         counts["added" if added else "existing" if identity else "skipped"] += 1
 
     if original_user is None or original_user != messages[start].get("content"):
@@ -124,6 +160,76 @@ def capture_project_turn(
                            if isinstance(part, dict) and part.get("type") == "text"))
     if not _safe(user_text) or _managed_turn(user_text, messages[start:]):
         return counts
+    if read_receipts:
+        for call_id, (call_index, index) in _unique_receipts(messages, start, "Read", "Grep").items():
+            read = read_receipts.get(call_id)
+            ref = _raw_source(session_id, lineage[index])
+            if not ref or read is None or read.workspace != str(project.cwd):
+                continue
+            read_path = read.path
+            search_terms = " ".join(read.symbols)
+            if not _safe(read_path) or not _safe(search_terms):
+                continue
+            publish(read_path, ref + "/navigation/" + call_id, "test_clue" if test_path(read_path) else "path_clue",
+                    source=read_path, source_hash=read.fingerprint, condition=search_terms, positions=(start, call_index, index))
+    if test_receipts:
+        failed: dict[tuple[str, tuple[str, ...], str, str], tuple[str, str, int, int]] = {}
+        for call_id, (call_index, index) in _unique_receipts(messages, start, "Bash").items():
+            test = test_receipts.get(call_id)
+            ref = _raw_source(session_id, lineage[index])
+            if (test is None or not ref or test.workspace != str(project.cwd) or
+                    type(test.exit_code) is not int and test.observed_condition not in {PIPE_ATTEMPT, PIPE_FAILURE}):
+                continue
+            command = command_payload(test.cwd, test.argv)
+            if not _safe(command) or not _safe(call_id):
+                continue
+            stable = bool(test.source and test.before and test.before == test.after)
+            checked = test.after if stable else ""
+            publish(command, ref + "/navigation/" + call_id, "command_clue",
+                    source=test.source if stable or test.observed_condition else "", source_hash=checked,
+                    condition=test.observed_condition or f"[exit {test.exit_code}]",
+                    positions=(start, call_index, index))
+            if test.observed_condition or type(test.exit_code) is not int or not stable or not test.check_hash or test_path(test.source):
+                continue
+            key = test.cwd, test.argv, test.source, test.check_hash
+            if test.exit_code:
+                failed[key] = (test.after, call_id, index, call_index)
+                continue
+            previous = failed.get(key)
+            if previous is None or previous[0] == test.after or previous[2] >= call_index:
+                continue
+            prior = test_receipts[previous[1]]
+            first_ref = _raw_source(session_id, lineage[previous[2]])
+            condition = "同一测试定义和命令在相关源文件改版前失败、改版后通过。适用版本须复核。"
+            proof = (f"{command}\n{first_ref}/{previous[1]} [exit {prior.exit_code}] {previous[0]}"
+                     f"\n{ref}/{call_id} [exit 0] {test.after}\n测试定义 SHA-256：{test.check_hash}")
+            publish(proof, ref, "verified", source=test.source, source_hash=test.after, condition=condition,
+                    positions=(start, previous[3], previous[2], call_index, index))
+    if remote_receipts:
+        # 只接受已完成工具调用的后端回执。工具输出、模型文字和回放均不能创建远端来源。
+        failures_by_check: dict[tuple[RemoteSource, str, tuple[str, ...]], str] = {}
+        for call_id, (_, index) in _unique_receipts(messages, start, "RemoteCheck").items():
+            remote = remote_receipts.get(call_id)
+            if remote is None:
+                continue
+            ref = _raw_source(session_id, lineage[index])
+            if not ref or remote.exit_code is None or not remote.after or remote.before != remote.after:
+                continue
+            remote_key = (remote.origin, remote.name, remote.command)
+            kind = "observation"
+            condition = "所记录远端文件版本上的实际检查结果"
+            if remote.exit_code:
+                failures_by_check[remote_key] = remote.after
+                kind = "failure"
+            elif remote_key in failures_by_check and failures_by_check[remote_key] != remote.after:
+                kind = "verified"
+                condition = "同一远端检查先失败，源文件版本改变后复验通过。复用前须核对该远端版本"
+            command = json.dumps(remote.command, ensure_ascii=False)
+            text = (f"RemoteCheck({remote.name})\n验证命令 argv：{command}\n"
+                    f"[exit {remote.exit_code}]\n相关文件：{remote.origin.path}")
+            if _safe(text):
+                publish(text, ref, kind, condition=condition, source=remote.origin.path,
+                        source_hash=remote.after, remote_source=remote.origin)
     if (0 < len(user_text) <= 1200 and _PERSISTENT.search(user_text) and _ENGINEERING.search(user_text)
             and not _TEMPORARY.search(user_text)):
         publish(user_text.strip(), origin, "rule", source="user_stated", condition="当前项目的用户陈述")

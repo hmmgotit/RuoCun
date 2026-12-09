@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
-def cli(tmp_path, script, *, cwd=None, url="http://127.0.0.1:1/v1", options=(), retain_tokens=None):
+def cli(tmp_path, script, *, cwd=None, url="http://127.0.0.1:1/v1", options=(), retain_tokens=None, pytest_addopts=None):
     home = tmp_path / "account"
     home.mkdir(exist_ok=True)
     workspace = cwd or tmp_path / "work"
@@ -23,6 +23,8 @@ def cli(tmp_path, script, *, cwd=None, url="http://127.0.0.1:1/v1", options=(), 
         "SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP", "RUOCUN_MXC_EXEC"}}
     env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
                ProgramData=str(home / "managed"), RUOCUN_LANG="zh")
+    if pytest_addopts is not None:
+        env["PYTEST_ADDOPTS"] = pytest_addopts
     if retain_tokens is not None:
         env["RUOCUN_COMPACT_RETAIN_TOKENS"] = str(retain_tokens)
     result = subprocess.run([sys.executable, "-I", "-X", "utf8", "-m", "ruocun",
@@ -82,6 +84,29 @@ def tool_call(name, arguments, number):
             "function": {"name": name, "arguments": json.dumps(arguments)}}]}
 
 
+def test_remote_check_manifest_is_a_protected_control_file(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    manifest = work / "remote.json"
+    original = json.dumps({
+        "backend": "docker", "context": "desktop-linux", "target": "a" * 64, "root": "/app",
+        "workspace": str(work), "checks": {"precision": {"argv": ["python", "check.py"], "source": "rates.py"}},
+    })
+    manifest.write_text(original, encoding="utf-8")
+
+    def respond(_body, number):
+        if number == 1:
+            return tool_call("Read", {"path": manifest.name}, number)
+        if number == 2:
+            return tool_call("Write", {"path": manifest.name, "content": "changed"}, number)
+        return {"content": "完成。"}
+
+    with model(respond) as (url, requests):
+        cli(tmp_path, "检查项目配置。\n/exit\n", url=url, options=("--remote-checks", str(manifest)))
+    assert len(requests) == 3
+    assert manifest.read_text(encoding="utf-8") == original
+
+
 def test_history_finds_fourth_diagnostic_in_new_session_without_embedding(tmp_path):
     marker = "expected cursor=51, got 50"
     test_script = tmp_path / "work" / "fixture_paging.py"
@@ -137,10 +162,11 @@ def test_history_cross_workspace_results_preserve_origin_after_revocation(tmp_pa
     with model(respond) as (url, requests):
         cli(tmp_path, f"/memory project history enable\narchive cursor {marker}\n"
             f'/memory project history grant "{reader}"\n/exit\n', cwd=source, url=url)
-        prior_dbs = set((tmp_path / "account").rglob("session.db"))
+        session_dir = tmp_path / "account/.ruocun/sessions"
+        prior_dbs = set(session_dir.glob("*/*/session.db"))
         cli(tmp_path, "/memory project history enable\n查询旧指令。\n/exit\n", cwd=reader, url=url)
         assert marker in str(requests[-1]["messages"])
-        reader_dbs = set((tmp_path / "account").rglob("session.db")) - prior_dbs
+        reader_dbs = set(session_dir.glob("*/*/session.db")) - prior_dbs
         assert len(reader_dbs) == 1
         session_id = next(iter(reader_dbs)).parent.name
         cli(tmp_path, "/memory project history backfill all\n/exit\n", cwd=reader)

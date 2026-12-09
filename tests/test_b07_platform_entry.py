@@ -187,3 +187,63 @@ with MonkeyPatch.context() as patch:
                             text=True, encoding="utf-8", timeout=45)
     assert result.returncode == 0, result.stdout + result.stderr
     assert '"acquired": 3, "released": [1, 1, 1]' in result.stdout
+
+
+def _exercise_stdout_reply_boundary(workspace, first_ending):
+    from ruocun.agent import runtime
+    from ruocun.client.resilient import ResilientResult
+
+    (workspace / "fixture.txt").write_text("read-boundary-evidence", encoding="utf-8")
+    config = Path.home() / "config.json"
+    config.write_text(json.dumps({"version": 2, "activeProfile": "fixture", "profiles": {"fixture": {
+        "provider": "openai", "model": "synthetic-line-model", "key": "synthetic-line-key",
+        "baseUrl": "http://127.0.0.1:1/v1"}}}), encoding="utf-8")
+    request_count = 0
+    receipts = []
+
+    def stream(opts, *, env, context):
+        nonlocal request_count
+        request_count += 1
+        if request_count == 1:
+            chunks = ("first-", "reply" + first_ending)
+            calls = [
+                {"id": "plan-fixture", "type": "function", "function": {
+                    "name": "TodoWrite", "arguments": json.dumps({"todos": [
+                        {"content": "Read the fixture", "status": "in_progress"}]})}},
+                {"id": "read-fixture", "type": "function", "function": {
+                    "name": "Read", "arguments": json.dumps({"path": "fixture.txt"})}},
+            ]
+        else:
+            receipts.extend(message["content"] for message in opts["messages"]
+                            if message.get("role") == "tool" and message.get("tool_call_id") == "read-fixture")
+            chunks = ("second-", "reply")
+            calls = []
+        for chunk in chunks:
+            context.on_delta({"kind": "content", "text": chunk})
+        message = {"role": "assistant", "content": "".join(chunks)}
+        if calls:
+            message["tool_calls"] = calls
+        return ResilientResult(status="complete", deltas=[], message=message, usage=None,
+                               finish_reason="tool_calls" if calls else "stop", attempts=[], request_body={})
+
+    runtime.streamChatResilient = stream
+    args = runtime._parse_cli(["--config", str(config), "--cwd", str(workspace), "--no-hooks", "--no-mcp",
+                               "--no-skills", "--no-web", "--no-memory", "检查合成文件"])
+    assert asyncio.run(runtime._run(args)) == 0
+    assert request_count == 2
+    assert len(receipts) == 1 and "1\tread-boundary-evidence" in receipts[0], receipts
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="product CLI requires the controlled Windows SQLite runtime")
+@pytest.mark.parametrize("first_ending", ("", "\n"), ids=("without-newline", "already-terminated"))
+def test_pipe_separates_streamed_replies_across_read(tmp_path, first_ending):
+    package = Path(ruocun.__file__).resolve().parent.parent
+    loader = ('import runpy, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); '
+              'runpy.run_path(sys.argv[2])["_exercise_stdout_reply_boundary"](Path.cwd(), sys.argv[3])')
+    result = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", loader, str(package), str(Path(__file__).resolve()),
+                             first_ending], cwd=tmp_path, env=_environment(tmp_path), stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, encoding="utf-8", timeout=40)
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    assert lines.count("first-reply") == lines.count("second-reply") == 1, result.stdout
+    assert lines.index("second-reply") == lines.index("first-reply") + 1, result.stdout

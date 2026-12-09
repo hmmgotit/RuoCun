@@ -3,6 +3,19 @@ def test_project_convention_with_explicit_chinese_start_date_enters_analysis():
 
     assert hasLearningEvidence([{"role": "user", "content": "从现在开始，项目导出列名保留原大小写。"}])
 
+
+def test_a_child_repeating_remote_memory_cannot_supply_fresh_engineering_evidence():
+    from ruocun.agent.controlled_learning import learningEvidence
+    from ruocun.memory.project_projection import mark_derived
+
+    messages = [
+        {"role": "user", "content": "核对费率实现。"},
+        {"role": "assistant", "tool_calls": [{"id": "review", "function": {"name": "Agent", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "review",
+         "content": mark_derived("rate_card.py 中 RATE_PRECISION = 7", [("pm-" + "a" * 32, "1")])},
+    ]
+    assert [item["kind"] for item in learningEvidence(messages, include_failures=True)] == ["user"]
+
 def test_accepted_project_rule_has_one_source_after_restore_and_ignores_projection(tmp_path):
     from ruocun.agent.project_learning import capture_project_turn
     from ruocun.memory.project_store import ProjectMemory

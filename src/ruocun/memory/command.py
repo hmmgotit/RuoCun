@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ..tools.types import ToolRejected
 from .audit import formatAudit, gatherAudit
+from .project_clues import CLUE_KINDS
 from .project_store import ProjectMemory
 from .store import MemoryStore, isMemoryName
 
@@ -32,6 +33,8 @@ def isMutatingMemoryCommand(text: str) -> bool:
 
 
 def _project_command(raw: str, project: ProjectMemory) -> str:
+    from .project_search import formatProjectRecord
+
     try:
         args = [word[1:-1] if word[:1] in {'"', "'"} and word[-1:] == word[:1] else word
                 for word in shlex.split(raw, posix=False)][2:]
@@ -41,8 +44,10 @@ def _project_command(raw: str, project: ProjectMemory) -> str:
         if not project.enabled:
             return "当前工作区尚未开启工程记忆。"
         if args == ["list"]:
-            return "\n".join(f"{item.id} v{item.version} [{item.kind}] {item.text}"
-                             for item in project.visible()) or "暂无工程记忆。"
+            entries = [formatProjectRecord(project, item)
+                       if item.kind in CLUE_KINDS or item.remote_source is not None or (project.remote_checks is not None and item.source_hash)
+                       else f"{item.id} v{item.version} [{item.kind}] {item.text}" for item in project.visible()]
+            return "\n".join(entries) or "暂无工程记忆。"
         match args:
             case [] | ["status"]:
                 return project.status()
@@ -54,8 +59,10 @@ def _project_command(raw: str, project: ProjectMemory) -> str:
                 if entry is None:
                     return "未找到有效工程记忆。"
                 project.touch(entry.id, entry.version)
+                if entry.kind in CLUE_KINDS or entry.remote_source is not None or (project.remote_checks is not None and entry.source_hash):
+                    return formatProjectRecord(project, entry)
                 return (f"{entry.id} v{entry.version} [{entry.kind}]\n来源：{entry.workspace} · "
-                        f"{entry.source or entry.source_id} · {entry.source_status()}\n"
+                        f"{entry.source_description() or entry.source_id} · {entry.source_status()}\n"
                         f"适用条件：{entry.condition or '按当前任务核对'}\n{entry.text}")
             case ["link", path]:
                 project.link(Path(path))
@@ -66,14 +73,14 @@ def _project_command(raw: str, project: ProjectMemory) -> str:
                 return (f"已发布 {identity}：{project.cwd} → {path}。" if project.publish(identity, Path(path))
                         else "未发布：仅能发布本项目经核实且来源有效的结论或规则。")
             case ["forget", identity]:
-                entry = project.get(identity)
+                entry = project.get(identity, for_management=True)
                 if entry is None:
                     return "未找到有效工程记忆。"
                 if project.forget(identity, expected_version=entry.version):
                     return f"已撤回 {identity} v{entry.version}，本项目和引用方的新检索均失效。"
                 return "受保护或版本已变。"
             case ["correct", identity, *words] if words:
-                entry = project.get(identity)
+                entry = project.get(identity, for_management=True)
                 if entry is None:
                     return "未找到有效工程记忆。"
                 if project.correct(identity, " ".join(words), expected_version=entry.version):

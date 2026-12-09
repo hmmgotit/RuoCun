@@ -25,7 +25,7 @@ from typing import Any, Literal, cast
 from ..config.compat import resolve_env
 from ..session.usage_scope import dispatched, observe_attempt, received
 from . import client, responses
-from .types import ChatMessage, StreamChatOptions, StreamDelta
+from .types import ApiTool, ChatMessage, StreamChatOptions, StreamDelta
 
 # 过载、网关失败和限流候选状态。429 最终还要核对 Retry-After。
 RETRYABLE_STATUS: frozenset[int] = frozenset(
@@ -186,6 +186,8 @@ class ResilientContext:
     resolver_command: tuple[str, ...] | None = None
     on_resolver_start: Callable[[subprocess.Popen[bytes]], None] | None = None
     messages_for_attempt: Callable[[], list[ChatMessage]] | None = None
+    available_tool_names: Callable[[], set[str]] | None = None
+    messages_for_tools: Callable[[list[ApiTool]], list[ChatMessage]] | None = None
 
 
 def bind_request_view(opts: StreamChatOptions, ctx: ResilientContext,
@@ -561,8 +563,44 @@ def streamChatResilient(
     fallback_used = False
     state_out: dict[str, Any] = {}
 
+    retained_names: set[str] | None = None
+
+    def permitted_options() -> StreamChatOptions:
+        nonlocal retained_names
+        current = opts.copy()
+        if ctx.messages_for_attempt and ctx.messages_for_tools is None:
+            current["messages"] = ctx.messages_for_attempt()
+        extra = current.get("extra", {})
+        offered = extra.get("tools", current.get("tools"))
+        if not offered or ctx.available_tool_names is None:
+            return current
+        available = ctx.available_tool_names()
+        retained_names = available if retained_names is None else retained_names & available
+        remaining = [tool for tool in offered if tool["function"]["name"] in retained_names]
+        if len(remaining) == len(offered):
+            return current
+        # Preserve the original definitions/order; a retry can only drop a previously advertised tool.
+        extra = extra.copy()
+        extra.pop("tools", None)
+        current["extra"] = extra
+        current["tools"] = remaining
+        choice = extra.get("tool_choice")
+        if not remaining:
+            current.pop("tools", None)
+            current.pop("parallelToolCalls", None)
+            extra.pop("parallel_tool_calls", None)
+            extra.pop("tool_choice", None)
+        elif (isinstance(choice, dict) and choice.get("type") == "function"
+              and choice.get("function", {}).get("name") not in retained_names):
+            extra.pop("tool_choice", None)
+        return current
+
     def current_options() -> StreamChatOptions:
-        return {**opts, "messages": ctx.messages_for_attempt()} if ctx.messages_for_attempt else opts
+        current = permitted_options()
+        if ctx.messages_for_tools:
+            tools = current.get("extra", {}).get("tools", current.get("tools")) or []
+            current["messages"] = ctx.messages_for_tools(tools)
+        return current
 
     def emit(
         status: Literal["complete", "partial", "failed"],

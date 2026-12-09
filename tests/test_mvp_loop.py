@@ -596,7 +596,9 @@ def test_source_empty_reasoning_retries_with_note_low_effort_and_escalated_budge
     assert session.messages[-2]["role"] == "system"
     guidance = session.messages[-2]["content"]
     assert "耗完预算" in guidance and "先发出一条工具调用" in guidance
-    assert "Bash" in guidance and "Write" in guidance
+    # This registry offers Read only. The retry must not instruct an unavailable shell or file write.
+    assert [tool["function"]["name"] for tool in seen[1]["tools"]] == ["Read"]
+    assert "Bash" not in guidance and "Write" not in guidance
 
 
 def test_source_forced_tools_restore_after_unsupported_choice():

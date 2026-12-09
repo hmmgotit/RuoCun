@@ -11,6 +11,12 @@ from ._insightmem.evidence import body
 from ._insightmem.parse import chunk_spans
 from ._insightmem.ranking import message_behavior, rank_sources
 from ._insightmem.types import Chunk
+from .history_evidence import (
+    identifier_matcher,
+    task_history_query,
+    task_history_sources,
+)
+from .history_output import render_history
 from .history_store import HistoryRow, HistoryStore
 from .history_vectors import history_vectors
 from .project_store import ProjectMemory
@@ -187,6 +193,36 @@ async def search_history(
     )
     if not visible:
         return []
+    return await _rank_rows(project, store, visible, query, limit, source=source,
+                            include_superseded=include_superseded, allow_remote=allow_remote)
+
+
+async def recall_task_history(project: ProjectMemory, text: str, session: str) -> str:
+    """Automatically offer source-bound evidence from other sessions for a new task."""
+    query = task_history_query(text)[:_QUERY_LIMIT]
+    if not query:
+        return ""
+    store = HistoryStore(project)
+    rows = await asyncio.to_thread(store.rows, complete_turns=True)
+    visible, query = await asyncio.to_thread(task_history_sources, rows, query, session)
+    if not visible:
+        return ""
+    hits = await _rank_rows(project, store, visible, query, 2, source=None,
+                            include_superseded=False, allow_remote=True)
+    search = identifier_matcher(query)
+    for hit in hits:
+        match = search(hit.text) if search else None
+        evidence = render_history(hit, max_chars=1180, query=query,
+                                  anchor=hit.start + match.start() if match else None)
+        if evidence:
+            return "[项目历史证据，当前规则和代码须另行核对]\n" + evidence
+    return ""
+
+
+async def _rank_rows(
+    project: ProjectMemory, store: HistoryStore, visible: tuple[HistoryRow, ...], query: str, limit: int,
+    *, source: Path | None, include_superseded: bool, allow_remote: bool,
+) -> list[HistoryHit]:
     chunks, messages = await asyncio.to_thread(_make_chunks, visible)
     refs, documents = await asyncio.to_thread(
         _vector_documents, store, chunks, messages

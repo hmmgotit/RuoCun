@@ -29,8 +29,11 @@ async def _read(args: dict[str, Any], ctx: ToolContext) -> str:
     if ctx.signal.is_set():
         raise InterruptedError("工具调用已取消")
     # 后台线程使用独立的读取记录。回到业务循环再更新共享基线，避免界面同时遍历时遇到写入。
-    worker_ctx = replace(ctx, readFiles=set(), readMeta={}, currentImageData=None, onFileAccessed=None)
+    worker_ctx = replace(ctx, readFiles=set(), readMeta={}, currentImageData=None, onFileAccessed=None,
+                         projectReadReceipts={} if ctx.projectReadReceipts is not None else None)
     text, accessed = await runFileIO(_read_text, absolute, args, worker_ctx)
+    if ctx.projectReadReceipts is not None and worker_ctx.projectReadReceipts and not ctx.signal.is_set():
+        ctx.projectReadReceipts.update(worker_ctx.projectReadReceipts)
     for path in worker_ctx.readFiles:
         ctx.readFiles.add(path)
     for path, meta in worker_ctx.readMeta.items():
@@ -96,6 +99,12 @@ def _read_text(absolute: str, args: dict[str, Any], ctx: ToolContext) -> tuple[s
     if "limit" in args and len(lines) <= args["limit"] and start == 0:
         body += _msg(ctx, f"\n(文件共 {len(lines)} 行,已全部读取;下次读小文件可不传 limit,一次读完)",
                      f"\n(Read all {len(lines)} lines. You can leave limit out when opening small files.)")
+    if ctx.projectReadReceipts is not None and ctx.toolCallId and not ctx.subagentDepth:
+        from ..memory.project_clues import ReadReceipt
+
+        receipt = ReadReceipt.from_read(ctx.executionRoot, absolute, raw, bodyLines)
+        if receipt is not None:
+            ctx.projectReadReceipts[ctx.toolCallId] = receipt
     return body, True
 
 

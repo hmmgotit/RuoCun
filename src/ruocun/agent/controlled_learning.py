@@ -9,7 +9,7 @@ import hashlib
 import json
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -92,7 +92,7 @@ def _validation_command(command: str) -> bool:
 
     复合命令和内联解释器超出识别范围。退出码零只说明命令成功退出。
     """
-    if re.search(r"[;&|`\r\n]", command) or re.search(r"skiptests|skip.test|--skip|(?:^|\s)-x(?:\s|$)", command, re.I):
+    if re.search(r"[;&|`\r\n]", command) or re.search(r"skiptests|skip.test|--skip", command, re.I):
         return False
     try:
         tokens = [token.strip("\"'") for token in shlex.split(command, posix=False)]
@@ -107,6 +107,12 @@ def _validation_command(command: str) -> bool:
         return False
     program = Path(tokens.pop(0)).name.casefold().removesuffix(".exe")
     args = [token.casefold() for token in tokens]
+    if "-x" in args and program not in {"pytest", "py.test"}:
+        if program not in {"python", "python3", "python3.11", "py"} or "-m" not in args:
+            return False
+        module_index = args.index("-m")
+        if args[module_index + 1:module_index + 2] != ["pytest"] or "-x" in args[:module_index]:
+            return False
     if program in {"pytest", "py.test", "mypy"}:
         return True
     if program == "ruff":
@@ -171,7 +177,7 @@ def learningEvidence(messages: Sequence[ChatMessage], *, include_failures: bool 
         if not isinstance(function, dict):
             continue
         name, arguments, text = function.get("name"), _arguments(call), _text(message)
-        if not text or message.get("ruocun_history_refs") or "[[ruocun-derived hr-" in text or findSecrets(text):
+        if not text or message.get("ruocun_history_refs") or "[[ruocun-derived " in text or findSecrets(text):
             continue
         item: dict[str, Any] = {"id": f"t{index}", "tool_call_id": identity, "tool": name, "position": index}
         if include_failures:
@@ -185,6 +191,9 @@ def learningEvidence(messages: Sequence[ChatMessage], *, include_failures: bool 
                 item.update(kind="file", source=path, text=text[:2400])
                 evidence.append(item)
         elif name == "Bash":
+            if "test" in arguments:
+                # Structured checks require the backend receipt, including source and test-definition versions.
+                continue
             command = arguments.get("command")
             if not isinstance(command, str) or len(command) > 1024 or findSecrets(command):
                 continue
@@ -249,7 +258,7 @@ def _relative_source(cwd: Path, source: str) -> str | None:
 
 
 def observeLearningSources(messages: Sequence[ChatMessage], cwd: Path,
-                           snapshots: dict[str, dict[str, str]]) -> None:
+                           snapshots: dict[str, dict[str, str]], *, may_read: Callable[[str], bool] | None = None) -> None:
     """在验证工具保存结果时截取对应的源码版本。每个 tool_call_id 只保存一次快照，空快照也会占位。
 
     重读旧消息时必须沿用旧边界，避免用新文件替代验证当时的字节。本过程观察工具批保存边界。
@@ -276,7 +285,7 @@ def observeLearningSources(messages: Sequence[ChatMessage], cwd: Path,
             if item["kind"] != "file" or item["position"] > check["position"]:
                 continue
             relative = _relative_source(cwd, item["source"])
-            if relative is None or relative in observed:
+            if relative is None or relative in observed or may_read is not None and not may_read(relative):
                 continue
             if len(observed) >= MAX_SOURCE_FILES:
                 break

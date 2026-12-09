@@ -28,6 +28,14 @@ from ..platform.shell_plan import buildShellPlan
 from .execute import ShellToolOutput
 from .paths import classifyPath
 from .sandbox import directoryLease, prepareShellExecutionPlan
+from .test_action import (
+    TEST_ACTION_SCHEMA,
+    TestReceipt,
+    relative_name,
+    test_command_args,
+    test_directory,
+    test_fingerprints,
+)
 from .types import Tool, ToolContext, ToolRejected
 
 _PYTHON_INLINE = re.compile(r"(?:^|[\s;&|])python3?\s+-c\b")
@@ -103,6 +111,10 @@ def _spill_output(content: str, cwd: str, *, workspace_only: bool = False, polic
 
 
 async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
+    if "test" in args:
+        args = test_command_args(args)
+    elif "command" not in args:
+        raise ToolRejected("Bash 需要 command 或 test 参数。")
     lease = directoryLease(args, ctx, background=bool(args.get("background")))
     if "stdoutFile" in args and ctx.shellTask is not None and lease is None:
         try:
@@ -138,7 +150,7 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
                    parent_id: tuple[int, int] | None = None) -> str:
     global _pythonInlineStreak, _pythonInlineNudged
     background = bool(args.get("background"))
-    supported = {"command", "description", "background", "dangerouslyDisableSandbox", "additionalWriteDirectories",
+    supported = {"command", "test", "description", "background", "dangerouslyDisableSandbox", "additionalWriteDirectories",
                  "shell", "timeout_ms", "writeScope", "privateLoopback", "stdoutFile", "hostRetry"}
     unsupported = set(args) - supported
     if unsupported:
@@ -156,6 +168,13 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
             "请直接运行需要完成的前台命令，或将可拆分的工作分步执行。命令未执行。"
         )
     cwd = ctx.cwd or ctx.workspaceRoot
+    test = args.get("test")
+    root = Path(ctx.executionRoot).resolve()
+    if test is not None:
+        try:
+            cwd = str(test_directory(root, test["cwd"]))
+        except (OSError, ValueError) as exc:
+            raise ToolRejected("测试工作目录不可用。") from exc
     inline = bool(_PYTHON_INLINE.search(command))
     if inline:
         for name in _references(command, _TEXT_EXT):
@@ -209,6 +228,10 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
     # 备份由宿主程序写入，子进程沙箱的路径限制在此处也需显式检查。
     backup_notice = _backup_databases(command, plan.cwd, workspace_only=True, policy=execution_plan.sandbox)
     output_callback = ctx.onShellOutput
+    recording = test if ctx.subagentDepth == 0 and ctx.toolCallId and ctx.projectTestReceipts is not None else None
+    source = relative_name(recording["source"]) if recording and "source" in recording else ""
+    pytest_addopts = dict(execution_plan.environment).get("PYTEST_ADDOPTS", "")
+    before, check_before = test_fingerprints(root, recording, ctx.projectSourceReadable, pytest_addopts=pytest_addopts)
     if plan.wslDistribution is None and ctx.managedShell is not None and (os.name == "nt" or background):
         try:
             managed = await ctx.managedShell.execute(execution_plan, execution_signal, background=background,
@@ -256,6 +279,25 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
         except FileNotFoundError as error:
             raise ToolRejected("Shell 启动文件或工作目录不可用，命令未执行。") from error
     ctx.pendingUnverifiedWrites.clear()
+    if (recording and ctx.toolCallId and ctx.projectTestReceipts is not None and not result.aborted
+            and not result.timedOut and isinstance(result.code, int) and result.code not in {125, 126, 127, 9009}):
+        after, check_after = test_fingerprints(root, recording, ctx.projectSourceReadable, pytest_addopts=pytest_addopts)
+        ctx.projectTestReceipts[ctx.toolCallId] = TestReceipt(
+            str(root), relative_name(recording["cwd"]), tuple(recording["argv"]),
+            source if before and after else "", before, after, result.code,
+            check_before if check_before == check_after else "")
+    elif (test is None and not background and ctx.subagentDepth == 0 and ctx.toolCallId
+          and ctx.projectTestReceipts is not None and not result.aborted and not result.timedOut
+          and execution_plan.command == command and "hostRetry" not in args and Path(execution_plan.cwd).resolve() == root):
+        from ..memory.project_test_invocation import observed_pytest
+
+        observed = observed_pytest(command, str(root), result.code, result.stdout + "\n" + result.stderr,
+                                  windows_cmd=os.name == "nt" and shell == "native")
+        if observed and (not observed.targets or len(observed.targets) == 1 and observed.targets[0].endswith(".py")
+                         and ctx.projectSourceReadable and ctx.projectSourceReadable(observed.targets[0])):
+            test_target = observed.targets[0] if observed.targets else ""
+            ctx.projectTestReceipts[ctx.toolCallId] = TestReceipt(
+                str(root), ".", observed.argv, test_target, "", "", observed.exit_code, observed_condition=observed.condition)
     if ctx.headless and ctx.todoWriteRequired is not None and (
         result.code in {132, 134, 135, 136, 139}
         or _CRASH.search(result.stdout + result.stderr)
@@ -294,12 +336,14 @@ execShellTool = Tool(
         "PowerShell/pwsh/Bash须显式调用，按实际方言审批；非Windows使用/bin/sh。"
         "默认不设时限，可用 timeout_ms 指定毫秒数。Ctrl+C停止当前前台受管树；已绑定可恢复后端时支持background=true及同run转后台。"
         "Shell退出后遗留的受管子孙也会停止。查询内容用Grep、查路径用Glob、读文件用Read。"
+        "运行测试时优先传 test（cwd、argv、可选 source），能够记录测试进程真实退出码。"
         "执行位置由用户的会话沙箱开关决定。开启沙箱而后端不可用时停止启动。"
         "沙箱可用 additionalWriteDirectories 请求额外写目录，writeScope 指定授权时长。"
     ),
     schema={
         "type": "object",
         "properties": {
+            "test": TEST_ACTION_SCHEMA,
             "command": {"type": "string", "description": "要执行的Shell命令；Windows默认cmd，其他解释器显式调用"},
             "shell": {"type": "string", "enum": ["native", "linux"],
                       "description": "Windows 下需要任务内 TCP 服务的前台测试选 linux，使用 WSL2 /bin/sh 和独立回环。服务及客户端须在同次调用中启动。native 使用原生 Shell。"},
@@ -316,7 +360,7 @@ execShellTool = Tool(
             "additionalWriteDirectories": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 8,
                                            "description": "请求额外可写的绝对目录；按权限模式及 writeScope 审批。WSL2 中按顺序映射到 /grants/1、/grants/2 等。"},
         },
-        "required": ["command"],
+        "anyOf": [{"required": ["command"]}, {"required": ["test"]}],
         "additionalProperties": False,
     },
     capability="exec", handler=_handler,

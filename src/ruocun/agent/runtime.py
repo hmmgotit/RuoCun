@@ -29,6 +29,7 @@ from typing import Any, Literal, cast
 from ..approval.stdin_prompt import currentTerminalApproval
 from ..approval.types import ApprovalDecision, ApprovalRequest
 from ..client.resilient import (
+    AttemptRecord,
     ResilientContext,
     ResilientResult,
     bind_request_view,
@@ -70,8 +71,7 @@ from ..i18n.i18n import (
 from ..memory.command import isMutatingMemoryCommand, memoryCommand
 from ..memory.consolidate import maybeConsolidate
 from ..memory.gc import MemoryPruneUnconfirmed, gcMemories
-from ..memory.history_output import render_history
-from ..memory.history_search import search_history
+from ..memory.history_search import recall_task_history
 from ..memory.history_store import HistoryStore
 from ..memory.inject import StartupMemorySnapshot, buildStartupMemorySnapshot
 from ..memory.memory_audit import (
@@ -81,6 +81,7 @@ from ..memory.memory_audit import (
 )
 from ..memory.project_projection import mark_derived, memory_versions, workspace_view
 from ..memory.project_store import ProjectMemory
+from ..memory.remote_checks import RemoteChecks, RemoteReceipt
 from ..memory.retrieval import buildMemoryChecks, buildTaskMemory
 from ..memory.store import MemoryStore
 from ..memory.types import Scope
@@ -155,6 +156,7 @@ from ..tools.managed_shell import ManagedShellManager
 from ..tools.memory_read import makeMemoryReadTool
 from ..tools.memory_write import makeMemoryWriteTool
 from ..tools.registry import ToolRegistry
+from ..tools.remote_check import makeRemoteCheckTool
 from ..tools.sandbox import shellSandboxLabel
 from ..tools.skill_install import makeSkillInstallTool
 from ..tools.tool_batch import BatchCall
@@ -191,6 +193,7 @@ from .foreground_recovery import (
 )
 from .input_broker import InputBroker
 from .loop import TurnResult, run_turn, sanitizeHistoryForResume
+from .project_clue_recall import TaskClueRecall
 from .project_commands import projectCommand
 from .project_learning import capture_project_turn
 from .recovery_inspection import inspectRecovery
@@ -331,6 +334,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--reflect-memory", action="store_true")
     parser.add_argument("--memory-learning", choices=("off", "controlled"), default="off")
     parser.add_argument("--project-memory-write", type=Path, help="显式允许批处理积累到当前工作区")
+    parser.add_argument("--remote-checks", type=Path, help="当前工作区的远端检查配置文件")
     parser.add_argument("--reflect-challenger", action="store_true")
     parser.add_argument("--obs", action="store_true")
     parser.add_argument("--verbose", "--debug", action="store_true")
@@ -422,7 +426,8 @@ def _parse_cli(arguments: Sequence[str]) -> argparse.Namespace:
     # 首个凭据决定配置，其余凭据值仍属于敏感数据。
     # 把它们也从候选提示参数中去除，避免发给模型。
     flags.update(raw[index + 1] for index, token in enumerate(raw[:-1]) if token == "--api-key")
-    for flag, attribute in (("--config", "config"), ("--cwd", "cwd"), ("--project-memory-write", "project_memory_write")):
+    for flag, attribute in (("--config", "config"), ("--cwd", "cwd"), ("--project-memory-write", "project_memory_write"),
+                            ("--remote-checks", "remote_checks")):
         for position, token in enumerate(raw):
             if token.startswith(f"{flag}="):
                 setattr(args, attribute, Path(token.partition("=")[2]))
@@ -616,7 +621,15 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     import sqlite3
 
     memory_store = MemoryStore(cwd, user_root, extension_sources)
-    project_memory = ProjectMemory(user_root, cwd)
+    remote = None
+    remote_receipts: dict[str, RemoteReceipt] = {}
+    if args.remote_checks is not None:
+        try:
+            remote = RemoteChecks.load(args.remote_checks, cwd)
+        except (OSError, ValueError) as exc:
+            raise CliError("远端检查配置无法加载，请核对位置、工作区和检查定义。") from exc
+        registry.register(makeRemoteCheckTool(remote, cwd, remote_receipts))
+    project_memory = ProjectMemory(user_root, cwd, remote_checks=remote)
     project_history_store = HistoryStore(project_memory)
 
     def project_writable() -> bool:
@@ -635,10 +648,6 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     register_memory_tools()
     registry.register(makeArchiveReadTool())
     tool_definitions = registry.toApiTools()
-    tool_summaries = "\n".join(
-        f"- {entry['function']['name']}: {entry['function'].get('description', '')}"
-        for entry in tool_definitions
-    )
     skill_controls = SkillControls(user_root, cwd)
     skill_discovery = SkillDiscovery(cwd, disk_enabled=not no_disk_skills)
     agent_definitions = await loadAgentDefinitions(cwd, user_root, extension_sources, env=env, disabled=no_disk_skills)
@@ -676,38 +685,44 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                                                          tracked=project_memory.enabled, project=project_memory))
     memory_text = startup_snapshot.text
 
-    def system_prompt(selected_model: str) -> str:
-        engineering_enabled = not args.no_memory and project_memory.enabled
-        memory_contract = ("MemoryRead/MemoryWrite按需读写原生分域记忆，启动注入可关闭。" if engineering_enabled else
-                           "MemoryRead/MemoryWrite按需读写原生分域记忆；启动注入可关闭，维护不会改写本进程已选择的记忆前缀。")
+    def system_prompt(selected_model: str, offered: list[dict[str, Any]] | None = None) -> str:
+        definitions = tool_definitions if offered is None else offered
+        names = {tool["function"]["name"] for tool in definitions}
+        # The API carries each full schema. Only repeat the names in its original order.
+        menu = "\n".join(f"- {tool['function']['name']}" for tool in definitions)
         text = buildSystemPrompt({
-            "modelId": selected_model, "toolSummaries": tool_summaries,
+            "modelId": selected_model, "toolSummaries": menu or "（无）", "availableTools": names,
             "platform": sys.platform, "interactive": not bool(args.prompt),
             "projectInstructions": project_text, "memories": memory_text, "sandboxEnabled": args.sandbox,
         })
-        catalog = skillCatalogLines(skills)
+        catalog = skillCatalogLines(skills) if "Skill" in names else ""
         if catalog:
             text += SKILLS_HEADER + catalog
-        text += agentCatalog(env, selected_model, definitions=agent_definitions)
+        if "Agent" in names:
+            text += agentCatalog(env, selected_model, definitions=agent_definitions)
         text += ("\n\n当前版本能力约束（覆盖模板中尚未实现的高级能力）：\n"
-               "可用Read、Write、Edit、ListDir、Glob、Grep、Bash、TodoWrite、Skill及ToolSearch/规划工具；SkillInstall按需加载。"
-               "AskUserQuestion可提问/多选/先讨论；SendUserMessage可向用户展示正文和附件；NotifyUser按需提供终端提示。"
-               "输入支持文本与显式附图，图片按所选模型能力处理；Read可提供图片；Windows Bash默认使用cmd，显式解释器按实际方言审批。"
-               "安全调用最多8路并发，写入与命令执行独占；Shell可按明确后台许可保留同一执行，BashOutput读日志、KillShell请求停止。"
-               "TaskWait可单独等待当前会话后台Shell或子代理的固定运行，事件或用户输入唤醒。"
-               "Agent可同步或后台派发子代理。fork复用父请求的模型和工具；worktree与remote都用本机Git工作树。"
-               "TaskOutput读取子代理输出，TaskStop请求停止。"
-               "进程取消请求与终态确认分开；其它扩展仅使用已注册工具及当前可见命令。"
-               "工具按分层权限与有效模式裁决；plan限制普通文件写入和命令执行，记忆按其工具权限；auto分类失败转人工确认。"
-               "支持静态Skills、文件访问发现、本地/Git安装、按需正文适配和上下文压缩。"
-               f"{memory_contract}"
-               "摘要失败保留原上下文并停止本轮。其它未列工具只能通过当前文字交互请求用户决定。")
-        if engineering_enabled:
+                 "本次能调用的工具以请求附带的工具定义为准。工具按分层权限与有效模式裁决。"
+                 "plan 限制普通文件写入和命令执行，记忆按其工具权限；auto 分类失败转人工确认。"
+                 "输入支持文本与显式附图，图片按所选模型能力处理。"
+                 "安全调用最多 8 路并发，写入与命令执行独占。进程取消请求与终态确认分开。"
+                 "摘要失败保留原上下文并停止本轮。需要新增权限时通过当前界面请用户决定。")
+        if "Bash" in names:
+            text += "Windows Bash 默认使用 cmd，显式解释器按实际方言审批。命令执行独占，后台执行需要明确许可。"
+        if "Agent" in names:
+            text += "Agent 可同步或后台派发子代理。fork 复用父请求的模型和工具；worktree 与 remote 都用本机 Git 工作树。"
+        if "TaskWait" in names:
+            text += "TaskWait 可单独等待当前会话的后台任务，由完成事件或用户输入唤醒。"
+        if "MemoryRead" in names or "MemoryWrite" in names:
+            text += "原生记忆按域隔离，启动注入可关闭。记忆维护不会改写本进程已选择的记忆前缀。"
+        if not args.no_memory and project_memory.enabled:
             text += ("\n工程记忆记录当时的事实和条件。以当前要求、源码和测试决定本次交付。"
                      "这次例外只适用于本次，明确长期更正时才改变指定规则。"
-                     "对照当前代码核实旧经验，在 Todo 中安排相关验证，只凭本次工具结果报告通过。"
-                     "两条业务约定确有冲突且影响交付、现有依据无法决定时，再向用户澄清。"
-                     "使用 MemoryRead 的 project: 查询或工程 ID 查看证据。明确忘记或更正时用 MemoryWrite 提交并报告回执。")
+                     "对照当前代码核实旧经验，只凭本次工具结果报告通过。"
+                     "两条业务约定确有冲突且影响交付、现有依据无法决定时，再向用户澄清。")
+            if "MemoryRead" in names:
+                text += "使用 MemoryRead 的 project: 查询或工程 ID 查看证据。"
+            if "MemoryWrite" in names:
+                text += "明确忘记或更正时用 MemoryWrite 提交并报告回执。"
         if terminal_session and getLang() == "zh":
             text += ("\n\n中文终端思考语言：除非用户明确指定思考语言，推理正文始终使用简体中文。"
                      "即使输入或工具结果包含英文也保持中文思考。代码、命令和标识符保留原文。")
@@ -769,10 +784,12 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         return await conversation.worker.archive_read(identity, offset=offset, limit=limit)
     ctx.archiveRead = read_current_archive
     async def refresh_system_prompt(*, sanitize: bool = False) -> None:
+        nonlocal prompt
         history = sanitizeHistoryForResume(session.messages) if sanitize else session.messages
-        prompt = system_prompt(session.model)
-        messages = [{"role": "system", "content": prompt}, *history[1:]]
+        refreshed = system_prompt(session.model, api_tools())
+        messages = [{"role": "system", "content": refreshed}, *history[1:]]
         await conversation.replace_context(session, messages, reset_prompt=False)
+        prompt = refreshed
     # 清单只采用已提交、成功配对的 TodoWrite，避免展示尚未生效的待办状态。
     tool_results = {m.get("tool_call_id"): m.get("content", "") for m in session.messages
                     if m.get("role") == "tool"}
@@ -974,15 +991,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
     ctx.notifyUser = notify_user
     def search_tools(query: str) -> str:
-        deferred = registry.searchAndActivateDeferred(query, ctx.lang)
-        if not registry.countMcpTools():
-            return deferred
-        external = registry.searchAndActivateMcp(query)
-        hits = [value for value in (deferred, external) if not value.startswith("没有")]
-        return "\n\n".join(hits) if hits else external
+        return registry.searchTools(query, ctx.lang, permissions.deniedTools())
 
     ctx.searchTools = search_tools
-    streamed = False
+    plain_line_open = False
     theme_background: Literal["dark", "light"] = "dark"
 
     def render_value(value: Any) -> Any:
@@ -1001,19 +1013,27 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         return cast(dict[str, Any], render_value(message))
 
     def assistant_saved(message: dict[str, Any]) -> None:
+        nonlocal plain_line_open
         if deck_events is not None:
             deck_events.assistantDone(render_message(message))
         if broker is not None:
             update_terminal_status()
             broker.emit_event("assistant_done", message=render_message(message))
+        elif plain_line_open and message.get("tool_calls"):
+            # 工具执行前结束这条回复的 stdout 行，Deck 已收到消息完成事件。
+            output("\n", end="")
+            plain_line_open = False
 
+    task_clues: TaskClueRecall | None = None
     controlled_sources: dict[str, dict[str, str]] = {}
 
     def tool_saved(call: dict[str, Any], message: dict[str, Any]) -> None:
+        if task_clues is not None:
+            task_clues.record_tool(ctx, call, conversation.redact(message["content"]), memory_audit)
         if ((getattr(args, "memory_learning", "off") == "controlled" or project_writable()) and not args.no_memory
                 and "__tracking_failed__" not in controlled_sources):
             try:
-                observeLearningSources(session.messages, cwd, controlled_sources)
+                observeLearningSources(session.messages, cwd, controlled_sources, may_read=permissions.mayReadForRecovery)
             except (OSError, ValueError, TypeError):
                 # 主工具既已确认，附带观察失败时仍应交付原结果。
                 # 本轮因此没有可接受的技术证据。
@@ -1038,7 +1058,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             }))
 
     def delta(value: StreamDelta) -> None:
-        nonlocal streamed
+        nonlocal plain_line_open
         kind = value.get("kind")
         if deck_events is not None:
             if kind == "content":
@@ -1048,11 +1068,13 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             elif kind == "tool_call":
                 deck_events.toolStart({"name": render_value(str(value.get("name", "")))})
         if kind == "content":
-            streamed = True
+            text = str(value.get("text", ""))
             if broker is not None:
-                broker.emit_event("content", text=render_value(str(value.get("text", ""))))
+                broker.emit_event("content", text=render_value(text))
             else:
-                output(str(value.get("text", "")), end="")
+                output(text, end="")
+                if text:
+                    plain_line_open = not text.endswith("\n")
         elif broker is not None and kind == "reasoning":
             broker.emit_event("reasoning", text=render_value(str(value.get("text", ""))))
         elif broker is not None and kind == "tool_call":
@@ -1092,17 +1114,34 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     ctx.cacheAudit, ctx.auditRedact = cache_sink, conversation.redact
     request_number = 0
 
+    def readable_clue(root: Path, relative: str) -> bool:
+        try:
+            local_path = (root / relative).relative_to(cwd)
+        except ValueError:
+            return False
+        return permissions.mayReadForRecovery(local_path.as_posix())
+
     def project_memory_view(
         workspace: str, messages: list[dict[str, Any]],
         observed_history: Callable[[list[list[str]]], None] | None = None,
         *, history_project: ProjectMemory | None = None,
     ) -> list[dict[str, Any]]:
         root = Path(workspace).resolve()
-        local_project = project_memory if root == cwd else ProjectMemory(user_root, root)
+        local_project = project_memory if root == cwd else ProjectMemory(
+            user_root, root, source_readable=readable_clue, command_readable=permissions.mayRecallTestCommand)
         local_store = memory_store if root == cwd else MemoryStore(root, user_root, compat.DEFAULT_COMPATIBILITY)
-        return workspace_view(local_store, local_project, messages, enabled=not args.no_memory,
+        if observed_history is not None:
+            observed_history([])
+        visible = workspace_view(local_store, local_project, messages, enabled=not args.no_memory,
                               allow_history=not args.eval, history_project=history_project,
+                              clue_readable=lambda relative: readable_clue(root, relative),
                               observed_history=observed_history)
+        if (observed_history is not None and history_project is not None and root == cwd
+                and not args.eval and not args.no_memory and (project_memory.enabled or project_history_store.enabled)):
+            from .execution_memory import execution_memory_view
+
+            return execution_memory_view(visible)
+        return visible
 
     ctx.projectMemoryView = project_memory_view
     ctx.projectHistoryView = project_memory_view
@@ -1111,11 +1150,26 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         opts: StreamChatOptions, context: ResilientContext, *,
         observed_history: Callable[[list[list[str]]], None] | None = None,
     ) -> ResilientResult:
-        opts, context = bind_request_view(
-            opts, context, lambda msgs: project_memory_view(
-                ctx.cwd or ctx.workspaceRoot, msgs, observed_history, history_project=project_memory,
-            ),
-        )
+        def permitted_memory(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return project_memory_view(ctx.cwd or ctx.workspaceRoot, messages, observed_history,
+                                       history_project=project_memory)
+
+        messages = opts.get("messages", [])
+        if (observed_history is not None and context.messages_for_attempt is None and messages
+                and messages[0].get("role") == "system" and messages[0].get("content") == prompt):
+            # Only the primary runtime owns this system message. Re-render its template before checking memory
+            # references so a retry cannot put withdrawn text or authority from an earlier menu back on the wire.
+            request_model = opts["model"]
+
+            def for_tools(offered: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                system = {**messages[0], "content": system_prompt(request_model, offered)}
+                return permitted_memory([system, *messages[1:]])
+
+            offered = opts.get("extra", {}).get("tools", opts.get("tools")) or []
+            opts = {**opts, "messages": for_tools(offered)}
+            context = replace(context, messages_for_tools=for_tools)
+        else:
+            opts, context = bind_request_view(opts, context, permitted_memory)
         if opts.get("tools"):
             opts = opts.copy()
             opts["extra"] = {"reasoning_effort": compat.reasoning_effort(env), **opts.get("extra", {})}
@@ -1399,7 +1453,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         return item
 
     async def consume_user(input_id: str) -> bool:
-        nonlocal prompt_rejected, exit_code, current_input_id, current_original
+        nonlocal prompt_rejected, exit_code, current_input_id, current_original, task_clues
+        next_clues: TaskClueRecall | None = None
         item = next(entry for entry in conversation.queued_inputs() if entry.input_id == input_id)
         original = originalInput(item.payload)
         submitted_by_user = input_id in human_submissions
@@ -1436,7 +1491,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         task_memory = None
         task_root = Path(ctx.cwd or ctx.workspaceRoot).resolve()
         task_store = memory_store if task_root == cwd else MemoryStore(task_root, user_root, compat.DEFAULT_COMPATIBILITY)
-        task_project = project_memory if task_root == cwd else ProjectMemory(user_root, task_root)
+        task_project = project_memory if task_root == cwd else ProjectMemory(
+            user_root, task_root, source_readable=readable_clue, command_readable=permissions.mayRecallTestCommand)
         project_reads = not args.no_memory and task_project.enabled
         history_reads = not args.no_memory and not args.eval and project_history_store.enabled
         if (not outcome.block and not args.no_memory
@@ -1448,22 +1504,23 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             history_text = ""
             if history_reads:
                 try:
-                    history_query = conversation.redact(query)
-                    hits = await search_history(project_memory, history_query, limit=2, include_superseded=False)
-                    for hit in hits:
-                        history_text = render_history(hit, max_chars=1180, query=history_query)
-                        if history_text:
-                            history_text = "[项目历史证据，当前规则和代码须另行核对]\n" + history_text
-                            break
+                    history_text = await recall_task_history(project_memory, conversation.redact(query), selected)
                 except (OSError, sqlite3.Error, StoreError, ValueError):
                     output("历史搜索暂不可用，本轮继续。")
             max_items = 1 if history_text else 2
             max_chars = 2400 - (len(history_text) + 2 if history_text else 0)
             if project_reads:
                 from ..memory.project_search import buildProjectRecall
+                next_clues = TaskClueRecall(task_project, input_id, conversation.redact(query), max_items, max_chars,
+                                            clue_readable=lambda relative: readable_clue(task_root, relative))
+                opening = await next_clues.opening()
+                memory_audit.clue_lookup(input_id, "opening", "", list(opening.ids))
                 task_memory = await buildProjectRecall(task_store, task_project, query,
                     startup=startup_snapshot if task_root == cwd else StartupMemorySnapshot(),
-                    maxItems=max_items, maxChars=max_chars)
+                    include_clues=False, maxItems=max_items - len(opening.ids),
+                    maxChars=max(0, max_chars - len(opening.text) - (2 if opening.text else 0)))
+                next_clues.max_items -= len(task_memory.ids)
+                next_clues.max_chars = max(0, max_chars - len(task_memory.text) - (2 if task_memory.text else 0))
             elif controlled_learning:
                 task_memory = await buildMemoryChecks(task_store, query,
                     startup=startup_snapshot if task_root == cwd else StartupMemorySnapshot(),
@@ -1483,6 +1540,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             deck.input(input_id, accepted)
         prompt_rejected = outcome.block
         if accepted:
+            task_clues = next_clues
             current_input_id = input_id
             ctx.webAccess = ctx.webAccess.next_turn()
             accounting.accept(input_id)
@@ -1549,7 +1607,11 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             approvalPrompt=approval_prompt,
             projectTrusted=onboarding_trust,
             readOnlyRoots=[user_root / "skills", user_root / "plugins"],
+            controlFiles=(args.remote_checks,) if args.remote_checks is not None else (),
         )
+        project_memory.source_readable = readable_clue
+        project_memory.command_readable = permissions.mayRecallTestCommand
+        ctx.projectSourceReadable = lambda path: readable_clue(Path(ctx.executionRoot), path)
         if permissions.projectReview.proposed != permissions.projectReview.approved:
             output("项目权限规则有待认可变更。使用 /permissions review 查看并整批认可。")
         task_directory = sessions_root / selected
@@ -2008,7 +2070,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         recovery.activate_continuation = activate_continuation
 
         def api_tools() -> list[dict[str, Any]]:
-            return apiToolsForMode(registry, "plan" if permissions.getMode() == "plan" else "normal", ctx.lang)
+            return apiToolsForMode(registry, "plan" if permissions.getMode() == "plan" else "normal", ctx.lang,
+                                   denied=permissions.deniedTools())
 
         permission_commands = asyncio.Lock()
 
@@ -2084,10 +2147,11 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 await account_io(lambda: profiles_store.readAccountProfilesForWrite(config_file))
                 prepared_model = None
                 if qualify is not None:
+                    offered = api_tools()
                     prepared_model = await context_manager.prepare_model_change(cast(StreamChatOptions, {
                         **options, "model": qualify["model"], "baseUrl": qualify["baseUrl"],
-                        "apiKey": qualify["key"], "provider": qualify["provider"], "tools": api_tools(),
-                    }), system_prompt(qualify["model"]))
+                        "apiKey": qualify["key"], "provider": qualify["provider"], "tools": offered,
+                    }), system_prompt(qualify["model"], offered))
                 call_id = "account-command-" + uuid.uuid4().hex
                 await conversation.intent(call_id, "AccountMutation", json.dumps({"action": action, "target": target}), True)
                 try:
@@ -2222,10 +2286,20 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
         async def run(signal_event: threading.Event, boundary: Callable[[], Awaitable[None]], generation: int) -> TurnResult:
             nonlocal controlled_signal, recovered_batches, claimed_recovery_input
-            nonlocal active, cancelled, streamed, last_result, exit_code, preserve_pause, prompt_language
+            nonlocal active, cancelled, plain_line_open, last_result, exit_code, preserve_pause, prompt_language
             assert scheduler is not None
             current_scheduler = scheduler
             assert background is not None
+            from .execution_memory import single_line_reply
+
+            completed_reply_only = not interactive and single_line_reply(session.messages)
+
+            def emit_saved_reply(message: dict[str, Any]) -> None:
+                assistant_saved(message)
+                if (completed_reply_only and current_scheduler.is_current(generation) and not signal_event.is_set()
+                        and not message.get("tool_calls") and isinstance(message.get("content"), str)):
+                    output(message["content"])
+
             resumed_batches, recovered_batches = recovered_batches, 0
             first_recovered_request = bool(resumed_batches)
             if not account_available:
@@ -2248,8 +2322,12 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 await refresh_system_prompt()
                 prompt_language = language
             controlled_sources.clear()
+            remote_receipts.clear()
+            observe_clues = not args.no_memory and project_memory.enabled and Path(ctx.cwd or ctx.workspaceRoot).resolve() == cwd
+            ctx.projectReadReceipts = {} if observe_clues else None
+            ctx.projectTestReceipts = {} if observe_clues else None
             preserve_pause = False
-            active, streamed = True, False
+            active, plain_line_open = True, False
             accessed: list[str] = []
             installed_scopes: list[InstallScope] = []
             used_skills: list[str] = []
@@ -2388,18 +2466,63 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             wake_lock = acquireWakeLock(environ=env)
             response_refs: list[list[str]] = []
 
+            async def clue_preflight(opts: StreamChatOptions) -> StreamChatOptions:
+                active_clues = task_clues
+                supplement = ""
+                if active_clues is not None and active_clues.project.cwd == Path(ctx.cwd or ctx.workspaceRoot).resolve():
+                    previous = active_clues.trigger
+                    await active_clues.followup()
+                    if active_clues.trigger != previous:
+                        memory_audit.clue_lookup(active_clues.input_id, active_clues.trigger,
+                                                 active_clues.trigger_call, list(active_clues.pending.ids))
+                    supplement = active_clues.pending.text
+                return await context_manager.before_request(opts, supplement=supplement)
+
             def tracked_request(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
                 response_refs.clear()
 
                 def observe(refs: list[list[str]]) -> None:
-                    for ref in refs:
-                        if ref not in response_refs:
-                            response_refs.append(ref)
+                    response_refs[:] = refs
 
-                return request(opts, context, observed_history=observe)
+                active_clues = task_clues
+                final_attempt_ids: list[str] = []
+                if active_clues is not None:
+                    active_clues.request += 1
+
+                def audit_attempt(attempt: AttemptRecord) -> None:
+                    final_attempt_ids.clear()
+                    if context.on_attempt is not None:
+                        context.on_attempt(attempt)
+                    if active_clues is None or attempt.http_status is None:
+                        return
+                    for row in active_clues.candidates:
+                        if [row.id, str(row.version)] in response_refs:
+                            final_attempt_ids.append(row.id)
+                            if row.id not in active_clues.sent_ids:
+                                active_clues.sent_ids.add(row.id)
+                                try:
+                                    active_clues.project.touch(row.id, row.version)
+                                except (OSError, sqlite3.Error, ValueError):
+                                    pass  # Retention bookkeeping cannot undo a completed HTTP delivery.
+                            memory_audit.clue_sent(active_clues.input_id, active_clues.request, row.id, row.source_id,
+                                                   active_clues.trigger, active_clues.trigger_call, active_clues.evidence,
+                                                   attempt.index, attempt.http_status)
+
+                response = request(opts, replace(context, on_attempt=audit_attempt), observed_history=observe)
+                if active_clues is not None:
+                    if response.status == "complete":
+                        active_clues.mark_sent(final_attempt_ids)
+                    elif active_clues.sent_ids:
+                        active_clues.mark_sent([])
+                    else:
+                        active_clues.sent_rows.clear()
+                return response
 
             def protect_response(message: dict[str, Any]) -> None:
-                ctx.historySourceRefs = tuple(ref for ref, _ in response_refs)
+                if task_clues is not None and message.get("role") == "assistant" and not message.get("tool_calls"):
+                    for row in task_clues.sent_rows:
+                        memory_audit.clue_action(task_clues.input_id, task_clues.request, row.id, "", "", "no_tool_action")
+                ctx.historySourceRefs = tuple(ref for ref, _ in response_refs if ref.startswith("hr-"))
                 if response_refs:
                     message["ruocun_history_refs"] = list(response_refs)
 
@@ -2415,18 +2538,18 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         on_boundary=model_boundary, wait_control=control,
                         on_tool_boundary=None if args.no_skills else publish_skills,
                         events=TurnEvents(
-                            on_delta=delta, on_tool_result=tool_result, notice=output,
+                            on_delta=None if completed_reply_only else delta, on_tool_result=tool_result, notice=output,
                             prepare_assistant=protect_response,
                             prepare_tool=protect_response,
-                            on_assistant_saved=assistant_saved if broker is not None or deck is not None else None,
+                            on_assistant_saved=emit_saved_reply,
                             on_tool_message=(
-                                tool_saved if broker is not None or deck is not None or controlled_learning or project_writable() else None
+                                tool_saved if broker is not None or deck is not None or controlled_learning or task_clues or project_writable() else None
                             ),
                             accepts_delta=lambda: scheduler is not None and scheduler.is_current(generation),
                             on_tool_batch_saved=save_recovery_batch,
                         ),
                         context_hooks=ContextHooks(
-                            compact=context_manager.recover_overflow, request_preflight=context_manager.before_request,
+                            compact=context_manager.recover_overflow, request_preflight=clue_preflight,
                         ),
                         policy=TurnPolicy(
                             max_turns=context_manager.max_turns, budget_hard=context_manager.budget_hard,
@@ -2460,7 +2583,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         accepted_messages = conversation.redacted_messages(session.messages)
                         await asyncio.to_thread(capture_project_turn, project_memory,
                             accepted_messages, session_id=selected, lineage=projection_state["lineage"],
-                            original_user=current_original, source_snapshots=controlled_sources)
+                            original_user=current_original, source_snapshots=controlled_sources,
+                            remote_receipts=remote_receipts, read_receipts=ctx.projectReadReceipts,
+                            test_receipts=ctx.projectTestReceipts)
                         if controlled_learning:
                             from .project_learning import prepare_project_reflection
                             project_plan = await asyncio.to_thread(prepare_project_reflection, project_memory,
@@ -2510,7 +2635,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 claimed_recovery_input = None
             if broker is not None:
                 await broker.drain_render()
-            elif streamed:
+            elif plain_line_open:
                 output("")
             if result.error:
                 if broker is not None:
@@ -3053,7 +3178,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 try:
                     history_command = args_text[:2] == ["project", "history"]
                     command_root = cwd if history_command else Path(ctx.cwd or ctx.workspaceRoot).resolve()
-                    command_project = project_memory if command_root == cwd else ProjectMemory(user_root, command_root)
+                    command_project = project_memory if command_root == cwd else ProjectMemory(
+                        user_root, command_root, source_readable=readable_clue, command_readable=permissions.mayRecallTestCommand)
                     command_store = memory_store if command_root == cwd else MemoryStore(command_root, user_root, compat.DEFAULT_COMPATIBILITY)
                     enabling = args_text == ["project", "enable"] and not command_project.enabled
                     history_enabling = args_text[:3] == ["project", "history", "enable"] and not HistoryStore(command_project).enabled

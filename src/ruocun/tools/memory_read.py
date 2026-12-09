@@ -74,7 +74,8 @@ def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None,
             if project is None or not cwd.is_dir():
                 return "当前执行工作区未绑定此记忆库。"
             local_store = MemoryStore(cwd, project.user_root, DEFAULT_COMPATIBILITY, today=store.today)
-            local_project = ProjectMemory(project.user_root, cwd)
+            local_project = ProjectMemory(project.user_root, cwd, source_readable=project.source_readable,
+                                          command_readable=project.command_readable)
             return await makeMemoryReadTool(local_store, local_project, allow_history=allow_history).handler(args, ctx)
         query = ctx.auditRedact(original_query) if ctx.auditRedact is not None else original_query
         if request_history:

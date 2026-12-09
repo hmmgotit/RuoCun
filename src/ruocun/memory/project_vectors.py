@@ -34,6 +34,7 @@ class VectorSource:
     identity: str
     version: str
     text: str
+    source_status: Callable[[], str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,14 +194,16 @@ def _vectors(project: ProjectMemory, profile: _Profile, signature: str, sources:
                                      and not findSecrets(s.text)))]
     missing = [s for s in sources if (s.identity, s.version) not in cache]
     for start in range(0, len(missing), 12):
-        if _profile(project) != profile:
-            return {}
         batch = missing[start:start + 12]
         if profile.mode == "remote":
+            # 外部编码要发送正文；数据库仍有这一版本，不代表远端文件仍可核对。
+            batch = [s for s in batch if s.source_status is None or s.source_status() == "来源一致"]
             active = live()
             batch = [s for s in batch if (s.identity, s.version) in active]
         if not batch:
             continue
+        if _profile(project) != profile:
+            return {}
         embeddings = _encode(profile, signature, [s.text for s in batch])
         with project.index_connection(write=True) as conn:
             current = conn.execute("SELECT generation FROM pm_vector_config WHERE owner=?", (owner,)).fetchone() if (
@@ -212,12 +215,14 @@ def _vectors(project: ProjectMemory, profile: _Profile, signature: str, sources:
             conn.executemany("INSERT OR REPLACE INTO pm_vector_index VALUES(?,?,?,?,?)",
                              ((owner, signature, s.identity, s.version, json.dumps(v)) for s, v in valid))
         cache.update({(s.identity, s.version): v for s, v in valid})
-    if (query is None or _profile(project) != profile or
-            (profile.mode == "remote" and (time.monotonic() >= deadline or findSecrets(query)))):
+    if query is None or (profile.mode == "remote" and (time.monotonic() >= deadline or findSecrets(query))):
         return {}
+    sources = [s for s in sources if (s.identity, s.version) in cache]
+    if profile.mode == "remote":
+        sources = [s for s in sources if s.source_status is None or s.source_status() == "来源一致"]
     active = live()
-    sources = [s for s in sources if (s.identity, s.version) in active and (s.identity, s.version) in cache]
-    if not sources:
+    sources = [s for s in sources if (s.identity, s.version) in active]
+    if not sources or _profile(project) != profile or (profile.mode == "remote" and time.monotonic() >= deadline):
         return {}
     q = _encode(profile, signature, [query], query=True)[0]
     result = {}

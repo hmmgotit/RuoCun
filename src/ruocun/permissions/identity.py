@@ -2,14 +2,21 @@
 
 import hashlib
 import json
+from collections.abc import Iterable
 
-from .rules import CallIdentity
+from .rules import CallIdentity, parseRule
 
 _MAP = {"Bash": ("Bash", "command"), "Read": ("Read", "path"), "Edit": ("Edit", "path"),
         "NotebookEdit": ("Edit", "path"), "Write": ("Write", "path"), "ListDir": ("LS", "path"),
         "Grep": ("Grep", "path"), "Glob": ("Glob", "glob"), "WebFetch": ("WebFetch", "url"),
         "WebSearch": ("WebSearch", "query"), "FetchLockedWheels": ("FetchLockedWheels", "lock"),
         "PushBranch": ("PushBranch", "branch"), "ArchiveRead": ("ArchiveRead", "id")}
+
+
+def deniedToolNames(deny: Iterable[str]) -> set[str]:
+    """Translate only whole-tool denies through the same identities used at dispatch."""
+    denied = {rule["tool"] for rule in map(parseRule, deny) if "specifier" not in rule}
+    return (denied - _MAP.keys()) | {name for name, (tool, _) in _MAP.items() if tool in denied}
 
 
 def _rejectConstant(value: str) -> None:

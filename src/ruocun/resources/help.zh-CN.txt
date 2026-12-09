@@ -8,6 +8,7 @@
 
   --config 文件  显式选择账户配置；默认 ~/.ruocun/config.json
   --cwd 目录     工作目录；默认当前目录
+  --remote-checks 文件  使用本工作区的受信远端检查配置，启用 RemoteCheck 和工程记忆来源复核
   --model ID     覆盖所选账户模型
   --api-key 密钥  本次临时凭据，不写入持久账户；一次性提示词可配合 --provider 使用
   --provider <deepseek|volcengine|qianfan|zhipu|anthropic|openai> 临时服务商

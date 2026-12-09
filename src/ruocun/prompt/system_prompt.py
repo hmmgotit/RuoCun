@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
+from functools import cache
 from importlib.resources import files
 from typing import Any
 
 from ..config.profiles import supportsVision
 
 
+@cache
 def _template(is_en: bool) -> str:
     name = "system_prompt.en.txt" if is_en else "system_prompt.zh.txt"
     return files("ruocun.prompt").joinpath("resources", name).read_text(encoding="utf-8")
@@ -160,10 +163,22 @@ def buildSystemPrompt(opts: dict[str, Any]) -> str:
     """用当前模型、交互方式和运行参数填充模板，生成最终系统提示。"""
     is_en = opts.get("lang") == "en"
     text = _template(is_en)
+    available: set[str] | None = opts.get("availableTools")
+
+    def choose(match: re.Match[str]) -> str:
+        body, _, fallback = match[2].partition("[[otherwise]]")
+        if available is None or set(match[1].split()) <= available:
+            return body
+        return fallback
+
+    # Interpret capability sections only in the shipped template, before interpolating any project or memory text.
+    text = re.sub(r"\[\[requires ([A-Za-z ]+)\]\](.*?)\[\[end\]\]", choose, text, flags=re.S)
     model_id = opts["modelId"]
     mem_on = bool(opts.get("reflectMemoryEnabled", False))
     challenger_on = bool(opts.get("reflectChallengerEnabled", False))
     interactive = opts.get("interactive", True)
+    read_images = available is None or "Read" in available
+    session_guidance = not interactive and (available is None or {"Agent", "Bash", "TaskWait", "TodoWrite"} <= available)
     none = "(none)" if is_en else "(无)"
     unknown = "(unknown)" if is_en else "(未知)"
     none_yet = "(none yet)" if is_en else "(暂无)"
@@ -172,19 +187,17 @@ def buildSystemPrompt(opts: dict[str, Any]) -> str:
     replacements: dict[str, str] = {
         "{shell_sandbox_status}": sandbox_status,
         "{model_id}": model_id,
-        "{model_vision_note}": _vision_note(model_id, False),
-        "{model_vision_note_en}": _vision_note(model_id, True),
+        "{model_vision_note}": _vision_note(model_id, False) if read_images else "",
+        "{model_vision_note_en}": _vision_note(model_id, True) if read_images else "",
         "{project_instruction_files}": opts.get("projectInstructions") or none,
         "{tools}": opts["toolSummaries"],
         "{platform}": opts.get("platform") or unknown,
         "{memory}": opts.get("memories") or none_yet,
         "{reflect_section}": _reflect_section(mem_on, challenger_on, False),
         "{reflect_section_en}": _reflect_section(mem_on, challenger_on, True),
-        "{session_guidance}": "" if interactive else _session_guidance(False),
-        "{session_guidance_en}": "" if interactive else _session_guidance(True),
+        "{session_guidance}": _session_guidance(False) if session_guidance else "",
+        "{session_guidance_en}": _session_guidance(True) if session_guidance else "",
         "{reflect_tag_example}": tag_example,
         "{reflect_tag_example_en}": tag_example,
     }
-    for key, value in replacements.items():
-        text = text.replace(key, value)
-    return text
+    return re.sub(r"\{[a-z_]+\}", lambda match: replacements.get(match[0], match[0]), text)

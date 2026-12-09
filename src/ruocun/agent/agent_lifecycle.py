@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 
 def protectHistoryText(text: str, message: ChatMessage) -> str:
-    return mark_derived(text, (pair for pair in memory_versions([message]) if pair[0].startswith("hr-")))
+    return mark_derived(text, memory_versions([message]))
 
 
 def finalAgentText(messages: Sequence[ChatMessage]) -> str:

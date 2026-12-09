@@ -272,6 +272,13 @@ class PreparedAgentRun:
     archive_source_scope: str | None = None
     archive_source_indices: tuple[int, ...] | None = None
 
+    def apiTools(self) -> list[dict[str, Any]]:
+        denied = self.permission.deniedTools()
+        if self.exact_tools is not None:
+            return [copy.deepcopy(tool) for tool in self.exact_tools.api_tools if tool["function"]["name"] not in denied]
+        mode: Literal["plan", "normal"] = "plan" if self.permission.getMode() == "plan" else "normal"
+        return apiToolsForMode(self.registry, mode, self.ctx.lang, denied=denied)
+
 
 def prepareAgentRun(
     parent: Session, parent_ctx: ToolContext, registry: ToolRegistry, permissions: PermissionRuntime,
@@ -299,7 +306,8 @@ def prepareAgentRun(
         workspace = Path(parent_ctx.executionRoot).resolve() if cwd is None else cwd.resolve()
         working = Path(cwd or parent_ctx.cwd or workspace).resolve()
         if initial_messages is None:
-            initial_tools = apiToolsForMode(child_registry, "plan" if mode == "plan" else "normal", parent_ctx.lang)
+            initial_tools = apiToolsForMode(child_registry, "plan" if mode == "plan" else "normal", parent_ctx.lang,
+                                           denied=permissions.deniedTools())
             prompt = _system_prompt(definition, project_instructions,
                                     [tool["function"]["name"] for tool in initial_tools], memory_root=project_root,
                                     user_root=user_root if user_root is not None else Path.home() / ".ruocun")
@@ -344,8 +352,7 @@ def prepareAgentRun(
                         protectedSettings=permit.protectedSettings,
                         authorizeSandboxShell=permit.authorizeSandboxShell, shellTask=permit.shellTask,
                         hostRetry=permit.hostRetry,
-                        searchTools=lambda query: child_registry.searchAndActivateDeferred(query, parent_ctx.lang)
-                        + "\n" + child_registry.searchAndActivateMcp(query))
+                        searchTools=lambda query: child_registry.searchTools(query, parent_ctx.lang, permit.deniedTools()))
     child_options: StreamChatOptions = {**options, "model": model, "background": True}
     child_options.pop("onUsage", None)
     child_options.pop("onFinishReason", None)
@@ -400,15 +407,9 @@ async def runPreparedAgent(
         return wrapRequest(streamChatResilient)(opts, env=dict(prepared.env), context=context)
 
     def protect_response(message: ChatMessage) -> None:
-        prepared.ctx.historySourceRefs = tuple(ref for ref, _ in response_refs)
+        prepared.ctx.historySourceRefs = tuple(ref for ref, _ in response_refs if ref.startswith("hr-"))
         if response_refs:
             message["ruocun_history_refs"] = list(response_refs)
-
-    def api_tools() -> list[dict[str, Any]]:
-        if prepared.exact_tools is not None:
-            return copy.deepcopy(list(prepared.exact_tools.api_tools))
-        mode: Literal["plan", "normal"] = "plan" if prepared.permission.getMode() == "plan" else "normal"
-        return apiToolsForMode(prepared.registry, mode, prepared.ctx.lang)
 
     permit = prepared.permission
 
@@ -432,7 +433,7 @@ async def runPreparedAgent(
                     permission_mode=permit.getMode,
                 ),
                 request=request_model, journal=journal, tool_batch_scope=tool_batch_scope,
-                api_tools=api_tools, on_boundary=on_boundary,
+                api_tools=prepared.apiTools, on_boundary=on_boundary,
                 events=TurnEvents(prepare_assistant=protect_response, prepare_tool=protect_response),
                 context_hooks=ContextHooks(
                     compact=context.recover_overflow, request_preflight=context.before_request,
@@ -505,11 +506,10 @@ def _background_prepared(prepared: PreparedAgentRun) -> PreparedAgentRun:
         registry = prepared.exact_tools.copy_registry()
     else:
         registry = buildAgentRegistry(prepared.registry, prepared.definition, plan=mode == "plan", is_async=True)
-        visible = apiToolsForMode(prepared.registry, mode, prepared.ctx.lang)
+        visible = prepared.apiTools()
         registry.restoreDeferredVisibility([entry["function"]["name"] for entry in visible])
     context = replace(prepared.ctx, signal=threading.Event(),
-                      searchTools=lambda query: registry.searchAndActivateDeferred(query, prepared.ctx.lang)
-                      + "\n" + registry.searchAndActivateMcp(query))
+                      searchTools=lambda query: registry.searchTools(query, prepared.ctx.lang, prepared.permission.deniedTools()))
     # 旧执行者已停在配对边界，交接时继续使用同一会话账本和权限。
     return replace(prepared, ctx=context, registry=registry, is_async=True,
                    mcp_runtime=prepared.mcp_runtime.rebind(registry, context) if prepared.mcp_runtime else None)
