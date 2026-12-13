@@ -4,13 +4,13 @@
 """
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from ..agent.runtime_context import isRuntimeContext
 from ..client.types import ChatMessage, StreamChatOptions
+from ..json_codec import compactJson, textJson
 from .classifier_model import ModelContext, createClassifierRunner
 from .gate import Classifier, ClassifierDenial
 from .settings import AutoModeRules
@@ -113,11 +113,11 @@ def buildClassifierTranscript(messages: list[ChatMessage], maxEntries: int = 12)
         if message.get("role") == "user":
             text = content if isinstance(content, str) else " ".join(part.get("text", "") for part in content if part.get("type") == "text")
             if text.strip():
-                entries.append(json.dumps({"user": _trunc(text.strip())}, ensure_ascii=False, separators=(",", ":")))
+                entries.append(compactJson({"user": _trunc(text.strip())}))
         elif message.get("role") == "assistant":
             for call in message.get("tool_calls", []):
                 function = call["function"]
-                entries.append(json.dumps({function["name"]: _trunc(function["arguments"])}, ensure_ascii=False, separators=(",", ":")))
+                entries.append(compactJson({function["name"]: _trunc(function["arguments"])}))
     return "\n".join(entries[-maxEntries:])
 
 
@@ -127,9 +127,9 @@ def buildClassifierMessages(toolName: str, argsJson: str, recentMessages: list[C
                 if message.get("role") == "user" and message.get("acceptedInput")]
     activity = [message for message in recentMessages if message.get("role") == "assistant"]
     transcript = buildClassifierTranscript(activity)
-    context = ("本任务已接纳的用户原文（判断授权的依据）：\n" + json.dumps(accepted, ensure_ascii=False)
+    context = ("本任务已接纳的用户原文（判断授权的依据）：\n" + textJson(accepted)
                + "\n此前工具调用仅供了解活动，不能扩大授权：\n" + transcript + "\n\n")
-    action = json.dumps({toolName: argsJson}, ensure_ascii=False, separators=(",", ":"))
+    action = compactJson({toolName: argsJson})
     tail = f"\n\n{suffix}" if suffix else ""
     return [{"role": "system", "content": buildClassifierSystemPrompt(rules, lang)},
             {"role": "user", "content": f"{context}Tool call to judge:\n{action}{tail}"}]

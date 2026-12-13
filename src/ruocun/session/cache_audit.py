@@ -6,15 +6,16 @@
 from __future__ import annotations
 
 import json
-import os
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from contextlib import suppress
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Literal, NotRequired, Protocol, TypedDict
 
 from ..client.types import Usage
-from ..config.compat import resolve_env
+from ..trace import audit_file
+from ..utf16 import utf16_hash as _cheapHash
 from .turn_usage import cache_counts
 
 
@@ -63,20 +64,6 @@ def _utf16(text: str) -> bytes:
     return text.encode("utf-16-le", errors="surrogatepass")
 
 
-def _cheapHash(text: str) -> str:
-    value = 5381
-    raw = _utf16(text)
-    for index in range(0, len(raw), 2):
-        code = raw[index] | raw[index + 1] << 8
-        value = (value * 33 + code) & 0xffffffff
-    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-    result = ""
-    while value:
-        value, remainder = divmod(value, 36)
-        result = digits[remainder] + result
-    return result or "0"
-
-
 def cachePrefixFingerprint(model: str, system: str, tools: str) -> dict[str, str]:
     return {"model": model, "sys": _cheapHash(system), "tools": _cheapHash(tools), "tail": _cheapHash("")}
 
@@ -88,51 +75,48 @@ class Divergence(TypedDict):
 
 def divergence(a: str, b: str) -> Divergence:
     """返回首个 UTF-16 分歧位置以及新字符串样本，便于按相同偏移口径定位原因。"""
-    left, right = _utf16(a), _utf16(b)
-    index = 0
-    while index < min(len(left), len(right)) and left[index:index + 2] == right[index:index + 2]:
-        index += 2
-    return {"firstDiffAt": index // 2,
-            "sample": right[index:index + 240].decode("utf-16-le", errors="surrogatepass")}
+    detail = _difference(a, b)
+    return {"firstDiffAt": detail["firstDiffAt"], "sample": detail["sample"]}
+
+
+def _difference(a: str, b: str) -> CacheAuditDelta:
+    # 常见的尾部追加无需逐项扫描。两份文本的编码可分开释放。
+    if b.startswith(a):
+        index = source_length = len(_utf16(a))
+        right = _utf16(b)
+    else:
+        left, right = _utf16(a), _utf16(b)
+        source_length = len(left)
+        index, limit = 0, min(source_length, len(right))
+        while index + 2048 <= limit and left[index:index+2048] == right[index:index+2048]:
+            index += 2048
+        while index < limit and left[index:index+2] == right[index:index+2]:
+            index += 2
+    return {"fromLen": source_length // 2, "toLen": len(right) // 2, "firstDiffAt": index // 2,
+            "sample": right[index:index+240].decode("utf-16-le", errors="surrogatepass")}
 
 
 class _Sink:
-    def __init__(self, directory: Path) -> None:
-        self.file = directory / "cache.jsonl"
-        self.previous: dict[str, dict[str, str]] = {}
+    def __init__(self, file: Path) -> None:
+        self.file = file
+        self.previous: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
         self.lastMainMsgs = ""
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
 
     def record(self, inp: CacheAuditInput) -> None:
         key = f"{inp['agent']}:{inp.get('subId', '')}:{inp['depth']}"
         current = {"model": inp["model"], "sys": inp["sys"], "tools": inp["tools"], "tail": inp["tail"]}
         previous = self.previous.get(key)
-        changed: list[str] = []
-        delta: dict[str, CacheAuditDelta] = {}
-        if previous is not None:
-            for dimension in ("model", "sys", "tools", "tail"):
-                if _cheapHash(current[dimension]) != _cheapHash(previous[dimension]):
-                    changed.append(dimension)
-                    if dimension != "model":
-                        difference = divergence(previous[dimension], current[dimension])
-                        delta[dimension] = {
-                            "fromLen": len(_utf16(previous[dimension])) // 2,
-                            "toLen": len(_utf16(current[dimension])) // 2,
-                            "firstDiffAt": difference["firstDiffAt"], "sample": difference["sample"],
-                        }
-        self.previous[key] = current
+        fingerprints = {name: _cheapHash(value) for name, value in current.items()}
+        old, hashes = previous or (current, fingerprints)
+        # 同时对照原文和上轮指纹，保持散列碰撞时的原有显示规则。
+        changed = [k for k in current if old[k] != current[k] and hashes[k] != fingerprints[k]]
+        delta = {k: _difference(old[k], current[k]) for k in changed if k != "model"}
+        self.previous[key] = current, fingerprints
         messages = inp.get("msgs", "")
         if inp["agent"] == "main" and messages:
             self.lastMainMsgs = messages
         if inp["agent"] == "distill" and messages and self.lastMainMsgs:
-            difference = divergence(self.lastMainMsgs, messages)
-            delta["vsMain"] = {
-                "fromLen": len(_utf16(self.lastMainMsgs)) // 2, "toLen": len(_utf16(messages)) // 2,
-                "firstDiffAt": difference["firstDiffAt"], "sample": difference["sample"],
-            }
+            delta["vsMain"] = _difference(self.lastMainMsgs, messages)
         usage = inp["usage"]
         prompt = usage.get("prompt_tokens", 0)
         known = cache_counts(usage)
@@ -142,19 +126,16 @@ class _Sink:
             "agent": inp["agent"], "depth": inp["depth"], "turn": inp["turn"], "model": inp["model"],
             "prompt": prompt, "hit": hit, "miss": miss,
             "completion": usage.get("completion_tokens", 0), "ratio": ratio,
-            "fp": {key: _cheapHash(value) for key, value in current.items()},
+            "fp": fingerprints.copy(),
             "changed": changed, "ts": int(time.time() * 1000),
         }
-        event["fp"]["msgs"] = _cheapHash(inp.get("msgs", ""))
+        event["fp"]["msgs"] = _cheapHash(messages)
         if inp.get("subId"):
             event["subId"] = inp["subId"]
         if delta:
             event["delta"] = delta
-        try:
-            with self.file.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(event, separators=(",", ":")) + "\n")
-        except OSError:
-            pass
+        with suppress(OSError), self.file.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, separators=(",", ":")) + "\n")
 
 
 class _Noop:
@@ -168,23 +149,26 @@ _NOOP = _Noop()
 def createCacheAuditSink(
     sessionDir: str | Path, env: Mapping[str, str] | None = None,
 ) -> CacheAuditSink:
-    values = os.environ if env is None else env
-    specific = resolve_env("CACHE_AUDIT", values)
-    if specific == "0" or (specific != "1" and resolve_env("AUDIT", values) == "0"):
-        return _NOOP
-    return _Sink(Path(sessionDir))
+    return activeCacheAudit(sessionDir, env) or _NOOP
 
 
-def _fixed(number: float, digits: int) -> str:
-    amount = Decimal.from_float(float(number)).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
-    return f"{amount:.{digits}f}"
+def activeCacheAudit(sessionDir: str | Path, env: Mapping[str, str] | None = None) -> CacheAuditSink | None:
+    """禁用时让调用方跳过构造整段对话的审计副本。"""
+    file = audit_file(sessionDir, env, "cache")
+    return _Sink(file) if file is not None else None
 
 
-def formatCacheReport(events: list[CacheAuditEvent], ttlMs: float = 5 * 60 * 1000) -> str:
+_PLACES = (Decimal(1), Decimal("0.1"))
+
+
+def _fixed(number: float, digits: Literal[0, 1]) -> str:
+    amount = Decimal.from_float(float(number)).quantize(_PLACES[digits], rounding=ROUND_HALF_UP)
+    return format(amount, "f")
+
+
+def formatCacheReport(events: Iterable[CacheAuditEvent], ttlMs: float = 5 * 60 * 1000) -> str:
     """将逐轮用量、前缀差异和空闲时间整理为面向用户的缓存诊断。"""
-    if not events:
-        return "缓存审计为空。"
-    rows: list[str] = []
+    rows = [""]
     previous_ts = 0
     for event in events:
         sub_id = f"#{event['subId']}" if event.get("subId") else ""
@@ -201,5 +185,8 @@ def formatCacheReport(events: list[CacheAuditEvent], ttlMs: float = 5 * 60 * 100
             flag = f"· TTL过期(空闲{_fixed(idle / 60000, 1)}min)"
         rows.append(f"  t{event['turn']} {who.ljust(12)} {str(event['prompt']).rjust(7)}tok 命中{percent} {flag}")
         previous_ts = timestamp
-    return (f"缓存审计(记录 {len(events)}):\n" + "\n".join(rows)
-            + "\n(⚠破=某前缀维变化;TTL过期=四维稳但空闲超时,非bug。详查 cache.jsonl 的 delta)")
+    if len(rows) == 1:
+        return "缓存审计为空。"
+    rows[0] = f"缓存审计(记录 {len(rows) - 1}):"
+    rows.append("(⚠破=某前缀维变化;TTL过期=四维稳但空闲超时,非bug。详查 cache.jsonl 的 delta)")
+    return "\n".join(rows)

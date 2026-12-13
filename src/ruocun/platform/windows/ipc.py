@@ -8,7 +8,7 @@ from __future__ import annotations
 import ctypes as C
 import hashlib
 import hmac
-import json
+import importlib
 import os
 import queue
 import re
@@ -21,32 +21,27 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from ctypes import wintypes as W
 from dataclasses import asdict, dataclass
-from typing import IO, Any, NoReturn, cast
+from typing import IO, Any, Protocol, cast
 
+from ...json_codec import canonical as canonicalJson
+from ...json_codec import jsonReader
 from ...session.contract import ProcessIdentity
-from ...session.process_identity import process_identity
+from ...session.process_identity import _start, process_identity
 from ..process_tree import scrubbed_env
+from .durable_file import _advapi32, _kernel
+from .durable_file import _bind as bind
 from .durable_file import _current_user_sid as sid
+from .durable_file import _SecurityAttributes as SecurityAttributes
 
 VERSION = 1
 MAX_FRAME = 262144
 HANDSHAKE_SECONDS = 3.0
 CLEANUP_RESERVE = .5
-K = C.WinDLL("kernel32", use_last_error=True)
-A = C.WinDLL("advapi32", use_last_error=True)
+K = _kernel()
+A = _advapi32()
 INVALID = C.c_void_p(-1).value
-PENDING_IO: list[dict[str, Any]] = []
 _HELPER_MODE = False
 _BOOT_HINT: tuple[str, str] | None = None
-
-def bind(dll: Any, name: str, args: list[Any], result: Any = W.BOOL) -> Any:
-    function = getattr(dll, name)
-    function.argtypes, function.restype = args, result
-    return function
-
-
-class SecurityAttributes(C.Structure):
-    _fields_ = [("length", W.DWORD), ("descriptor", C.c_void_p), ("inherit", W.BOOL)]
 
 
 def new_pipe(name: str) -> Any:
@@ -61,9 +56,21 @@ def new_pipe(name: str) -> Any:
         K.LocalFree(security)
 
 
-class Overlapped(C.Structure):
-    _fields_ = [("internal", C.c_size_t), ("internal_high", C.c_size_t),
-                ("offset", W.DWORD), ("offset_high", W.DWORD), ("event", W.HANDLE)]
+class _Transfer(Protocol):
+    event: int
+    error: int
+    pending: bool
+
+    def ConnectNamedPipe(self, handle: int, /) -> bool: ...
+    def ReadFile(self, handle: int, size: int, /) -> None: ...
+    def WriteFile(self, handle: int, data: bytes, /) -> None: ...
+    def cancel(self) -> None: ...
+    def getresult(self) -> bytes | int: ...
+
+
+# 固定 CPython 3.11。原生对象持有事件和读写缓冲区，直到操作结束。
+_new_transfer: Callable[[], _Transfer] = importlib.import_module("_overlapped").Overlapped
+PENDING_IO: list[tuple[int, _Transfer]] = []
 
 
 class PendingIoUnconfirmed(BaseException):
@@ -72,13 +79,13 @@ class PendingIoUnconfirmed(BaseException):
 
 def stop_pending_process() -> None:
     if PENDING_IO:
-        # 跳过解释器清理流程，防止 ctypes 在原生操作仍持有指针时释放内存。
+        # 跳过解释器清理流程，避免在原生操作未完成时释放其资源。
         K.TerminateProcess(K.GetCurrentProcess(), 96)
         os._exit(96)
 
 
 def close_pipe(handle: Any) -> None:
-    if not any(owner["handle"] == handle for owner in PENDING_IO):
+    if not any(pipe == handle for pipe, _ in PENDING_IO):
         checked(K.CloseHandle(handle))
 
 
@@ -89,83 +96,71 @@ def pipe_io(handle: Any, operation: str, data: bytes | int, deadline: float) -> 
         raise PendingIoUnconfirmed("process owns unconfirmed pending I/O")
     if time.monotonic() >= deadline:
         raise TimeoutError(operation)
-    event = checked(K.CreateEventW(None, True, False, None))
-    overlap = Overlapped()
-    overlap.event = event
-    count = W.DWORD()
-    buffer = C.create_string_buffer(data if isinstance(data, bytes) else data)
-    complete = False
-    owner = {"handle": handle, "event": event, "overlap": overlap,
-             "buffer": buffer, "count": count, "operation": operation}
-    PENDING_IO.append(owner)
+    io = _new_transfer()
+    PENDING_IO.append((handle, io))
+    complete = timed_out = False
     try:
-        C.set_last_error(0)
-        if operation == "connect":
-            ok = K.ConnectNamedPipe(handle, C.byref(overlap))
-        else:
-            function = K.ReadFile if operation == "read" else K.WriteFile
-            size = data if isinstance(data, int) else len(data)
-            ok = function(handle, buffer, size, C.byref(count), C.byref(overlap))
-        error = C.get_last_error() if not ok else 0
-        # 只有同步调用已返回，才转移提交前持有的资源责任。
-        # 如果此前被打断，操作是否进入系统仍不明确。
-        if ok or error != 997:
-            complete = True
-        if operation == "connect" and error == 535:
-            return b""
-        if not ok and error != 997:
-            raise C.WinError(error)
-        if not ok:
+        try:
+            if operation == "connect":
+                if io.ConnectNamedPipe(handle):  # 对端先于 ConnectNamedPipe 接入。
+                    complete = True
+                    return b""
+            elif operation == "read":
+                io.ReadFile(handle, cast(int, data))
+            else:
+                io.WriteFile(handle, cast(bytes, data))
+        except OSError:
+            complete = not io.pending
+            raise
+        if io.error == 997:
             remaining = max(0, int((deadline - time.monotonic() - .25) * 1000))
-            status = K.WaitForSingleObject(event, remaining)
+            status = K.WaitForSingleObject(io.event, remaining)
             if status == 258:
-                C.set_last_error(0)
-                cancelled = K.CancelIoEx(handle, C.byref(overlap))
-                cancel_error = C.get_last_error() if not cancelled else 0
-                if not cancelled and cancel_error != 1168:
-                    raise C.WinError(cancel_error)
-                # 原生挂起操作真正结束后，才能释放 OVERLAPPED 和缓冲区。
-                completed = K.WaitForSingleObject(event, max(0, int((deadline - time.monotonic()) * 1000)))
-                if completed != 0:
+                timed_out = True
+                io.cancel()
+                remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                if K.WaitForSingleObject(io.event, remaining) != 0:
                     raise RuntimeError("cancelled overlapped I/O did not complete before deadline")
-                result = K.GetOverlappedResult(handle, C.byref(overlap), C.byref(count), False)
-                result_error = C.get_last_error() if not result else 0
-                # 此检查等价于 Windows SDK 的 HasOverlappedIoCompleted。
-                # 只有提交结果为 ERROR_IO_PENDING 时，这个检查才适用。
-                complete = overlap.internal != 0x103
-                if not complete:
-                    raise RuntimeError("cancel result still pending")
-                if not result and result_error != 995:
-                    raise C.WinError(result_error)
-                raise TimeoutError(operation)
-            if status != 0:
+            elif status != 0:
                 raise C.WinError(C.get_last_error())
-            result = K.GetOverlappedResult(handle, C.byref(overlap), C.byref(count), False)
-            result_error = C.get_last_error() if not result else 0
-            complete = overlap.internal != 0x103
-            if not complete:
-                raise RuntimeError("overlapped result still pending")
-            if not result:
-                raise C.WinError(result_error)
-        if operation == "read":
-            if not count.value:
-                raise C.WinError(109)
-            return buffer.raw[:count.value]
-        return count.value
+        try:
+            value = io.getresult()
+        except OSError as exc:
+            if timed_out and exc.winerror == 995:
+                raise TimeoutError(operation) from None
+            raise
+        finally:
+            complete = not io.pending
+        # 断管可能由 getresult 通过 error 报告。取消与真实失败同到时保留后者。
+        if io.error and not (timed_out and io.error == 995):
+            raise C.WinError(io.error)
+        if timed_out:
+            raise TimeoutError(operation)
+        if operation == "read" and not value:
+            raise C.WinError(109)
+        return value
     finally:
         if not complete:
             reason = sys.exc_info()[1]
             raise PendingIoUnconfirmed(f"{operation}: completion unconfirmed; {reason}") from reason
-        else:
-            PENDING_IO.remove(owner)
-            checked(K.CloseHandle(event))
+        PENDING_IO.pop()
+        del io
+
+
+def _read_exact(read: Callable[[int], bytes], length: int) -> bytes:
+    data = bytearray()
+    while len(data) < length:
+        part = read(length - len(data))
+        if not part:
+            raise EOFError("IPC helper管道已关闭")
+        if len(part) == length:
+            return part
+        data.extend(part)
+    return bytes(data)
 
 
 def exact(handle: Any, length: int, deadline: float) -> bytes:
-    parts = bytearray()
-    while len(parts) < length:
-        parts += cast(bytes, pipe_io(handle, "read", length - len(parts), deadline))
-    return bytes(parts)
+    return _read_exact(lambda n: cast(bytes, pipe_io(handle, "read", n, deadline)), length)
 
 
 def send(handle: Any, data: bytes, deadline: float) -> None:
@@ -190,28 +185,14 @@ def checked(result: Any) -> Any:
 
 bind(K, "CreateNamedPipeW", [W.LPCWSTR, W.DWORD, W.DWORD, W.DWORD, W.DWORD, W.DWORD,
                            W.DWORD, C.POINTER(SecurityAttributes)], W.HANDLE)
-bind(K, "CreateFileW", [W.LPCWSTR, W.DWORD, W.DWORD, C.c_void_p, W.DWORD, W.DWORD, W.HANDLE], W.HANDLE)
-bind(K, "CloseHandle", [W.HANDLE])
-bind(K, "CreateEventW", [C.c_void_p, W.BOOL, W.BOOL, W.LPCWSTR], W.HANDLE)
-bind(K, "ConnectNamedPipe", [W.HANDLE, C.POINTER(Overlapped)])
 bind(K, "DisconnectNamedPipe", [W.HANDLE])
-bind(K, "ReadFile", [W.HANDLE, C.c_void_p, W.DWORD, C.POINTER(W.DWORD), C.c_void_p])
-bind(K, "WriteFile", [W.HANDLE, C.c_void_p, W.DWORD, C.POINTER(W.DWORD), C.c_void_p])
-bind(K, "GetOverlappedResult", [W.HANDLE, C.POINTER(Overlapped), C.POINTER(W.DWORD), W.BOOL])
-bind(K, "CancelIoEx", [W.HANDLE, C.POINTER(Overlapped)])
 bind(K, "WaitForSingleObject", [W.HANDLE, W.DWORD], W.DWORD)
 bind(K, "OpenProcess", [W.DWORD, W.BOOL, W.DWORD], W.HANDLE)
 bind(K, "TerminateProcess", [W.HANDLE, W.UINT])
 bind(K, "GetCurrentProcess", [], W.HANDLE)
-bind(K, "GetProcessTimes", [W.HANDLE] + [C.POINTER(W.FILETIME)] * 4)
 bind(K, "GetNamedPipeClientProcessId", [W.HANDLE, C.POINTER(W.DWORD)])
 bind(K, "GetNamedPipeServerProcessId", [W.HANDLE, C.POINTER(W.DWORD)])
 bind(K, "LocalFree", [C.c_void_p], C.c_void_p)
-bind(A, "ConvertStringSecurityDescriptorToSecurityDescriptorW",
-     [W.LPCWSTR, W.DWORD, C.POINTER(C.c_void_p), C.POINTER(W.DWORD)])
-bind(A, "GetSecurityInfo", [W.HANDLE, C.c_int, W.DWORD] + [C.c_void_p] * 5, W.DWORD)
-bind(A, "ConvertSecurityDescriptorToStringSecurityDescriptorW",
-     [C.c_void_p, W.DWORD, W.DWORD, C.POINTER(W.LPWSTR), C.POINTER(W.DWORD)])
 
 
 class IPCError(RuntimeError):
@@ -246,42 +227,36 @@ def _pipe_acl(handle: Any) -> str:
         K.LocalFree(security)
 
 
-def canonical(value: dict[str, Any]) -> bytes:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+canonical: Callable[[dict[str, Any]], bytes] = canonicalJson
 
 
-def encode_frame(value: dict[str, Any]) -> bytes:
+def _encode_body(value: dict[str, Any]) -> bytes:
     body = canonical(value)
     if not body or len(body) > MAX_FRAME:
         raise ValueError("IPC帧超过UTF8字节上限")
+    return body
+
+
+def encode_frame(value: dict[str, Any]) -> bytes:
+    body = _encode_body(value)
     return struct.pack("<I", len(body)) + body
 
 
-def _reject_constant(value: str) -> NoReturn:
-    raise ValueError("IPC不接受非法JSON数值")
+_readJson = jsonReader("IPC不接受非法JSON数值")
 
 
 def _decode(body: bytes) -> dict[str, Any]:
-    result = json.loads(body.decode("utf-8"), parse_constant=_reject_constant)
+    result = _readJson(body.decode("utf-8"))
     if not isinstance(result, dict):
         raise ValueError("IPC帧必须为对象")
     return result
 
 
 def read_frame(stream: IO[bytes]) -> dict[str, Any]:
-    def read_exact(size: int) -> bytes:
-        data = bytearray()
-        while len(data) < size:
-            part = stream.read(size - len(data))
-            if not part:
-                raise EOFError("IPC helper管道已关闭")
-            data.extend(part)
-        return bytes(data)
-
-    size = struct.unpack("<I", read_exact(4))[0]
+    size = struct.unpack("<I", _read_exact(stream.read, 4))[0]
     if size == 0 or size > MAX_FRAME:
         raise ValueError("IPC帧长度无效")
-    return _decode(read_exact(size))
+    return _decode(_read_exact(stream.read, size))
 
 
 def _stdio_send(value: dict[str, Any]) -> None:
@@ -289,32 +264,28 @@ def _stdio_send(value: dict[str, Any]) -> None:
     sys.stdout.buffer.flush()
 
 
-class _ProcessEntry(C.Structure):
-    _fields_ = [("size", W.DWORD), ("usage", W.DWORD), ("pid", W.DWORD),
-                ("heap", C.c_size_t), ("module", W.DWORD), ("threads", W.DWORD),
-                ("parent", W.DWORD), ("priority", W.LONG), ("flags", W.DWORD), ("exe", W.WCHAR * 260)]
+class _ProcessInfo(C.Structure):
+    _fields_ = [("status", W.LONG), ("peb", C.c_void_p), ("affinity", C.c_size_t),
+                ("priority", W.LONG), ("pid", C.c_size_t), ("parent", C.c_size_t)]
 
 
-bind(K, "CreateToolhelp32Snapshot", [W.DWORD, W.DWORD], W.HANDLE)
-bind(K, "Process32FirstW", [W.HANDLE, C.POINTER(_ProcessEntry)])
-bind(K, "Process32NextW", [W.HANDLE, C.POINTER(_ProcessEntry)])
+_query_process = bind(C.WinDLL("ntdll"), "NtQueryInformationProcess",
+                      [W.HANDLE, W.ULONG, C.POINTER(_ProcessInfo), W.ULONG, C.POINTER(W.ULONG)], W.LONG)
 
 
 def _parent_pid(pid: int) -> int:
-    snapshot = K.CreateToolhelp32Snapshot(2, 0)
-    if snapshot == INVALID:
-        raise C.WinError(C.get_last_error())
-    try:
-        entry = _ProcessEntry()
-        entry.size = C.sizeof(entry)
-        available = K.Process32FirstW(snapshot, C.byref(entry))
-        while available:
-            if entry.pid == pid:
-                return int(entry.parent)
-            available = K.Process32NextW(snapshot, C.byref(entry))
+    handle = K.OpenProcess(0x101000, False, pid)
+    if not handle:
         raise IPCError("无法核实helper父进程")
+    try:
+        info, length = _ProcessInfo(), W.ULONG()
+        if (_query_process(handle, 0, C.byref(info), C.sizeof(info), C.byref(length)) != 0
+                or length.value != C.sizeof(info) or info.pid != pid
+                or K.WaitForSingleObject(handle, 0) != 258):
+            raise IPCError("无法核实helper父进程")
+        return int(info.parent)
     finally:
-        checked(K.CloseHandle(snapshot))
+        checked(K.CloseHandle(handle))
 
 
 @dataclass(frozen=True)
@@ -335,12 +306,6 @@ def _peer(pid: int, owner: int) -> PeerIdentity:
     if identity is None or owner_identity is None:
         raise IPCError("helper或控制进程已退出")
     return PeerIdentity(pid, parent, owner, identity, owner_identity)
-
-
-def _start(handle: Any) -> str:
-    stamps = [W.FILETIME() for _ in range(4)]
-    checked(K.GetProcessTimes(handle, *[C.byref(stamp) for stamp in stamps]))
-    return str((stamps[0].dwHighDateTime << 32) | stamps[0].dwLowDateTime)
 
 
 def _identity(pid: int) -> ProcessIdentity | None:
@@ -372,8 +337,7 @@ def _receive_object(handle: Any, deadline: float) -> dict[str, Any]:
 
 
 def _send_object(handle: Any, value: dict[str, Any], deadline: float) -> None:
-    body = encode_frame(value)[4:]
-    send(handle, body, deadline)
+    send(handle, _encode_body(value), deadline)
 
 
 def _server(config: dict[str, Any], owner_handle: Any) -> None:
@@ -515,7 +479,6 @@ class _Helper:
         self._send_lock = threading.Lock()
         self._close_lock = threading.Lock()
         self._finished = False
-        self._close_error: BaseException | None = None
         self._writers: list[threading.Thread] = []
         self._handle: Any = None
         self.identity: ProcessIdentity | None = None
@@ -611,18 +574,12 @@ class _Helper:
         if not self._close_lock.acquire(timeout=max(0, deadline - time.monotonic())):
             raise CleanupUnconfirmed("IPC helper收尾正在进行，尚未确认完成")
         try:
-            if self._finished and self._close_error is None:
+            if self._finished:
                 return
-            try:
-                self._close(deadline)
-                self._close_error = None
-                if self in _UNCONFIRMED_HELPERS:
-                    _UNCONFIRMED_HELPERS.remove(self)
-            except BaseException as exc:
-                self._close_error = exc
-                raise
-            finally:
-                self._finished = True
+            self._close(deadline)
+            if self in _UNCONFIRMED_HELPERS:
+                _UNCONFIRMED_HELPERS.remove(self)
+            self._finished = True
         finally:
             self._close_lock.release()
 
@@ -632,11 +589,14 @@ class _Helper:
             if self._handle is not None:
                 status = K.WaitForSingleObject(self._handle, 0)
                 if status == 258:
-                    checked(K.TerminateProcess(self._handle, 97))
+                    # 进程可能已自行退出，此时 TerminateProcess 返回拒绝访问。仍须通过同一句柄确认。
+                    if not K.TerminateProcess(self._handle, 97) and (error := C.get_last_error()) != 5:
+                        raise C.WinError(error)
+                    remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                    if K.WaitForSingleObject(self._handle, remaining) != 0:
+                        raise CleanupUnconfirmed("IPC helper退出未确认")
                 elif status != 0:
                     raise C.WinError(C.get_last_error())
-                if K.WaitForSingleObject(self._handle, max(0, int((deadline - time.monotonic()) * 1000))) != 0:
-                    raise CleanupUnconfirmed("IPC helper退出未确认")
             elif self.process.poll() is None:
                 # 配置尚未发送时辅助进程还不能创建端点，关闭 stdin 可结束启动等待。
                 assert self.process.stdin is not None

@@ -11,6 +11,8 @@ import os
 import socket
 import subprocess
 import sys
+from ctypes import wintypes as W
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -22,37 +24,48 @@ from .contract import (
 )
 
 _PID_MAX = 0x7FFFFFFF
-_BOOT_CACHE: str | None = None
 
 
 def hostname() -> str:
     return socket.gethostname()
 
 
-def _filetime_to_text(value: Any) -> str:
-    high = int(value.dwHighDateTime)
-    low = int(value.dwLowDateTime)
-    return str((high << 32) | low)
+@cache
+def _process_kernel() -> Any:
+    from ..platform.windows.durable_file import _bind
+
+    kernel = _C.WinDLL("kernel32", use_last_error=True)
+    _bind(kernel, "OpenProcess", [W.DWORD, W.BOOL, W.DWORD], W.HANDLE)
+    _bind(kernel, "GetProcessTimes", [W.HANDLE] + [_C.POINTER(W.FILETIME)] * 4)
+    _bind(kernel, "WaitForSingleObject", [W.HANDLE, W.DWORD], W.DWORD)
+    _bind(kernel, "CloseHandle", [W.HANDLE])
+    return kernel
 
 
+def _start(handle: int) -> str:
+    stamps = [W.FILETIME() for _ in range(4)]
+    if not _process_kernel().GetProcessTimes(handle, *map(_C.byref, stamps)):
+        raise _C.WinError(_C.get_last_error())
+    return str((stamps[0].dwHighDateTime << 32) | stamps[0].dwLowDateTime)
+
+
+@cache
 def current_boot() -> str:
     """从 Windows CIM 获取本次系统启动时间，供不同进程比较。"""
-    global _BOOT_CACHE
-    if _BOOT_CACHE is not None:
-        return _BOOT_CACHE
     if sys.platform != "win32":
         raise IdentityQueryError("当前平台无法核实系统启动身份（仅 Windows x64 已验证）。")
     powershell = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / (
         r"System32\WindowsPowerShell\v1.0\powershell.exe"
     )
-    script = (
-        "$ErrorActionPreference = 'Stop'; "
-        "$value = (Get-CimInstance -ClassName Win32_OperatingSystem "
-        "-Property LastBootUpTime).LastBootUpTime; "
-        "if ($null -eq $value) { throw 'Missing boot time' }; "
-        "[Console]::Write($value.ToUniversalTime().Ticks.ToString("
-        "[Globalization.CultureInfo]::InvariantCulture))"
-    )
+    script = r"""
+        $ErrorActionPreference = "Stop"
+        $row = ([wmisearcher]"SELECT LastBootUpTime FROM Win32_OperatingSystem").Get()
+        $stamp = $row.LastBootUpTime
+        if ($stamp -isnot [string] -or $stamp -cnotmatch '\A[0-9]{14}[.][0-9]{6}[+-][0-9]{3}\z') { throw 'Invalid CIM timestamp' }
+        $culture = [Globalization.CultureInfo]::InvariantCulture
+        $boot = [datetime]::ParseExact($stamp.Substring(0, 21), 'yyyyMMddHHmmss.ffffff', $culture)
+        [Console]::Write($boot.AddMinutes(-[int]$stamp.Substring(21)).Ticks.ToString($culture))
+    """
     try:
         result = subprocess.run(
             [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
@@ -67,8 +80,7 @@ def current_boot() -> str:
     value = result.stdout.strip()
     if not value.isascii() or not value.isdecimal():
         raise IdentityQueryError("Windows 系统启动身份无效。")
-    _BOOT_CACHE = value
-    return _BOOT_CACHE
+    return value
 
 
 def process_identity(pid: int | None = None) -> ProcessIdentity | None:
@@ -78,18 +90,7 @@ def process_identity(pid: int | None = None) -> ProcessIdentity | None:
         raise IdentityQueryError("进程 ID 必须是正的 32 位整数。")
     if sys.platform != "win32":
         raise IdentityQueryError("当前平台无法核实后台进程身份（仅 Windows x64 已验证）。")
-    from ctypes import wintypes as W
-
-    kernel = _C.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
-    kernel.OpenProcess.restype = W.HANDLE
-    kernel.GetProcessTimes.argtypes = [W.HANDLE] + [_C.POINTER(W.FILETIME)] * 4
-    kernel.GetProcessTimes.restype = W.BOOL
-    kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
-    kernel.WaitForSingleObject.restype = W.DWORD
-    kernel.CloseHandle.argtypes = [W.HANDLE]
-    kernel.CloseHandle.restype = W.BOOL
-
+    kernel = _process_kernel()
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     handle = kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | 0x100000, False, target)
     if not handle:
@@ -105,18 +106,12 @@ def process_identity(pid: int | None = None) -> ProcessIdentity | None:
             return None
         if state != 258:
             raise IdentityQueryError("无法核实进程退出状态；不冒充进程已死亡。")
-        creation, exit_time, kernel_time, user_time = (
-            W.FILETIME(), W.FILETIME(), W.FILETIME(), W.FILETIME()
-        )
-        if not kernel.GetProcessTimes(
-            handle, _C.byref(creation), _C.byref(exit_time),
-            _C.byref(kernel_time), _C.byref(user_time),
-        ):
-            error = _C.get_last_error()
+        try:
+            start = _start(handle)
+        except OSError as error:
             raise IdentityQueryError(
-                f"进程 {target} 创建时间查询失败（Win32 error {error}）；不冒充进程已死亡。"
-            )
-        start = _filetime_to_text(creation)
+                f"进程 {target} 创建时间查询失败（Win32 error {error.winerror}）；不冒充进程已死亡。"
+            ) from error
     finally:
         kernel.CloseHandle(handle)
     if not start or start == "0":

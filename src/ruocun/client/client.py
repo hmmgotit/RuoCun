@@ -14,15 +14,15 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlsplit
 
 from ..config import compat
 from ..config.profiles import outputLimitFor
 from ..session.usage_scope import dispatched, observe_attempt, received
-from . import responses
+from . import responses, types
 from .sse import SSEStreamParser
-from .types import ChatMessage, StreamChatOptions, StreamDelta
+from .types import ChatMessage, StreamChatOptions, StreamDelta, ToolCall
 
 if TYPE_CHECKING:
     from .resilient import ResilientContext
@@ -62,6 +62,7 @@ class HttpResponse:
 
 
 Transport = Callable[[str, dict[str, str], bytes], HttpResponse]
+_AttemptData = tuple[list[StreamDelta], ChatMessage, dict[str, Any] | None, str | None]
 
 
 @dataclass(frozen=True)
@@ -75,7 +76,7 @@ class StreamResult:
 
 
 def buildWireMessages(
-    messages: list[ChatMessage], *, use_responses: bool = False,
+    messages: list[ChatMessage], *, use_responses: bool = False, keep_reasoning: bool = False,
 ) -> list[dict[str, Any]]:
     """将保存的会话历史转换为适合外发的消息，保留当前协议需要的字段。"""
     out: list[dict[str, Any]] = []
@@ -83,36 +84,34 @@ def buildWireMessages(
         role = m.get("role")
         if role == "assistant":
             content = m.get("content")
-            wire_content = "" if content is None else content
             reasoning = m.get("reasoningContent")
-            response_items = m.get("responseItems")
-            tool_calls = m.get("tool_calls")
+            items = m.get("responseItems")
+            calls = m.get("tool_calls")
             if isinstance(reasoning, str) and reasoning:
-                if tool_calls is not None:
-                    wm: dict[str, Any] = {
-                        "role": role, "content": wire_content,
-                        "tool_calls": tool_calls, "reasoning_content": reasoning,
-                    }
-                    if use_responses and response_items:
-                        wm["responseItems"] = response_items
-                    out.append(wm)
+                wire = {"role": role, "content": "" if content is None else content}
+                if calls is not None:
+                    wire.update(tool_calls=calls, reasoning_content=reasoning)
                 else:
-                    # 通常只在有工具调用的助手轮保留推理。官方 DeepSeek 带工具时另行保留完整历史。
-                    out.append({"role": role, "content": wire_content})
+                    items = None
             else:
-                rest = {k: v for k, v in m.items() if k != "responseItems"}
-                rest["content"] = wire_content
-                if use_responses and response_items:
-                    rest["responseItems"] = response_items
-                out.append(rest)
+                wire = m.copy()
+                wire.pop("responseItems", None)
+                wire["content"] = "" if content is None else content
+            if use_responses and items:
+                wire["responseItems"] = items
+            if keep_reasoning and isinstance(reasoning, str):
+                wire.pop("reasoningContent", None)
+                wire["reasoning_content"] = reasoning
         elif role == "tool" and m.get("imageData") is not None:
             # imageData 供程序内部使用，图片已通过单独的用户消息发出。
-            out.append({
+            wire = {
                 "role": role, "tool_call_id": m.get("tool_call_id"),
                 "content": m.get("content"),
-            })
+            }
         else:
-            out.append({k: v for k, v in m.items() if k != "ruocun_input_id"})
+            wire = m.copy()
+            wire.pop("ruocun_input_id", None)
+        out.append(wire)
     return out
 
 
@@ -130,19 +129,13 @@ def buildRequestBody(
     requested = int(explicit) if explicit is not None else compat.max_output_tokens(os.environ if env is None else env)
     max_tokens = outputLimitFor(opts["model"], requested, opts.get("baseUrl"))
     field = "max_completion_tokens" if _MAX_COMPLETION.match(opts["model"]) else "max_tokens"
-    messages = list(opts.get("messages", []))
-    wire_messages = buildWireMessages(messages, use_responses=use_responses)
     tools = opts.get("tools")
     extra = opts.get("extra")
     effective_tools = extra.get("tools", tools) if extra else tools
-    if (not use_responses and effective_tools and opts.get("provider") == "deepseek"
-            and urlsplit(opts["baseUrl"]).hostname == "api.deepseek.com"):
-        # 官方 Chat 请求携带工具时，已结束的普通轮也要保留历史推理。
-        for message, wire in zip(messages, wire_messages, strict=True):
-            reasoning = message.get("reasoningContent")
-            if message.get("role") == "assistant" and isinstance(reasoning, str):
-                wire.pop("reasoningContent", None)
-                wire["reasoning_content"] = reasoning
+    # 官方 DeepSeek 带工具时保留完整历史推理，和消息投影在同一次遍历完成。
+    keep = (not use_responses and bool(effective_tools) and opts.get("provider") == "deepseek"
+            and urlsplit(opts["baseUrl"]).hostname == "api.deepseek.com")
+    wire_messages = buildWireMessages(opts.get("messages", []), use_responses=use_responses, keep_reasoning=keep)
     body: dict[str, Any] = {
         "model": opts["model"],
         "messages": wire_messages,
@@ -175,6 +168,34 @@ def normalizeUsage(raw: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+_decoder = json.JSONDecoder()
+_encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+
+
+def _frame(payload: str | dict[str, Any]) -> dict[str, Any] | None:
+    if isinstance(payload, str):
+        if not payload or payload == "[DONE]":
+            return None
+        try:
+            payload = _decoder.decode(payload)
+        except json.JSONDecodeError:
+            return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _assistant_message(
+    content: str | None, calls: list[ToolCall], reasoning: str | None, items: list[dict[str, Any]] | None,
+) -> ChatMessage:
+    message: ChatMessage = {"role": "assistant", "content": content or None}
+    if calls:
+        message["tool_calls"] = calls
+    if reasoning:
+        message["reasoningContent"] = reasoning
+    if items:
+        message["responseItems"] = items
+    return message
+
+
 @dataclass
 class ChatAccumulator:
     """保存一次流式请求的增量状态，直到能生成完整或标明部分的结果。"""
@@ -189,20 +210,19 @@ class ChatAccumulator:
     on_usage: Callable[..., None] | None = None
     on_finish_reason: Callable[[str], None] | None = None
 
-    def process(self, payload: str) -> list[StreamDelta]:
-        if payload in ("[DONE]", ""):
+    # 此内部缓冲区不参与公开构造、比较或序列化。
+    _parts = cast(dict[str, list[str]] | None, None)
+
+    def process(self, payload: str | dict[str, Any]) -> list[StreamDelta]:
+        parsed = _frame(payload)
+        if parsed is None:
             return []
-        try:
-            parsed: Any = json.loads(payload)
-        except json.JSONDecodeError:
-            return []  # 忽略该条不可解析的 SSE 数据。
-        if not isinstance(parsed, dict):
-            return []
-        received(parsed.get("model"), parsed.get("created"), parsed.get("usage"))
+        usage = parsed.get("usage")
+        if usage is not None or "model" in parsed or "created" in parsed:
+            received(parsed.get("model"), parsed.get("created"), usage)
         error = parsed.get("error")
         if error is not None:
             raise SseError(f"SSE error from API: {error}")
-        usage = parsed.get("usage")
         if isinstance(usage, dict):
             normalized = normalizeUsage(usage)
             self.last_usage = normalized
@@ -212,11 +232,10 @@ class ChatAccumulator:
         if isinstance(items, list):
             self.response_items = items
         choices = parsed.get("choices")
-        delta: Any = None
-        finish: Any = None
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            finish = choices[0].get("finish_reason")
-            delta = choices[0].get("delta")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return []
+        finish = choices[0].get("finish_reason")
+        delta = choices[0].get("delta")
         if isinstance(finish, str):
             self.finish_reason = finish
             if self.on_finish_reason is not None:
@@ -224,58 +243,55 @@ class ChatAccumulator:
         out: list[StreamDelta] = []
         if not isinstance(delta, dict):
             return out
-        reasoning = delta.get("reasoning_content")
-        if isinstance(reasoning, str) and reasoning:
-            self.reasoning += reasoning
-            out.append({"kind": "reasoning", "text": reasoning})
-        content = delta.get("content")
-        if isinstance(content, str) and content:
-            self.content += content
-            out.append({"kind": "content", "text": content})
-        tool_calls = delta.get("tool_calls")
-        if isinstance(tool_calls, list):
-            for frag in tool_calls:
-                if not isinstance(frag, dict):
-                    continue
-                raw_index = frag.get("index")
-                index = raw_index if isinstance(raw_index, int) else 0
-                acc = self.tool_acc.setdefault(
-                    index, {"id": "", "name": "", "args": ""})
-                frag_id = frag.get("id")
-                if isinstance(frag_id, str) and frag_id:
-                    acc["id"] = frag_id  # 保留之前取得的有效 ID。
-                function = frag.get("function")
-                if isinstance(function, dict):
-                    name = function.get("name")
-                    if isinstance(name, str):
-                        acc["name"] += name
-                    arguments = function.get("arguments")
-                    if isinstance(arguments, str):
-                        acc["args"] += arguments
-                if acc["name"] and index not in self.announced:
-                    self.announced.add(index)
-                    out.append({"kind": "tool_call", "index": index, "name": acc["name"]})
+        for key, kind in (("reasoning_content", "reasoning"), ("content", "content")):
+            text = delta.get(key)
+            if not isinstance(text, str) or not text:
+                continue
+            if self._parts is not None:
+                self._parts[kind].append(text)
+            elif kind == "content":
+                self.content += text
+            else:
+                self.reasoning += text
+            out.append({"kind": kind, "text": text})
+        for frag in types._objects(delta.get("tool_calls")):
+            raw_index = frag.get("index")
+            index = raw_index if isinstance(raw_index, int) else 0
+            acc = self.tool_acc.get(index)
+            if acc is None:
+                acc = self.tool_acc[index] = {"id": "", "name": "", "args": ""}
+            frag_id = frag.get("id")
+            if isinstance(frag_id, str) and frag_id:
+                acc["id"] = frag_id  # 保留之前取得的有效 ID。
+            if isinstance(function := frag.get("function"), dict):
+                for source, target in (("name", "name"), ("arguments", "args")):
+                    if isinstance(fragment := function.get(source), str):
+                        acc[target] += fragment
+            if acc["name"] and index not in self.announced:
+                self.announced.add(index)
+                out.append({"kind": "tool_call", "index": index, "name": acc["name"]})
         return out
 
     def buildMessage(self) -> dict[str, Any]:
-        message: dict[str, Any] = {
-            "role": "assistant", "content": self.content or None,
-        }
+        if self._parts is not None:
+            self.content = "".join(self._parts["content"])
+            self.reasoning = "".join(self._parts["reasoning"])
+            self._parts = None
         calls = [
-            {
-                "id": self.tool_acc[i]["id"], "type": "function",
-                "function": {"name": self.tool_acc[i]["name"],
-                             "arguments": self.tool_acc[i]["args"]},
-            }
-            for i in sorted(self.tool_acc) if self.tool_acc[i]["name"]
+            types._function_call(tool["id"], tool["name"], tool["args"])
+            for i in sorted(self.tool_acc) if (tool := self.tool_acc[i])["name"]
         ]
-        if calls:
-            message["tool_calls"] = calls
-        if self.reasoning:
-            message["reasoningContent"] = self.reasoning
-        if self.response_items:
-            message["responseItems"] = self.response_items
-        return message
+        return _assistant_message(self.content, calls, self.reasoning, self.response_items)
+
+
+class _AttemptState(dict[str, Any]):
+    """重试层只在本次尝试结束后提取部分消息，不逐帧读取正文。"""
+
+    def partial(self) -> _AttemptData:
+        acc = self.get("acc")
+        if acc is None:
+            return [], {"role": "assistant", "content": None}, None, None
+        return list(self["deltas"]), acc.buildMessage(), acc.last_usage, acc.finish_reason
 
 
 def urllib_transport(
@@ -363,6 +379,41 @@ def urllib_transport(
     return HttpResponse(status, resp_headers, chunks())
 
 
+def sendRequest(
+    opts: StreamChatOptions, send: Transport, env: Mapping[str, str] | None, *,
+    stream: bool, state_out: dict[str, Any] | None = None,
+) -> tuple[HttpResponse, dict[str, Any], bool]:
+    """流式和兜底共用路由、编码、请求归因及 HTTP 错误处理。"""
+    use_responses = responses.usesResponses(opts["baseUrl"], opts["model"])
+    chat_body = buildRequestBody(opts, env=env, use_responses=use_responses)
+    if not stream:
+        chat_body["stream"] = False
+        chat_body.pop("stream_options", None)
+    if use_responses:
+        body = responses.buildResponsesRequest(chat_body)
+        url = responses.RESPONSES_ENDPOINT
+    else:
+        body = chat_body
+        url = opts["baseUrl"].rstrip("/") + "/chat/completions"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {opts['apiKey']}",
+    }
+    # 序列化时转义 UTF-16 截断留下的孤立代理项，普通 Unicode 字节照常发送。
+    body_bytes = _encoder.encode(body).encode("utf-8", errors="backslashreplace")
+    if state_out is not None:
+        state_out["body"] = body
+    dispatched(str(body.get("model", opts["model"])), opts["baseUrl"])
+    response = send(url, headers, body_bytes)
+    if not 200 <= response.status < 300:
+        raise ApiError(
+            f"API error {response.status}",
+            status=response.status,
+            headers=dict(response.headers),
+        )
+    return response, body, use_responses
+
+
 @observe_attempt()
 def runStreamAttempt(
     opts: StreamChatOptions, *,
@@ -378,39 +429,30 @@ def runStreamAttempt(
     on_chunk 可观察字节进度，on_effective_delta 用于更新有效输出计时，state_out 保存已产出内容的证据。不给回调时也可独立完成一次请求。
     """
     send: Transport = urllib_transport if transport is None else transport
-    use_responses = responses.usesResponses(opts["baseUrl"], opts["model"])
-    chat_body = buildRequestBody(opts, env=env, use_responses=use_responses)
-    body: dict[str, Any]
-    if use_responses:
-        body = responses.buildResponsesRequest(chat_body)
-        url = responses.RESPONSES_ENDPOINT
-    else:
-        body = chat_body
-        url = opts["baseUrl"].rstrip("/") + "/chat/completions"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {opts['apiKey']}",
-    }
-    # 序列化时转义 UTF-16 截断留下的孤立代理项，普通 Unicode 字节照常发送。
-    body_bytes = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="backslashreplace")
-    if state_out is not None:
-        state_out["body"] = body
-    dispatched(str(body.get("model", opts["model"])), opts["baseUrl"])
-    response = send(url, headers, body_bytes)
-    if not 200 <= response.status < 300:
-        raise ApiError(
-            f"API error {response.status}",
-            status=response.status,
-            headers=dict(response.headers),
-        )
-    chunks: Iterable[bytes] = (
-        responses.iterChatFrames(response.chunks) if use_responses else response.chunks
-    )
-    parser = SSEStreamParser()
+    response, body, use_responses = sendRequest(opts, send, env, stream=True, state_out=state_out)
+
+    def payloads() -> Iterable[str | dict[str, Any]]:
+        if use_responses:
+            # 每个逻辑 Chat 帧仍有一次分帧检查和一次消费检查。
+            for frame in responses.iterChatEvents(response.chunks):
+                if on_chunk is not None:
+                    on_chunk()
+                yield frame
+        else:
+            parser = SSEStreamParser()
+            for chunk in response.chunks:
+                if on_chunk is not None:
+                    on_chunk()
+                yield from parser.feed(chunk)
+            yield from parser.flush()
+
     acc = ChatAccumulator(
         on_usage=opts.get("onUsage"),
         on_finish_reason=opts.get("onFinishReason"),
     )
+    if state_out is None or isinstance(state_out, _AttemptState):
+        # 外部传入的状态字典可在回调内观察中间消息，仍逐帧更新公开属性。
+        acc._parts = {"content": [], "reasoning": []}
     deltas: list[StreamDelta] = []
     if state_out is not None:
         state_out.update({
@@ -419,20 +461,7 @@ def runStreamAttempt(
         })
     status: Literal["complete", "partial"] = "complete"
     try:
-        for chunk in chunks:
-            if on_chunk is not None:
-                on_chunk()
-            for payload in parser.feed(chunk):
-                if on_chunk is not None:
-                    on_chunk()
-                produced = acc.process(payload)
-                if produced and on_effective_delta is not None:
-                    on_effective_delta()
-                deltas.extend(produced)
-                if on_delta is not None:
-                    for delta in produced:
-                        on_delta(delta)
-        for payload in parser.flush():
+        for payload in payloads():
             if on_chunk is not None:
                 on_chunk()
             produced = acc.process(payload)
@@ -448,10 +477,9 @@ def runStreamAttempt(
         else:
             raise StreamError("SSE 中途断流且尚无产出") from None
     finally:
-        for stream in (chunks, response.chunks):
-            close_chunks = getattr(stream, "close", None)
-            if close_chunks is not None:
-                close_chunks()
+        close_chunks = getattr(response.chunks, "close", None)
+        if close_chunks is not None:
+            close_chunks()
     # 正常流已结束，推理若耗尽输出预算且没有正文和工具，交给上层切换重试上限。
     # 中断的流走部分结果或错误路径，只有正常结束才确认空截断。
     message = acc.buildMessage()

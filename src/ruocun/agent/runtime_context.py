@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ..client.types import ChatMessage
+from ..json_codec import compactJson
 
 if TYPE_CHECKING:
     from ..tools.types import ToolContext
@@ -16,8 +17,7 @@ _SUFFIX = "\n</ruocun-runtime-context>"
 
 
 def _content(workspace: str, cwd: str) -> str:
-    return _PREFIX + json.dumps({"workspace_root": workspace, "cwd": cwd},
-                                ensure_ascii=False, separators=(",", ":")) + _SUFFIX
+    return _PREFIX + compactJson({"workspace_root": workspace, "cwd": cwd}) + _SUFFIX
 
 
 def buildRuntimeContext(ctx: ToolContext) -> ChatMessage:
@@ -28,8 +28,8 @@ def buildRuntimeContext(ctx: ToolContext) -> ChatMessage:
 def isRuntimeContext(message: Mapping[str, Any]) -> bool:
     """识别标准目录快照，供历史整理使用。真实工作目录始终由当前执行决定。"""
     value = message.get("content")
-    if (message.get("role") != "user" or not isinstance(value, str)
-            or not value.startswith(_PREFIX) or not value.endswith(_SUFFIX)):
+    if (not isinstance(value, str) or not value or value[0] != "<" or not value.startswith(_PREFIX)
+            or not value.endswith(_SUFFIX) or message.get("role") != "user"):
         return False
     try:
         data = json.loads(value[len(_PREFIX):-len(_SUFFIX)])

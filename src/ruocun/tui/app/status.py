@@ -23,11 +23,13 @@ def _money(value: float) -> str:
     return f"¥{whole}.{fraction.rstrip('0').ljust(2, '0')}"
 
 
-def _cache(data: object) -> str:
+def _usage(data: object, *, turn: bool) -> str:
     if not isinstance(data, Mapping):
         return "—"
     if data.get("unavailable"):
         return t("ui.usage.unavailable")
+    if turn:
+        return _turn_cost(data)
     requests = data.get("requestCount", 0)
     known = data.get("knownCacheRequests", 0)
     if not requests and not data.get("pendingRequests") and not data.get("legacyPartial"):
@@ -49,11 +51,7 @@ def _cache(data: object) -> str:
     return text
 
 
-def _turn_cost(data: object) -> str:
-    if not isinstance(data, Mapping):
-        return "—"
-    if data.get("unavailable"):
-        return t("ui.usage.unavailable")
+def _turn_cost(data: Mapping[str, object]) -> str:
     settling = data.get("settling") or data.get("pendingRequests")
     shared = bool(data.get("sharedCostRequests"))
     amount = _number(data.get("costCNY"))
@@ -79,16 +77,17 @@ def _token_count(value: object) -> str:
 
 
 def render_status(info: Mapping[str, object], columns: int) -> FormattedText:
-    cache = _cache(info.get("usageSession"))
-    cost = _turn_cost(info.get("usageTurn"))
+    cache = _usage(info.get("usageSession"), turn=False)
+    cost = _usage(info.get("usageTurn"), turn=True)
     separator = " · "
-    main = separator.join((t("ui.usage.sessionCache") + " " + cache, t("ui.usage.turnEstimate") + " " + cost))
-    if get_cwidth(main) > columns:
-        fields = [t("ui.usage.shortCache") + " " + cache, t("ui.usage.shortEstimate") + " " + cost]
+    for left, right in (("ui.usage.sessionCache", "ui.usage.turnEstimate"), ("ui.usage.shortCache", "ui.usage.shortEstimate")):
+        fields = t(left) + " " + cache, t(right) + " " + cost
         main = separator.join(fields)
-        if get_cwidth(main) > columns:
-            return FormattedText([("class:usage-status", "\n".join(fields))])
-    width = get_cwidth(main)
+        width = get_cwidth(main)
+        if width <= columns:
+            break
+    else:
+        return FormattedText([("class:usage-status", "\n".join(fields))])
     result = FormattedText([("class:usage-status", main)])
     mode = str(info.get("permMode", "default"))
     context = t("ui.status.context") + " " + _token_count(info.get("contextUsed")) + "/" + _token_count(info.get("contextWindow"))
@@ -105,8 +104,8 @@ def render_status(info: Mapping[str, object], columns: int) -> FormattedText:
     ]
     for style, label in extras:
         label = " ".join(clean_text(label).split())
-        size = get_cwidth(separator + label)
-        if label and width + size <= columns:
-            result.append((style, separator + label))
+        field = separator + label
+        if label and width + (size := get_cwidth(field)) <= columns:
+            result.append((style, field))
             width += size
     return result

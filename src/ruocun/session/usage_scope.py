@@ -9,17 +9,20 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     from .turn_usage import UsageLedger
 
 
-@dataclass(frozen=True)
-class _Route:
+class _Route(NamedTuple):
     tracker: SessionUsage
     turn: str | None
     shared: tuple[str, ...] = ()
+
+    @property
+    def owners(self) -> tuple[str, ...]:
+        return (self.turn,) if self.turn else self.shared
 
 
 _route: ContextVar[_Route | None] = ContextVar("ruocun_usage_route", default=None)
@@ -50,14 +53,22 @@ class SessionUsage:
         self.unavailable = False
         self._opening_cost: float | None = None
         self._last_total = 0.0
-        try:
+        with self._record():
             self.ledger = UsageLedger(path, legacy=has_history)
             self.ledger.recover_pending()
             self.latest = self.ledger.latest_turn()
             self.summary(None)
+        self.bind(None)
+
+    @contextmanager
+    def _record(self, *, notify: bool = False) -> Iterator[None]:
+        # 记账失败仅标记用量不可用，不得导致重发可能已经扣费的请求。
+        try:
+            yield
         except self.storage_errors:
             self.unavailable = True
-        self.bind(None)
+        if notify:
+            self.notify()
 
     def bind(self, turn: str | None, shared: tuple[str, ...] = ()) -> None:
         _route.set(_Route(self, turn, shared))
@@ -65,19 +76,14 @@ class SessionUsage:
     def accept(self, turn: str) -> None:
         self.latest = turn
         self.bind(turn)
-        if self.ledger is not None:
-            try:
+        with self._record(notify=True):
+            if self.ledger is not None:
                 self.ledger.remember_turn(turn)
-            except self.storage_errors:
-                self.unavailable = True
-        self.notify()
 
     def combine(self, turns: list[str]) -> None:
         if self.ledger is not None:
-            try:
+            with self._record():
                 self.ledger.combine_turns(turns)
-            except self.storage_errors:
-                self.unavailable = True
 
     def notify(self) -> None:
         callback = self.changed
@@ -97,8 +103,8 @@ class SessionUsage:
                 working = bool(self._jobs.get(turn)) if turn is not None else bool(self._jobs)
                 if working and not result.get("requestCount") and not result.get("rejectedRequests"):
                     result["costCNY"] = None
-                return {**result, "settling": bool(result.get("pendingRequests") or working),
-                        "unavailable": self.unavailable}
+                result.update(settling=bool(result.get("pendingRequests") or working), unavailable=self.unavailable)
+                return result
             except self.storage_errors:
                 pass  # 短时读失败可重试，不抹除之前确认的预算用量。
         return {"costCNY": None, "cachePercent": None, "unavailable": True}
@@ -106,9 +112,7 @@ class SessionUsage:
     def process_cost(self, fallback: Callable[[], float] | None = None) -> float:
         report = self.summary(None)
         confirmed = self._last_total - self._opening_cost if self._opening_cost is not None else 0.0
-        if report.get("unavailable") and fallback is not None:
-            return max(confirmed, fallback())
-        return confirmed
+        return max(confirmed, fallback()) if report.get("unavailable") and fallback is not None else confirmed
 
     def track_task(self, task: asyncio.Task[Any], turn: str) -> None:
         self._jobs[turn] += 1
@@ -123,39 +127,39 @@ class SessionUsage:
         task.add_done_callback(finished)
 
     def report(self) -> str:
-        session = self.summary(None)
-        if session.get("unavailable") or self.ledger is None:
+        summary = self.summary(None)
+        if summary.get("unavailable") or self.ledger is None:
             return "用量统计暂不可用，无法核实本轮费用。"
-        count, known = session["requestCount"], session["knownCacheRequests"]
-        percent = session["cachePercent"]
+        count, known = summary["requestCount"], summary["knownCacheRequests"]
+        percent = summary["cachePercent"]
         cache = f"{percent:.1f}%" if percent is not None else "未上报" if count else "—"
-        rows = [f"会话缓存命中 {cache}（{session['cacheHitTokens']:,} / {session['cacheInputTokens']:,} 个已报告输入 token）",
-                f"缓存明细覆盖 {known}/{count} 次请求 · 输入 {session['inputTokens']:,} · 输出 {session['outputTokens']:,}",
-                "会话费用 " + format_estimate(session)]
-        if session.get("officialCostRequests"):
-            rows.append(f"DeepSeek 官方人民币价表 · 高峰 {session['peakCostRequests']} 次 · 空闲 {session['offPeakCostRequests']} 次")
-        if session.get("legacyPartial"):
+        rows = [f"会话缓存命中 {cache}（{summary['cacheHitTokens']:,} / {summary['cacheInputTokens']:,} 个已报告输入 token）",
+                f"缓存明细覆盖 {known}/{count} 次请求 · 输入 {summary['inputTokens']:,} · 输出 {summary['outputTokens']:,}",
+                "会话费用 " + format_estimate(summary)]
+        if summary.get("officialCostRequests"):
+            rows.append(f"DeepSeek 官方人民币价表 · 高峰 {summary['peakCostRequests']} 次 · 空闲 {summary['offPeakCostRequests']} 次")
+        if summary.get("legacyPartial"):
             rows.append("历史用量缺少逐次回执，以上为可核实部分。")
-        if session.get("compatibilityCostRequests"):
+        if summary.get("compatibilityCostRequests"):
             rows.append("第三方渠道采用参考价，官方计价验收范围为 DeepSeek Flash、Pro。")
         try:
-            maintenance = self.ledger.maintenance_summary()
-            if maintenance.get("requestCount"):
-                rows.append("维护与无法单独归入一轮的费用 " + format_estimate(maintenance))
-            shared = self.ledger.shared_summary()
-            if shared.get("requestCount"):
-                rows.append("多轮后台任务共用费用（会话合计计一次） " + format_estimate(shared))
-            turns = self.ledger.recent_turns()
-            if turns:
-                rows.append("最近轮次（从新到旧）")
-            for turn in turns:
-                data = self.summary(turn)
-                label = "本轮" if turn == self.latest else "前轮"
-                group = data.get("sharedInputs", 1)
-                combined = f" · {group} 条输入合并处理" if group > 1 else ""
-                shared_count = data.get("sharedCostRequests", 0)
-                extra = f" · 另有 {shared_count} 次共用请求" if shared_count else ""
-                rows.append(f"  {label} {turn[:8]}  {format_estimate(data)}{combined}{extra}")
+            with self.ledger.report_reads():
+                for label, load in (("维护与无法单独归入一轮的费用", self.ledger.maintenance_summary),
+                                    ("多轮后台任务共用费用（会话合计计一次）", self.ledger.shared_summary)):
+                    summary = load()
+                    if summary.get("requestCount"):
+                        rows.append(f"{label} {format_estimate(summary)}")
+                turns = self.ledger.recent_turns()
+                if turns:
+                    rows.append("最近轮次（从新到旧）")
+                for turn in turns:
+                    summary = self.summary(turn)
+                    label = "本轮" if turn == self.latest else "前轮"
+                    group = summary.get("sharedInputs", 1)
+                    combined = f" · {group} 条输入合并处理" if group > 1 else ""
+                    shared_count = summary.get("sharedCostRequests", 0)
+                    extra = f" · 另有 {shared_count} 次共用请求" if shared_count else ""
+                    rows.append(f"  {label} {turn[:8]}  {format_estimate(summary)}{combined}{extra}")
         except self.storage_errors:
             rows.append("部分用量明细暂不可用。")
         return "\n".join(rows)
@@ -178,18 +182,14 @@ def format_estimate(summary: Mapping[str, Any]) -> str:
 
 
 def task_usage_owners(saved: Mapping[str, Any] | None = None) -> tuple[str, ...]:
-    if saved is not None:
-        turn = saved.get("usage_turn")
-        if isinstance(turn, str):
-            return (turn,)
-        shared = saved.get("usage_shared")
-        if isinstance(shared, (tuple, list)):
-            return tuple(owner for owner in shared if isinstance(owner, str))
-        return ()
-    route = _route.get()
-    if route is None:
-        return ()
-    return (route.turn,) if route.turn else route.shared
+    if saved is None:
+        route = _route.get()
+        return () if route is None else route.owners
+    turn = saved.get("usage_turn")
+    if isinstance(turn, str):
+        return (turn,)
+    shared = saved.get("usage_shared")
+    return tuple(owner for owner in shared if isinstance(owner, str)) if isinstance(shared, (tuple, list)) else ()
 
 
 def owner_fields(owners: tuple[str, ...]) -> dict[str, Any]:
@@ -209,7 +209,8 @@ def bind_background_turns(owners: tuple[str | None, ...]) -> None:
 
 
 @contextmanager
-def original_task_turn(owners: tuple[str, ...]) -> Iterator[None]:
+def original_task_turn(owners: tuple[str, ...] | tuple[None]) -> Iterator[None]:
+    """空元组沿用当前归属，单项 None 临时切到维护请求。"""
     route = _route.get()
     if route is None or not owners:
         yield
@@ -224,7 +225,7 @@ def original_task_turn(owners: tuple[str, ...]) -> Iterator[None]:
 def track_model_task(task: asyncio.Task[Any]) -> None:
     route = _route.get()
     if route is not None:
-        for turn in (route.turn,) if route.turn else route.shared:
+        for turn in route.owners:
             route.tracker.track_task(task, turn)
 
 
@@ -251,14 +252,8 @@ def mark_rejected(status: int) -> None:
 
 @contextmanager
 def maintained_attempt() -> Iterator[None]:
-    route = _route.get()
-    token = _route.set(_Route(route.tracker, None)) if route is not None else None
-    try:
-        with observe_attempt():
-            yield
-    finally:
-        if token is not None:
-            _route.reset(token)
+    with original_task_turn((None,)), observe_attempt():
+        yield
 
 
 @contextmanager
@@ -278,26 +273,16 @@ def observe_attempt() -> Iterator[None]:
     finally:
         _receipt.reset(token)
         if receipt.identity is not None:
-            try:
+            with route.tracker._record(notify=True):
                 route.tracker.ledger.finish_attempt(receipt.identity, receipt.usage,
                     rejected=receipt.rejected and receipt.usage is None, server_time=receipt.created, served_model=receipt.model)
-            except route.tracker.storage_errors:
-                # 记账失败不可导致重发一个可能已扣费的模型请求。
-                route.tracker.unavailable = True
-            route.tracker.notify()
 
 
 def dispatched(model: str, base_url: str) -> None:
     receipt = _receipt.get()
-    if receipt is None or receipt.route.tracker.ledger is None:
-        return
-    tracker = receipt.route.tracker
-    try:
-        receipt.identity = receipt.route.tracker.ledger.begin_attempt(
-            receipt.route.turn, model, base_url, shared_turns=receipt.route.shared)
-    except tracker.storage_errors:
-        tracker.unavailable = True
-    tracker.notify()
+    if receipt is not None and (ledger := receipt.route.tracker.ledger) is not None:
+        with receipt.route.tracker._record(notify=True):
+            receipt.identity = ledger.begin_attempt(receipt.route.turn, model, base_url, shared_turns=receipt.route.shared)
 
 
 def received(model: object, created: object, usage: object) -> None:

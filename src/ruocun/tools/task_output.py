@@ -7,8 +7,9 @@ from weakref import WeakKeyDictionary
 
 from ..agent.agent_lifecycle import protectHistoryText
 from ..agent.runtime_context import isRuntimeContext
-from .schema import objectSchema
-from .types import Tool, ToolContext
+from ..client.types import textContent
+from .schema import parameter
+from .types import ToolArgs, ToolContext, builtinTool
 
 if TYPE_CHECKING:
     from ..agent.tasks import BgTask, TaskManager
@@ -27,23 +28,16 @@ _cursors: WeakKeyDictionary[BgTask, int] = WeakKeyDictionary()
 
 
 def _trunc(value: str) -> str:
-    units = value.encode("utf-16-le", errors="surrogatepass")
+    # 多读一个码点已足够判断 500 个 UTF-16 单元是否溢出，仍以替换字符处理断开的代理项。
+    units = value[:501].encode("utf-16-le", errors="surrogatepass")
     return value if len(units) <= 1000 else units[:1000].decode("utf-16-le", errors="replace") + "…(截断)"
-
-
-def _text(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        return " ".join(item["text"] for item in value if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str))
-    return ""
 
 
 def _render(message: dict[str, Any]) -> str:
     if isRuntimeContext(message):
         return ""
     role = message.get("role")
-    content = _text(message.get("content")).strip()
+    content = textContent(message.get("content"), " ").strip()
     if role == "assistant":
         parts = [_trunc(content)] if content else []
         for call in message.get("tool_calls") or ():
@@ -55,7 +49,7 @@ def _render(message: dict[str, Any]) -> str:
     return ""
 
 
-async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
+async def _handler(args: ToolArgs, ctx: ToolContext) -> str:
     manager: TaskManager | None = getattr(ctx, "taskManager", None)
     if manager is None:
         return "当前环境不支持任务追踪。"
@@ -74,8 +68,8 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
     return "\n".join([f"状态: {task.status}", *lines])
 
 
-taskOutputTool = Tool(
-    name="TaskOutput", description=DESCRIPTION, descriptionEn=DESCRIPTION_EN, capability="read",
-    handler=_handler, schema=objectSchema({"id": {"type": "string", "minLength": 1,
-                                                "description": "任务 id(来自 TaskList/agent(background:true) 的返回)"}}, ["id"]),
+taskOutputTool = builtinTool(
+    "TaskOutput", "read", _handler, DESCRIPTION, DESCRIPTION_EN,
+    {"id": parameter("string", "任务 id(来自 TaskList/agent(background:true) 的返回)", minLength=1)},
+    required=["id"],
 )

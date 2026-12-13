@@ -5,8 +5,7 @@
 
 from __future__ import annotations
 
-import json
-
+from ..json_codec import prettyJson
 from .contract import StoreError
 from .storage_worker import StorageWorker
 
@@ -15,12 +14,10 @@ async def archiveCommand(worker: StorageWorker, arguments: list[str]) -> str:
     usage = "用法：/archive list [--scope 范围] [--offset N --limit N]；/archive read <id> [--scope 范围] [--offset N --limit N]"
     try:
         command = arguments[0] if arguments else "list"
-        rest = arguments[1:]
-        identity = rest.pop(0) if command == "read" and rest else None
+        rest = iter(arguments[1:])
+        identity = next(rest, None) if command == "read" else None
         values: dict[str, str] = {}
-        if len(rest) % 2:
-            return usage
-        for key, value in zip(rest[::2], rest[1::2], strict=True):
+        for key, value in zip(rest, rest, strict=True):
             if key not in {"--scope", "--offset", "--limit"} or key in values:
                 return usage
             values[key] = value
@@ -33,7 +30,7 @@ async def archiveCommand(worker: StorageWorker, arguments: list[str]) -> str:
             page = await worker.archive_read(identity, scope, offset=offset, limit=limit)
         else:
             return usage
-        return json.dumps(page, ensure_ascii=False, indent=2)
+        return prettyJson(page)
     except (ValueError, TypeError):
         return usage
     except StoreError as error:

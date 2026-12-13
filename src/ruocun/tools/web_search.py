@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import re
 from html.parser import HTMLParser
-from typing import Any
 from urllib.parse import quote, unquote
 
 from .news_search import newsFallback
-from .schema import objectSchema
-from .types import Tool, ToolContext
+from .schema import objectSchema, parameter
+from .types import Tool, ToolArgs, ToolContext
 from .web_network import fetchWeb
 from .web_response import SourceRestriction
 
@@ -77,7 +76,7 @@ def parseSearchResults(html: str, maximum: int = 5, lang: str = "zh") -> str:
             else "Error: 搜索页面格式未识别（DuckDuckGo）")
 
 
-async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
+async def _handler(args: ToolArgs, ctx: ToolContext) -> str:
     query, maximum = args["query"], args.get("max_results", 5)
     url = "https://html.duckduckgo.com/html/?q=" + quote(query, safe="-_.!~*'()")
     try:
@@ -100,8 +99,8 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
 
 
 _SCHEMA = objectSchema({
-    "query": {"type": "string", "description": "搜索关键词"},
-    "max_results": {"type": "integer", "minimum": 1, "maximum": 10, "description": "返回结果数,默认 5"},
+    "query": parameter("string", "搜索关键词"),
+    "max_results": parameter("integer", "返回结果数,默认 5", minimum=1, maximum=10),
 }, ["query"])
 
 DESCRIPTION = (

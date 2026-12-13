@@ -46,23 +46,19 @@ def parseRule(value: str) -> ParsedRule:
 
 
 def _utf16Units(value: str) -> str:
+    if value.isascii():
+        return value
     encoded = value.encode("utf-16-le", errors="surrogatepass")
+    if len(encoded) == 2 * len(value):
+        return value
     return "".join(chr(encoded[index] | encoded[index + 1] << 8) for index in range(0, len(encoded), 2))
 
 
 def _glob(pattern: str) -> re.Pattern[str]:
-    pattern = _utf16Units(pattern)
-    pieces: list[str] = []
-    index = 0
-    while index < len(pattern):
-        char = pattern[index]
-        if pattern[index:index + 2] == "**":
-            pieces.append(".*")
-            index += 2
-        else:
-            pieces.append("[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char))
-            index += 1
-    return re.compile("^" + "".join(pieces) + "$")
+    # 先转义所有正则元字符，再按最长优先展开 glob 的三个运算符。
+    escaped = re.escape(_utf16Units(pattern))
+    body = escaped.replace(r"\*\*", ".*").replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+    return re.compile("^" + body + "$")
 
 
 def _matchBash(specifier: str, command: str) -> bool:
@@ -78,15 +74,27 @@ def _matchBash(specifier: str, command: str) -> bool:
     return command == specifier.strip()
 
 
+def matchesBashCommands(rules: list[str], commands: tuple[str, ...], *, fold: bool = False) -> bool:
+    if not rules or not commands:
+        return False
+    if fold:
+        commands = tuple(command.casefold() for command in commands)
+    return _matchesBashRules(rules, commands, fold=fold)
+
+
 def ruleMatches(rule: ParsedRule, identity: CallIdentity) -> bool:
     if rule["tool"] != identity["ccTool"]:
         return False
     if "specifier" not in rule:
         return True
-    specifier, value = rule["specifier"], identity["value"]
-    if rule["tool"] == "Bash":
+    return matchesValue(rule["tool"], rule["specifier"], identity["value"])
+
+
+def matchesValue(tool: str, specifier: str, value: str) -> bool:
+    """调用身份已按工具分组时，直接核对该工具对应的参数。"""
+    if tool == "Bash":
         return _matchBash(specifier, value)
-    if rule["tool"] == "WebFetch":
+    if tool == "WebFetch":
         wanted = specifier.removeprefix("domain:")
         try:
             parsed = urlsplit(value)
@@ -94,7 +102,7 @@ def ruleMatches(rule: ParsedRule, identity: CallIdentity) -> bool:
         except ValueError:
             host = value
         return host == wanted or host.endswith("." + wanted)
-    if rule["tool"] in {"Read", "Edit", "Write", "LS", "Glob", "Grep"}:
+    if tool in {"Read", "Edit", "Write", "LS", "Glob", "Grep"}:
         pattern = specifier[1:] if specifier.startswith("//") else specifier
         regexp = _glob(pattern)
         return regexp.search(_utf16Units(value)) is not None or (
@@ -135,67 +143,71 @@ def recognizesGitPush(command: str, *, windows: bool) -> bool:
 
 
 def splitBashCommands(command: str) -> list[str]:
-    return [part.strip() for part in re.split(r"\s*(?:&&|\|\||[;\n|])\s*", command) if part.strip()]
+    return [part for part in map(str.strip, re.split(r"&&|[;\n|]", command)) if part]
 
 
 def _bashCandidates(command: str, stripAllEnv: bool) -> list[str]:
     command = command.strip()
-    withoutRedirect = extractOutputRedirections(command)
-    base = [command, withoutRedirect] if withoutRedirect != command else [command]
     result: list[str] = []
-
-    def add(value: str) -> None:
-        value = value.strip()
-        if value and value not in result:
-            result.append(value)
-
-    for value in base:
-        add(value)
-        add(stripSafeWrappers(value))
+    plain = extractOutputRedirections(command)
+    for value in (command,) if plain == command else (command, plain):
+        result.extend((value, stripSafeWrappers(value)))
         if stripAllEnv:
-            previous, current = "", value
-            while current != previous:
-                previous = current
-                current = stripSafeWrappers(stripAllLeadingEnvVars(current))
-            add(current)
-    return result
+            previous = ""
+            while value != previous:
+                previous = value
+                value = stripSafeWrappers(stripAllLeadingEnvVars(value))
+            result.append(value)
+    return list(dict.fromkeys(filter(None, result)))
 
 
 def bashRulesMatch(
     rules: list[str], command: str, *, stripAllEnv: bool = False, checkCompound: bool = True,
 ) -> bool:
+    if not rules:
+        return False
     compound = checkCompound and isCompoundCommand(command)
-    for rule in map(parseRule, rules):
+    return _matchesBashRules(rules, command, stripAllEnv=stripAllEnv, compound=compound)
+
+
+def _matchesBashRules(
+    rules: list[str], candidates: str | tuple[str, ...] | list[str], *,
+    fold: bool = False, stripAllEnv: bool = False, compound: bool = False,
+) -> bool:
+    for raw in rules:
+        rule = parseRule(raw)
         if rule["tool"] != "Bash":
             continue
-        if "specifier" not in rule:
+        specifier = rule.get("specifier")
+        if specifier is None:
             return True
-        specifier = rule["specifier"]
-        for candidate in _bashCandidates(command, stripAllEnv):
-            if compound:
-                if specifier != "*" and not specifier.endswith(":*") and "*" not in specifier and candidate == specifier.strip():
-                    return True
-            elif _matchBash(specifier, candidate):
+        if isinstance(candidates, str):
+            candidates = _bashCandidates(candidates, stripAllEnv)
+        if compound:
+            if "*" not in specifier and specifier.strip() in candidates:
+                return True
+            continue
+        if fold:
+            specifier = specifier.casefold()
+        for command in candidates:
+            if _matchBash(specifier, command):
                 return True
     return False
 
 
 def _evaluateBash(rules: RuleSets, command: str, parts: list[str]) -> Decision | None:
-    if any(bashRulesMatch(rules["deny"], part, stripAllEnv=True, checkCompound=False) for part in parts):
-        return "deny"
-    if bashRulesMatch(rules["ask"], command, stripAllEnv=True):
-        return "ask"
-    sawAsk = sawUnmatched = False
-    for part in parts:
-        if bashRulesMatch(rules["ask"], part, stripAllEnv=True, checkCompound=False):
-            sawAsk = True
-        elif not bashRulesMatch(rules["allow"], part, checkCompound=False):
-            sawUnmatched = True
-    if sawAsk:
-        return "ask"
+    for decision in ("deny", "ask"):
+        if decision == "ask" and bashRulesMatch(rules[decision], command, stripAllEnv=True):
+            return "ask"
+        for part in parts:
+            if bashRulesMatch(rules[decision], part, stripAllEnv=True, checkCompound=False):
+                return decision
     if bashRulesMatch(rules["allow"], command):
         return "allow"
-    return None if sawUnmatched else "allow"
+    for part in parts:
+        if not bashRulesMatch(rules["allow"], part, checkCompound=False):
+            return None
+    return "allow"
 
 
 def evaluate(rules: RuleSets, identity: CallIdentity) -> Decision | None:

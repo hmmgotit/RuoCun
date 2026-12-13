@@ -8,6 +8,7 @@ import json
 from dataclasses import asdict, dataclass
 
 PROFILE_VERSION = "coding-pilot-v2"
+_encode = json.JSONEncoder(sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode
 
 
 @dataclass(frozen=True)
@@ -25,35 +26,26 @@ class CodingConfig:
     def __post_init__(self) -> None:
         if type(self.chunk_units) is not int or self.chunk_units <= 0:
             raise ValueError("chunk units must be a positive integer")
-        if (
-            type(self.overlap_units) is not int
-            or not 0 <= self.overlap_units < self.chunk_units
-        ):
+        if type(self.overlap_units) is not int or not 0 <= self.overlap_units < self.chunk_units:
             raise ValueError("chunk overlap must be smaller than chunk units")
-        if type(self.max_chunk_chars) is not int or self.max_chunk_chars <= 0:
-            raise ValueError("chunk character limit must be positive")
-        if type(self.rrf_k) is not int or self.rrf_k <= 0:
-            raise ValueError("rrf k must be positive")
-        if type(self.leg_max) is not int or self.leg_max <= 0:
-            raise ValueError("leg limit must be positive")
-        if type(self.evidence_max_chars) is not int or self.evidence_max_chars <= 0:
-            raise ValueError("evidence item limit must be positive")
-        if (
-            type(self.evidence_bundle_chars) is not int
-            or not 0 < self.evidence_bundle_chars <= self.evidence_max_chars
-        ):
+        for value, label in ((self.max_chunk_chars, "chunk character limit"), (self.rrf_k, "rrf k"),
+                             (self.leg_max, "leg limit"), (self.evidence_max_chars, "evidence item limit")):
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{label} must be positive")
+        if type(self.evidence_bundle_chars) is not int or not 0 < self.evidence_bundle_chars <= self.evidence_max_chars:
             raise ValueError("evidence bundle limit must not exceed the item limit")
 
     def fingerprint(self, identity: str) -> str:
         return digest([asdict(self), PROFILE_VERSION, identity])
 
 
+def _canonical_bytes(value: object) -> bytes:
+    """沿用历史索引的严格 UTF-8 编码。"""
+    return _encode(value).encode()
+
+
 def digest(value: object) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            value, sort_keys=True, ensure_ascii=False, separators=(",", ":")
-        ).encode()
-    ).hexdigest()
+    return hashlib.sha256(_canonical_bytes(value)).hexdigest()
 
 
 def stable_id(*values: object) -> str:

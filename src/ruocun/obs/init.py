@@ -6,14 +6,14 @@
 from __future__ import annotations
 
 import importlib
-import json
 import logging
 import os
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+from ..json_codec import compactJson
 from .backend import ObsSpan, safeValue, setBackend, setObsRedactor, setObsStatus
 
 
@@ -22,7 +22,7 @@ def _attribute(value: Any) -> Any:
         return value
     if isinstance(value, (tuple, list)) and all(isinstance(v, str) for v in value):
         return value
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return compactJson(value)
 
 
 class _OtelSpan:
@@ -46,7 +46,7 @@ class _OtelBackend:
         parent_path = list(previous.get("lmnr.span.path", ()))
         parent_ids = list(previous.get("lmnr.span.ids_path", ()))
         attrs = {"lmnr.span.type": options.get("spanType", "DEFAULT"),
-            "lmnr.span.input": json.dumps(options.get("input"), ensure_ascii=False, separators=(",", ":")),
+            "lmnr.span.input": compactJson(options.get("input")),
             "lmnr.span.path": [*parent_path, options["name"]], "lmnr.span.parent_path": parent_path,
             "lmnr.span.parent_ids_path": parent_ids,
             **{"lmnr.association.properties.metadata." + str(k): _attribute(v)
@@ -152,12 +152,8 @@ async def initObs(on: bool, *, environ: Mapping[str, str] | None = None,
     except Exception as error:
         setBackend(None)
         if provider is not None:
-            try:
+            with suppress(Exception):
                 provider.shutdown()
-            except Exception:
-                pass
         if warn:
-            try:
+            with suppress(Exception):
                 warn(safeValue(f"[obs] 初始化失败，已降级关闭:{type(error).__name__}"))
-            except Exception:
-                pass

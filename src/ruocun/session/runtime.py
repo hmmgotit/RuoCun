@@ -12,6 +12,7 @@ import os
 import sys
 import tempfile
 import zipfile
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,8 @@ _LOADED_LIBRARY: Any = None
 
 
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb", buffering=0) as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def verify_official_archive(archive: Path, dest_dir: Path) -> Path:
@@ -46,7 +48,7 @@ def verify_official_archive(archive: Path, dest_dir: Path) -> Path:
         raise RuntimeGateError("官方固定 ZIP SHA3-256 不符，拒绝启用受控运行库。")
     if hashlib.sha256(data).hexdigest() != OFFICIAL_ZIP_SHA256:
         raise RuntimeGateError("官方固定 ZIP SHA-256 不符，拒绝启用受控运行库。")
-    with zipfile.ZipFile(archive) as bundle:
+    with zipfile.ZipFile(BytesIO(data)) as bundle:
         dll_data = bundle.read("sqlite3.dll")
     if hashlib.sha256(dll_data).hexdigest() != OFFICIAL_DLL_SHA256:
         raise RuntimeGateError("官方 3.54.1 DLL SHA-256 不符，拒绝启用受控运行库。")

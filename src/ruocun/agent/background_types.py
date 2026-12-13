@@ -2,22 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal, TypedDict
+from dataclasses import dataclass, fields
+from typing import Any, Literal, TypedDict, get_args
 
-ExecutionStatus = Literal[
-    "launching", "running", "canceling", "completed", "failed", "canceled", "interrupted", "unknown"
-]
-EventType = Literal[
-    "started",
-    "progress",
-    "completed",
-    "failed",
-    "canceled",
-    "message",
-    "interrupted",
-    "unknown",
-]
+_Settled = Literal["completed", "failed", "canceled"]
+_Recovery = Literal["interrupted", "unknown"]
+_SETTLED = frozenset(get_args(_Settled))
+
+ExecutionStatus = Literal["launching", "running", "canceling", _Settled, _Recovery]
+EventType = Literal["started", "progress", _Settled, "message", _Recovery]
 
 
 @dataclass(frozen=True)
@@ -32,6 +25,10 @@ class ExecutionSnapshot:
     recovery: str | None = None
     runnerDir: str | None = None
     progress: str | None = None
+
+    def _projection(self) -> dict[str, Any]:
+        # 执行快照的契约字段均为不可变标量，只按声明顺序投影。
+        return {field.name: getattr(self, field.name) for field in fields(self)}
 
 
 @dataclass(frozen=True)
@@ -75,4 +72,4 @@ class WaitHandle:
 
 
 def isTerminal(status: str) -> bool:
-    return status in {"completed", "failed", "canceled", "interrupted"}
+    return status in _SETTLED or status == "interrupted"

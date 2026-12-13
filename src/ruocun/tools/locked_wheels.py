@@ -23,10 +23,15 @@ from typing import Any, BinaryIO, TypeVar
 from urllib.parse import quote, urlsplit, urlunsplit
 from urllib.request import url2pathname
 
-from ..platform.process_tree import run_foreground_argv, run_foreground_plan
+from ..platform.process_tree import (
+    MXC_PSEC_HINT,
+    ShellLaunchUnconfirmed,
+    run_foreground_argv,
+    run_foreground_plan,
+)
 from ..platform.shell_plan import buildShellPlan
 from .sandbox import prepareShellExecutionPlan
-from .schema import objectSchema
+from .schema import objectSchema, parameter
 from .types import Tool, ToolContext, ToolRejected
 
 _LOCK = re.compile(r"requirements(?:[a-zA-Z0-9_.-]*\.lock|\.txt)\Z", re.ASCII)
@@ -271,10 +276,13 @@ def makeFetchLockedWheelsTool(workspace: Path, client_env: Mapping[str, str] | N
             return f"已校验 SHA256 并在{location}中向项目 .venv 离线安装 {len(wheels)} 个锁定 wheel。"
         except ToolRejected:
             raise
+        except ShellLaunchUnconfirmed as error:
+            hint = MXC_PSEC_HINT if error.mxc_psec_denied else ""
+            raise ToolRejected("受控恢复的安装结果未确认，请检查项目环境。" + hint) from None
         except (OSError, ValueError, RuntimeError, configparser.Error, netrc.NetrcParseError):
             raise ToolRejected("受控恢复未完成，请检查锁文件、客户端配置和本机沙箱。") from None
 
     return Tool("FetchLockedWheels", "从客户端受信的 Python 源恢复项目已有的带 SHA256 的精确版本锁；"
                 "按会话的 Shell 位置向项目根目录 .venv 离线安装 wheel，缺少时创建 .venv。输入根目录 requirements*.lock 或 requirements.txt。",
-                objectSchema({"lock": {"type": "string", "description": "项目根目录已有的 Python 锁文件名"}}, ["lock"]),
+                objectSchema({"lock": parameter("string", "项目根目录已有的 Python 锁文件名")}, ["lock"]),
                 "write", restore, shouldDefer=True, persistentEffect=True)

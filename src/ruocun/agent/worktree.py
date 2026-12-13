@@ -152,6 +152,15 @@ def _registered(git: GitCommand, repo: Path, root: Path, branch: str, head: str)
     return False
 
 
+def _registered_head(git: GitCommand, repo: Path, root: Path, branch: str, mismatch: str) -> str:
+    head = _oid(git.read(root, "rev-parse", "--verify", "HEAD"))
+    ref = f"refs/heads/{branch}"
+    if (git.read(root, "symbolic-ref", "HEAD") != ref or git.read(repo, "rev-parse", "--verify", ref) != head
+            or not _registered(git, repo, root, branch, head)):
+        raise GitBoundaryError(mismatch)
+    return head
+
+
 @dataclass(frozen=True)
 class Worktree:
     root: str
@@ -181,13 +190,7 @@ class Worktree:
                 or _git_dir(self._git, root, "--git-common-dir") != self._common
                 or _git_dir(self._git, self._repository, "--git-common-dir") != self._common):
                 raise GitBoundaryError("worktree 已脱离原 Git 仓库，保留现场。")
-            head = _oid(self._git.read(root, "rev-parse", "--verify", "HEAD"))
-            branch_ref = f"refs/heads/{self.branch}"
-            if (self._git.read(root, "symbolic-ref", "HEAD") != branch_ref
-                or self._git.read(self._repository, "rev-parse", "--verify", branch_ref) != head
-                or not _registered(self._git, self._repository, root, self.branch, head)):
-                raise GitBoundaryError("worktree 与原分支不再匹配，保留现场。")
-            return head
+            return _registered_head(self._git, self._repository, root, self.branch, "worktree 与原分支不再匹配，保留现场。")
         except (OSError, UnicodeError) as exc:
             raise GitBoundaryError("无法核实 worktree 身份，保留现场。") from exc
 
@@ -311,12 +314,7 @@ def verifyAgentWorktree(repo_root: Path, worktree_root: Path, *, environ: Mappin
         if admin.parent != common / "worktrees" or _git_dir(git, root, "--git-common-dir") != common:
             raise GitBoundaryError("隔离工作树不属于原 Git 仓库。")
         directory_identity(admin)
-        branch = "ruocun-wt-" + root.name
-        ref = "refs/heads/" + branch
-        head = _oid(git.read(root, "rev-parse", "--verify", "HEAD"))
-        if (git.read(root, "symbolic-ref", "HEAD") != ref or git.read(repo, "rev-parse", "--verify", ref) != head
-                or not _registered(git, repo, root, branch, head)):
-            raise GitBoundaryError("隔离工作树与已登记分支或提交不匹配。")
+        _registered_head(git, repo, root, "ruocun-wt-" + root.name, "隔离工作树与已登记分支或提交不匹配。")
     except (OSError, UnicodeError) as exc:
         raise GitBoundaryError("无法核实原隔离工作树，保留现场。") from exc
 

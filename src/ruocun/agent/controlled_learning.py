@@ -7,16 +7,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shlex
-from collections.abc import Callable, Mapping, Sequence
+import stat
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import Any
 
-from ..client.types import ChatMessage, StreamChatOptions
-from ..memory.distill import ModelCall, isCatalogNoise
+from ..client.types import ChatMessage, StreamChatOptions, textContent
+from ..json_codec import sortedJson, textJson
+from ..memory.distill import ModelCall, evidenceItems, evidenceRequest, isCatalogNoise
 from ..memory.hash import contentHash
 from ..memory.secrets import findSecrets
 from ..memory.store import MemoryEntry, MemoryStore, slug
@@ -57,23 +60,45 @@ title不超过96字符，text摘要300字符，condition适用条件300字符，
 """
 
 
-def _text(message: Mapping[str, Any]) -> str:
-    content = message.get("content")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(part["text"] for part in content if isinstance(part, dict)
-                         and part.get("type") == "text" and isinstance(part.get("text"), str))
-    return ""
-
-
 def _digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
-                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+    return hashlib.sha256(sortedJson(value).encode("utf-8")).hexdigest()
 
 
-def _arguments(call: Mapping[str, Any]) -> dict[str, Any]:
-    raw = call.get("function", {}).get("arguments")
+_Pair = tuple[str, int, int, dict[str, Any]]
+
+
+def _tool_pairs(messages: Sequence[Mapping[str, Any]], start: int, *, unique: bool = False) -> Iterator[_Pair]:
+    """普通证据按结果顺序接受首次配对。工程回执须等整轮结束，剔除后来发现有歧义的调用。"""
+    calls: dict[str, tuple[int, dict[str, Any]] | None] = {}
+    completed: dict[str, _Pair] = {}
+    for index in range(start + 1, len(messages)):
+        message = messages[index]
+        if message.get("role") == "assistant":
+            batch = message.get("tool_calls", ())
+            if unique and not batch:
+                continue
+            for call in batch:
+                if isinstance(call, dict) and isinstance(identity := call.get("id"), str):
+                    calls[identity] = None if identity in calls else (index, call)
+                    if unique:
+                        completed.pop(identity, None)
+        elif message.get("role") == "tool" and isinstance(identity := message.get("tool_call_id"), str):
+            if not (pair := calls.get(identity)):
+                completed.pop(identity, None)
+                continue
+            calls[identity] = None
+            function = pair[1].get("function")
+            if isinstance(function, dict):
+                result = identity, pair[0], index, function
+                if unique:
+                    completed[identity] = result
+                else:
+                    yield result
+    yield from completed.values()
+
+
+def _arguments(function: Mapping[str, Any]) -> dict[str, Any]:
+    raw = function.get("arguments")
     try:
         value = json.loads(raw) if isinstance(raw, str) else raw
     except (ValueError, TypeError):
@@ -81,10 +106,11 @@ def _arguments(call: Mapping[str, Any]) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _successful(text: str) -> bool:
-    exits = _EXIT.findall(text)
-    return bool(exits and exits[-1] == "0" and "执行结果未确认" not in text
-                and "outcome_unknown" not in text and "[已中断" not in text)
+_INFO_FLAGS = frozenset({"--help", "--version", "--collect-only", "--co", "--fixtures", "--fixtures-per-test",
+                     "--markers", "--trace-config", "--setup-plan", "--setup-only", "--list", "--list-tests",
+                     "--show-settings", "--show-files", "--list-options", "--explain", "-list"})
+_PYTHON = frozenset({"python", "python3", "python3.11", "py"})
+_PACKAGE_MANAGERS = frozenset({"npm", "pnpm", "yarn"})
 
 
 def _validation_command(command: str) -> bool:
@@ -94,150 +120,138 @@ def _validation_command(command: str) -> bool:
     """
     if re.search(r"[;&|`\r\n]", command) or re.search(r"skiptests|skip.test|--skip", command, re.I):
         return False
-    try:
-        tokens = [token.strip("\"'") for token in shlex.split(command, posix=False)]
-    except ValueError:
-        return False
+    if command.isascii() and command.isprintable() and '"' not in command and "'" not in command:
+        tokens = command.split()
+    else:
+        try:
+            tokens = [token.strip("\"'") for token in shlex.split(command, posix=False)]
+        except ValueError:
+            return False
     if not tokens:
         return False
-    informational = {"--help", "--version", "--collect-only", "--co", "--fixtures", "--fixtures-per-test",
-                     "--markers", "--trace-config", "--setup-plan", "--setup-only", "--list", "--list-tests",
-                     "--show-settings", "--show-files", "--list-options", "--explain", "-list"}
-    if any(token in {"-h", "-V"} or token.casefold().partition("=")[0] in informational for token in tokens):
+    if any(token in {"-h", "-V"} or token.casefold().partition("=")[0] in _INFO_FLAGS for token in tokens):
         return False
     program = Path(tokens.pop(0)).name.casefold().removesuffix(".exe")
     args = [token.casefold() for token in tokens]
     if "-x" in args and program not in {"pytest", "py.test"}:
-        if program not in {"python", "python3", "python3.11", "py"} or "-m" not in args:
+        if program not in _PYTHON or "-m" not in args:
             return False
         module_index = args.index("-m")
-        if args[module_index + 1:module_index + 2] != ["pytest"] or "-x" in args[:module_index]:
+        if args[module_index + 1:module_index + 2] != ["pytest"] or args.index("-x") < module_index:
             return False
     if program in {"pytest", "py.test", "mypy"}:
         return True
-    if program == "ruff":
-        return bool(args and args[0] == "check")
-    if program in {"cargo", "go", "dotnet"}:
-        return bool(args and args[0] in {"test", "check"})
     if program in {"mvn", "gradle", "gradlew"}:
         return "test" in args or "check" in args
-    if program in {"npm", "pnpm", "yarn"}:
-        if args and args[0] == "run":
-            args = args[1:]
-        return bool(args and args[0] in {"test", "lint", "check"})
-    if program in {"python", "python3", "python3.11", "py"}:
-        while args:
-            token = args.pop(0)
+    options = iter(args)
+    if program in _PYTHON:
+        for token in options:
+            if token == "-m":
+                module = next(options, "")
+                return module in {"pytest", "unittest", "mypy"} or module == "ruff" and next(options, "") == "check"
             if token in {"-c", "-"}:
                 return False
-            if token == "-m":
-                if not args:
-                    return False
-                module = args.pop(0)
-                return module in {"pytest", "unittest", "mypy"} or module == "ruff" and bool(args and args[0] == "check")
             if token in {"-x", "-w"}:
-                if args:
-                    args.pop(0)
-                continue
-            if token.startswith("-"):
-                continue
-            return re.fullmatch(r"(?:check_|test_|verify_)[\w.-]+\.py", Path(token).name) is not None
-    return False
+                next(options, None)
+            elif not token.startswith("-"):
+                return re.fullmatch(r"(?:check_|test_|verify_)[\w.-]+\.py", Path(token).name) is not None
+        return False
+    action = next(options, "")
+    if program == "ruff":
+        return action == "check"
+    if program in _PACKAGE_MANAGERS:
+        return (next(options, "") if action == "run" else action) in {"test", "lint", "check"}
+    return program in {"cargo", "go", "dotnet"} and action in {"test", "check"}
 
 
-def learningEvidence(messages: Sequence[ChatMessage], *, include_failures: bool = False) -> list[dict[str, Any]]:
-    start = next((index for index in range(len(messages) - 1, -1, -1)
-                  if messages[index].get("role") == "user" and not isRuntimeContext(messages[index])), None)
+def learningTurnStart(messages: Sequence[ChatMessage], stop: int | None = None) -> int | None:
+    """从给定上界向前找最近一轮用户输入，跳过运行时追加的目录快照。"""
+    for index in range((len(messages) if stop is None else stop) - 1, -1, -1):
+        if messages[index].get("role") == "user" and not isRuntimeContext(messages[index]):
+            return index
+    return None
+
+
+def learningEvidence(messages: Sequence[ChatMessage], *, include_failures: bool = False,
+                     _start: int | None = None) -> list[dict[str, Any]]:
+    start = learningTurnStart(messages) if _start is None else _start
     if start is None:
         return []
-    user = _text(messages[start])
+    user = textContent(messages[start].get("content"))
     evidence: list[dict[str, Any]] = []
     if user.strip() and not findSecrets(user):
         evidence.append({"id": "u0", "kind": "user", "text": user[:3000], "cue": bool(_CUES.search(user))})
-    calls: dict[str, dict[str, Any]] = {}
-    batches: dict[str, int] = {}
-    used: set[str] = set()
     background: dict[str, str] = {}
-    for index, message in enumerate(messages[start + 1:], start=1):
-        if message.get("role") == "assistant":
-            for call in message.get("tool_calls", []):
-                if isinstance(call, dict) and isinstance(call.get("id"), str):
-                    # 重复的调用 ID 无法唯一定位验证证据。
-                    if call["id"] in calls:
-                        used.add(call["id"])
-                    calls[call["id"]] = call
-                    batches[call["id"]] = index
-            continue
-        identity = message.get("tool_call_id")
-        if message.get("role") != "tool" or not isinstance(identity, str) or identity not in calls or identity in used:
-            continue
-        used.add(identity)
-        call = calls[identity]
-        function = call.get("function")
-        if not isinstance(function, dict):
-            continue
-        name, arguments, text = function.get("name"), _arguments(call), _text(message)
+    last_validation: str | None = None
+    for identity, batch, pos, function in _tool_pairs(messages, start):
+        index, message = pos - start, messages[pos]
+        name, arguments = function.get("name"), _arguments(function)
+        text = textContent(message.get("content"))
         if not text or message.get("ruocun_history_refs") or "[[ruocun-derived " in text or findSecrets(text):
             continue
         item: dict[str, Any] = {"id": f"t{index}", "tool_call_id": identity, "tool": name, "position": index}
         if include_failures:
-            item["batch"] = batches[identity]
+            item["batch"] = batch - start
         if include_failures and name == "Agent":
             item.update(kind="handoff", text=text[:2400])
-            evidence.append(item)
         elif name in {"Read", "Write", "Edit"}:
             path = arguments.get("path", arguments.get("file_path"))
-            if isinstance(path, str) and path and len(path) <= 256 and not findSecrets(path):
-                item.update(kind="file", source=path, text=text[:2400])
-                evidence.append(item)
-        elif name == "Bash":
-            if "test" in arguments:
-                # Structured checks require the backend receipt, including source and test-definition versions.
+            if not isinstance(path, str) or not path or len(path) > 256 or findSecrets(path):
                 continue
-            command = arguments.get("command")
-            if not isinstance(command, str) or len(command) > 1024 or findSecrets(command):
-                continue
-            if registered := _BACKGROUND.match(text):
-                background[registered[1]] = command
+            item.update(kind="file", source=path, text=text[:2400])
+        elif name in {"Bash", "BashOutput"}:
+            if name == "Bash":
+                # 结构化测试另需后端回执，普通输出不能生成测试来源。
+                command = arguments.get("command")
+                if "test" in arguments or not isinstance(command, str) or len(command) > 1024 or findSecrets(command):
+                    continue
+                if registered := _BACKGROUND.match(text):
+                    background[registered[1]] = command
+            else:
+                run = arguments.get("id")
+                command = background.get(run) if isinstance(run, str) else None
+                if not command or not text.startswith(("状态:exited", "Status: exited")):
+                    continue
             exits = _EXIT.findall(text)
-            failed = include_failures and exits and exits[-1] != "0" and not any(
-                word in text for word in ("执行结果未确认", "outcome_unknown", "[已中断"))
-            if _validation_command(command) and (_successful(text) or failed):
-                item.update(kind="validation", command=command, text=text[-3000:])
-                if include_failures:
-                    item["exit"] = int(exits[-1])
-                evidence.append(item)
-        elif name == "BashOutput":
-            run = arguments.get("id")
-            command = background.get(run) if isinstance(run, str) else None
-            if (command and _validation_command(command)
-                    and text.startswith(("状态:exited", "Status: exited")) and _successful(text)):
-                item.update(kind="validation", command=command, text=text[-3000:])
-                if include_failures:
-                    item["exit"] = 0
-                evidence.append(item)
+            same_command = type(command) is str and command == last_validation
+            if (not exits or exits[-1] != "0" and (not include_failures or name == "BashOutput")
+                    or any(word in text for word in ("执行结果未确认", "outcome_unknown", "[已中断"))
+                    or not same_command and not _validation_command(command)):
+                continue
+            # 只复用本轮相同命令的语法判断。每条结果仍须独立配对并检查退出状态。
+            last_validation = command if type(command) is str else None
+            item.update(kind="validation", command=command, text=text[-3000:])
+            if include_failures:
+                item["exit"] = int(exits[-1])
+        else:
+            continue
+        evidence.append(item)
     return evidence
 
 
 def hasLearningEvidence(messages: Sequence[ChatMessage]) -> bool:
     """判断本轮是否出现值得送入模型判断的学习证据。"""
-    evidence = learningEvidence(messages)
+    return _eligible(learningEvidence(messages))
+
+
+def _eligible(evidence: Sequence[dict[str, Any]]) -> bool:
     return any(item.get("cue") or item["kind"] == "validation" for item in evidence)
 
 
-def _packet(messages: Sequence[ChatMessage], existing: Sequence[Mapping[str, str]]) -> dict[str, Any]:
+def _packet(evidence: list[dict[str, Any]], existing: Sequence[Mapping[str, str]]) -> dict[str, Any]:
     packet: dict[str, Any] = {"evidence": [], "existing": []}
-    for item in learningEvidence(messages):
-        candidate = {**packet, "evidence": [*packet["evidence"], item]}
-        if len(_PROMPT) + len(json.dumps(candidate, ensure_ascii=False)) <= MAX_INPUT_CHARS:
-            packet = candidate
-    for memory in existing[:30]:
-        entry = {"title": memory.get("title", "")[:96], "text": memory.get("text", "")[:160]}
-        if findSecrets(str(entry)):
-            continue
-        candidate = {**packet, "existing": [*packet["existing"], entry]}
-        if len(_PROMPT) + len(json.dumps(candidate, ensure_ascii=False)) <= MAX_INPUT_CHARS:
-            packet = candidate
+    remaining = MAX_INPUT_CHARS - len(_PROMPT) - len(json.dumps(packet))
+    for key, entries in (("evidence", evidence), ("existing", existing[:30])):
+        for item in entries:
+            if key == "existing":
+                item = {"title": item.get("title", "")[:96], "text": item.get("text", "")[:160]}
+                if findSecrets(str(item)):
+                    continue
+            # json.dumps 默认分隔符为逗号加空格。装不下时继续尝试后面的短条目。
+            size = len(textJson(item)) + (2 if packet[key] else 0)
+            if size <= remaining:
+                packet[key].append(item)
+                remaining -= size
     return packet
 
 
@@ -249,12 +263,28 @@ def _relative_source(cwd: Path, source: str) -> str | None:
         return None
     path = relative if relative.is_absolute() else cwd / relative
     try:
-        if (path.absolute() != path.resolve() or not path.resolve().is_relative_to(cwd.resolve())
-                or not path.is_file() or path.stat().st_nlink != 1):
+        real = path.resolve()
+        if path.absolute() != real or not real.is_relative_to(cwd.resolve()):
+            return None
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return None
     except OSError:
         return None
     return path.resolve().relative_to(cwd.resolve()).as_posix()
+
+
+def sourceSnapshot(path: Path) -> str | None:
+    """验证和复核同用有界的原始字节读取及解码规则。"""
+    try:
+        with path.open("rb", buffering=0) as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size > MAX_SOURCE_BYTES:
+                return None
+            raw = stream.read(size + 1)
+    except OSError:
+        return None
+    return contentHash(raw.decode("utf-8", "replace")) if len(raw) == size else None
 
 
 def observeLearningSources(messages: Sequence[ChatMessage], cwd: Path,
@@ -271,17 +301,16 @@ def observeLearningSources(messages: Sequence[ChatMessage], cwd: Path,
         identity = check.get("tool_call_id")
         if not isinstance(identity, str) or identity not in latest_batch:
             continue
-        is_write = check.get("tool") in {"Write", "Edit"} and check["text"].startswith(
-            ("已写入 ", "已编辑 ", "Wrote ", "Edited "))
-        is_read = check.get("tool") == "Read" and re.match(r"^\d+\t", check["text"])
-        if is_write:
+        if check["tool"] in {"Write", "Edit"} and check["text"].startswith(("已写入 ", "已编辑 ", "Wrote ", "Edited ")):
             identity = "edit:" + identity
-        elif is_read:
+        elif check["tool"] == "Read" and re.match(r"^\d+\t", check["text"]):
             identity = "read:" + identity
-        if (not is_write and not is_read and check["kind"] != "validation") or identity in snapshots:
+        elif check["kind"] != "validation":
+            continue
+        if identity in snapshots:
             continue
         observed: dict[str, str] = {}
-        for item in ([check] if is_write or is_read else evidence):
+        for item in evidence if check["kind"] == "validation" else (check,):
             if item["kind"] != "file" or item["position"] > check["position"]:
                 continue
             relative = _relative_source(cwd, item["source"])
@@ -289,14 +318,9 @@ def observeLearningSources(messages: Sequence[ChatMessage], cwd: Path,
                 continue
             if len(observed) >= MAX_SOURCE_FILES:
                 break
-            try:
-                with (cwd / relative).open("rb") as stream:
-                    raw = stream.read(MAX_SOURCE_BYTES + 1)
-            except OSError:
-                continue
-            if len(raw) > MAX_SOURCE_BYTES:
-                continue
-            observed[relative] = contentHash(raw.decode("utf-8", errors="replace"))
+            fingerprint = sourceSnapshot(cwd / relative)
+            if fingerprint is not None:
+                observed[relative] = fingerprint
         snapshots.setdefault(identity, observed)
 
 
@@ -309,9 +333,9 @@ def _safe_result(records: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
-async def _record(value: Any, evidence: list[dict[str, Any]], cwd: Path,
+async def _record(value: Any, evidence: Mapping[str, dict[str, Any]], cwd: Path,
                   validation_sources: Mapping[str, Mapping[str, str]]) -> dict[str, Any] | None:
-    if (not isinstance(value, dict) or set(value) - _ALLOWED
+    if (not isinstance(value, dict) or not value.keys() <= _ALLOWED
             or not isinstance(value.get("category"), str) or value["category"] not in _CATEGORIES):
         return None
     for key, limit in _LIMITS.items():
@@ -323,21 +347,18 @@ async def _record(value: Any, evidence: list[dict[str, Any]], cwd: Path,
     references = value.get("evidence")
     if not isinstance(references, list) or not 1 <= len(references) <= 3:
         return None
-    by_id = {item["id"]: item for item in evidence}
     cited: list[dict[str, Any]] = []
     for reference in references:
-        if not isinstance(reference, dict) or set(reference) != {"id", "quote"}:
+        if not isinstance(reference, dict) or reference.keys() != {"id", "quote"} or not isinstance(reference["id"], str):
             return None
-        if not isinstance(reference.get("id"), str):
-            return None
-        item, quote = by_id.get(reference["id"]), reference.get("quote")
+        item, quote = evidence.get(reference["id"]), reference.get("quote")
         if (item is None or not isinstance(quote, str) or not 8 <= len(quote.strip()) <= 240
                 or quote not in item["text"] or findSecrets(quote)):
             return None
         cited.append({"evidence": item, "quote": quote})
     category = value["category"]
-    user_cited = any(item["evidence"]["kind"] == "user" and item["evidence"].get("cue") for item in cited)
-    validation_cited = any(item["evidence"]["kind"] == "validation" for item in cited)
+    items = [citation["evidence"] for citation in cited]
+    user_cited = any(item["kind"] == "user" and item.get("cue") for item in items)
     source = value.get("source")
     source_hash = None
     validation_snapshot: dict[str, dict[str, str]] = {}
@@ -346,27 +367,23 @@ async def _record(value: Any, evidence: list[dict[str, Any]], cwd: Path,
             return None
         source = "user_stated"
     else:
-        if not validation_cited or not isinstance(source, str):
+        checks = [item for item in items if item["kind"] == "validation"]
+        if not checks or not isinstance(source, str):
             return None
         source = _relative_source(cwd, source)
-        file_cited = any(item["evidence"]["kind"] == "file"
-                         and _relative_source(cwd, item["evidence"]["source"]) == source for item in cited)
-        if not source or not file_cited:
+        cited_files = [item for item in items if item["kind"] == "file"]
+        if not any(_relative_source(cwd, item["source"]) == source for item in cited_files) or not source:
             return None
-        checks = [item["evidence"]["position"] for item in cited if item["evidence"]["kind"] == "validation"]
-        files = [item["evidence"]["position"] for item in cited if item["evidence"]["kind"] == "file"
-                 and _relative_source(cwd, item["evidence"]["source"]) == source]
-        changes = [item["position"] for item in evidence if item["kind"] == "file"
+        files = [item["position"] for item in cited_files if _relative_source(cwd, item["source"]) == source]
+        changes = [item["position"] for item in evidence.values() if item["kind"] == "file"
                    and item.get("tool") in {"Write", "Edit"} and _relative_source(cwd, item["source"]) == source]
-        if not checks or not files or max(checks) < max([*files, *changes]):
+        if not files or max(check["position"] for check in checks) < max(files + changes):
             return None
         source_hash = await hashMemorySource(cwd, source)
         if not source_hash:
             return None
-        for item in cited:
-            validation = item["evidence"]
-            identity = validation.get("tool_call_id")
-            if validation["kind"] == "validation" and isinstance(identity, str):
+        for validation in checks:
+            if isinstance(identity := validation.get("tool_call_id"), str):
                 expected = validation_sources.get(identity, {}).get(source)
                 if expected == source_hash:
                     validation_snapshot[identity] = {source: expected}
@@ -397,36 +414,21 @@ async def reflectControlled(
 ) -> dict[str, Any]:
     if signal is not None and signal.is_set():
         raise InterruptedError("受控经验提炼已取消。")
-    if not hasLearningEvidence(messages):
+    evidence = learningEvidence(messages)
+    if not _eligible(evidence):
         return _safe_result([])
-    packet = _packet(messages, existing)
-    if not any(item.get("cue") or item["kind"] == "validation" for item in packet["evidence"]):
+    packet = _packet(evidence, existing)
+    del evidence
+    if not _eligible(packet["evidence"]):
         return _safe_result([])
-    request = options.copy()
-    request.pop("tools", None)
-    request.pop("parallelToolCalls", None)
-    request["messages"] = [{"role": "system", "content": _PROMPT},
-                           {"role": "user", "content": json.dumps(packet, ensure_ascii=False)}]
-    request["maxTokens"] = MAX_OUTPUT_TOKENS
-    request["maxRetries"] = 0
-    request["idleTimeoutMs"] = 20000
-    request["extra"] = {"thinking": {"type": "disabled"}, "temperature": 0}
+    request = evidenceRequest(options, _PROMPT, textJson(packet), MAX_OUTPUT_TOKENS)
     raw = await call(request) or ""
     if signal is not None and signal.is_set():
         raise InterruptedError("受控经验提炼已取消，未写入。")
-    if len(raw) > 32768 or findSecrets(raw):
-        return _safe_result([])
-    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
-    try:
-        parsed = json.loads(fence[1] if fence else raw)
-    except (ValueError, TypeError):
-        return _safe_result([])
-    values = parsed.get("memories") if isinstance(parsed, dict) else None
-    if not isinstance(values, list):
-        return _safe_result([])
+    by_id = {item["id"]: item for item in packet["evidence"]}
     records = []
-    for value in values[:8]:
-        record = await _record(value, packet["evidence"], cwd, validation_sources or {})
+    for value in evidenceItems(raw, "memories", fenced=True)[:8]:
+        record = await _record(value, by_id, cwd, validation_sources or {})
         if record is not None:
             records.append(record)
         if len(records) == MAX_RECORDS:
@@ -444,18 +446,17 @@ async def applyControlledResult(
     result: Mapping[str, Any], store: MemoryStore, *, today: str, signal: Event | None = None,
     project_managed: bool = False,
 ) -> ReflectApplied:
-    empty: ReflectApplied = {"added": 0, "merged": 0, "corrections": [], "confirmed": 0}
+    applied: ReflectApplied = {"added": 0, "merged": 0, "corrections": [], "confirmed": 0}
     # 工程模式的已接纳事件由归档身份管理；另写 Markdown 会绕开同源撤回。
     if project_managed:
-        return empty
+        return applied
     records, memories = result.get("_controlled_records"), result.get("memories")
-    if (result.get("_controlled_policy") != POLICY or not isinstance(records, list) or not isinstance(memories, list)
+    if (result.get("_controlled_policy") != POLICY or not isinstance(records, list) or not records or not isinstance(memories, list)
             or len(records) > MAX_RECORDS or len(memories) != len(records)
             or result.get("_controlled_stamp") != _digest({"policy": POLICY, "records": records, "memories": memories})):
-        return empty
-    added = merged = 0
+        return applied
     entries = await store.load()
-    for record, memory in zip(records, memories, strict=True):
+    for index, (record, memory) in enumerate(zip(records, memories, strict=True), 1):
         if signal is not None and signal.is_set():
             raise InterruptedError("受控经验写入已取消。")
         if (not isinstance(record, dict) or record.get("memory") != memory or not isinstance(memory, dict)
@@ -473,13 +474,13 @@ async def applyControlledResult(
         elif record.get("source_hash") is not None:
             continue
         title = memory.get("title")
-        if not isinstance(title, str) or not title.strip() or len(title) > _LIMITS["title"]:
+        if (not isinstance(title, str) or not title.strip() or len(title) > _LIMITS["title"]
+                or any(entry.memory.text == memory["text"] for entry in entries)):
             continue
-        if any(entry.memory.text == memory["text"] for entry in entries):
-            continue
-        name = "auto-" + slug(title)
+        stem = slug(title)
+        name = "auto-" + stem
         matches = [entry for entry in entries if entry.memory.name == name
-                   or entry.memory.title and slug(entry.memory.title) == slug(title)]
+                   or entry.memory.title and slug(entry.memory.title) == stem]
         expected = next((entry for entry in matches if _existing_auto(entry) and entry.memory.name == name
                          and (entry.memory.title or "").strip().casefold() == title.strip().casefold()), None)
         if matches and (expected is None or len(matches) != 1):
@@ -489,7 +490,7 @@ async def applyControlledResult(
         if expected is not None:
             candidate = replace(candidate, created=expected.memory.created, uses=expected.memory.uses)
         if await store.publishExpected("project", candidate, expected, preserveOriginal=expected is not None, signal=signal):
-            added += int(expected is None)
-            merged += int(expected is not None)
-            entries = await store.load()
-    return {"added": added, "merged": merged, "corrections": [], "confirmed": 0}
+            applied["added" if expected is None else "merged"] += 1
+            if index < len(records):
+                entries = await store.load()
+    return applied

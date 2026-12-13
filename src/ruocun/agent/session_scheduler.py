@@ -9,8 +9,9 @@ import asyncio
 import copy
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from operator import attrgetter
 from typing import Literal, Protocol
 
 from ..client.types import ContentPart
@@ -68,7 +69,7 @@ class SessionScheduler:
         self._generation = 0
         self._active_generation: int | None = None
         self._signal: threading.Event | None = None
-        self._active = self._scheduled = False
+        self._scheduled = False
         self._recovered_turn = False
         self._pump_task: asyncio.Task[None] | None = None
         self._control = asyncio.Lock()
@@ -87,7 +88,7 @@ class SessionScheduler:
         if self._control.locked():
             return False
         async with self._control:
-            if (self._state not in {"idle", "paused"} or self._active or self._scheduled
+            if (self._state not in {"idle", "paused"} or self._busy
                     or self._queued() or self._has_events()
                     or self._background is not None and self._background.running()):
                 return False
@@ -112,8 +113,7 @@ class SessionScheduler:
             self._record_error(RuntimeError("后台结果未确认，保留现场。"))
             if self._signal is not None:
                 self._signal.set()
-        self._schedule()
-        self._notify()
+        self._notify(schedule=True)
 
     def _has_events(self) -> bool:
         return bool(self._background is not None and self._background.events())
@@ -128,7 +128,18 @@ class SessionScheduler:
         if self._loop is not None:
             self._loop[0].set()
 
-    def _notify(self) -> None:
+    def _queue_failed(self, exc: Exception) -> None:
+        self._record_error(exc)
+        if self.status().state != "closed":
+            self._generation += 1
+            self._state = "paused"
+        if self._signal is not None:
+            self._signal.set()
+        self._notify()
+
+    def _notify(self, *, schedule: bool = False) -> None:
+        if schedule:
+            self._schedule()
         for callback in tuple(self._listeners):
             callback(self.status())
         for waiter in tuple(self._waiters):
@@ -143,8 +154,8 @@ class SessionScheduler:
         return self._signal
 
     def is_current(self, generation: int) -> bool:
-        return (self._active and self._active_generation == generation == self._generation
-                and self._state == "running" and self._signal is not None and not self._signal.is_set())
+        return (self._active_generation == generation == self._generation and self._state == "running"
+                and self._signal is not None and not self._signal.is_set())
 
     async def submit(self, content: Content, *, queue_user: QueueUser | None = None) -> AcceptedInput | None:
         return await self._submit(content, queue_user=queue_user)
@@ -161,22 +172,15 @@ class SessionScheduler:
             try:
                 item = await (queue_user or self._queue)(copy.deepcopy(content))
             except Exception as exc:
-                self._record_error(exc)
-                if self.status().state != "closed":
-                    self._generation += 1
-                    self._state = "paused"
-                if self._signal is not None:
-                    self._signal.set()
-                self._notify()
+                self._queue_failed(exc)
                 raise
             self.lastError = None
             # 如果保存排队输入时收到暂停，迟到的确认也不能把它改回空闲状态。
             if (generation == self._generation and not self._preserving_wait
-                    and (not self._active or self._state == "paused")):
+                    and (self._active_generation is None or self._state == "paused")):
                 self._release_wait()
                 self._state = "idle"
-            self._schedule()
-            self._notify()
+            self._notify(schedule=True)
             return item
 
     async def start_loop(self, seconds: float, prompt: str) -> None:
@@ -210,8 +214,15 @@ class SessionScheduler:
                         self._notice("[会话循环已停止] 输入保存未确认，请核对后继续。")
                     return
 
+    @property
+    def _busy(self) -> bool:
+        return self._active_generation is not None or self._scheduled
+
+    def _can_start(self) -> bool:
+        return self._state == "idle" and (self._recovered_turn or bool(self._queued()) or self._has_events())
+
     def _schedule(self) -> None:
-        if self._active or self._scheduled or self._preserving_wait:
+        if self._busy or self._preserving_wait:
             return
         if self._state == "waiting" and self._wait is not None and self._background is not None:
             try:
@@ -223,24 +234,24 @@ class SessionScheduler:
             if self._queued() or ready:
                 self._release_wait()
                 self._state = "idle"
-        if self._state != "idle" or not (self._recovered_turn or self._queued() or self._has_events()):
+        if not self._can_start():
             return
         self._scheduled = True
         self._pump_task = asyncio.create_task(self._pump())
 
     async def _boundary(self, generation: int, *, starting: bool = False) -> bool:
-        accepted = False
         inputs: list[str] = []
         while self.is_current(generation):
             async with self._control:
                 if not self.is_current(generation):
                     break
-                queued = sorted(self._queued(), key=lambda item: item.seq)
+                queued = self._queued()
                 if not queued:
                     break
-                if await self._consume(queued[0].input_id):
-                    inputs.append(queued[0].input_id)
-                    accepted = True
+                first = queued[0] if len(queued) == 1 else min(queued, key=attrgetter("seq"))
+                if await self._consume(first.input_id):
+                    inputs.append(first.input_id)
+        accepted = bool(inputs)
         if len(inputs) > 1 and self._on_combined_inputs is not None:
             self._on_combined_inputs(inputs)
         if self.is_current(generation) and self._has_events() and self._deliver_background is not None:
@@ -255,10 +266,9 @@ class SessionScheduler:
 
     async def _pump(self) -> None:
         self._scheduled = False
-        if self._active or self._state != "idle" or not (self._recovered_turn or self._queued() or self._has_events()):
+        if self._busy or not self._can_start():
             self._notify()
             return
-        self._active = True
         self._generation += 1
         generation = self._generation
         self._active_generation = generation
@@ -303,18 +313,14 @@ class SessionScheduler:
                 self._record_error(exc)
                 self._state = "paused"
                 signal.set()
-                try:
+                with suppress(Exception):  # 保留原始错误，由 Conversation 的停止状态挡住未确认提交。
                     await self._set_state("paused")
-                except Exception:
-                    pass  # 保留原始错误，由 Conversation 的停止状态挡住未确认提交。
                 if self._notice is not None:
                     self._notice("[会话已暂停] 本轮或保存未完成，请核对后继续。")
         finally:
-            self._active = False
             self._signal = None
             self._active_generation = None
-            self._schedule()
-            self._notify()
+            self._notify(schedule=True)
 
     async def _wait_until(self, predicate: Callable[[], bool]) -> None:
         await asyncio.sleep(0)
@@ -327,7 +333,7 @@ class SessionScheduler:
                 self._waiters.discard(waiter)
 
     async def settled(self) -> None:
-        await self._wait_until(lambda: not self._active and not self._scheduled)
+        await self._wait_until(lambda: not self._busy)
 
     @asynccontextmanager
     async def preserve_wait(self) -> AsyncIterator[bool]:
@@ -358,11 +364,10 @@ class SessionScheduler:
                 self._state = "waiting"
         finally:
             self._preserving_wait = False
-            self._schedule()
-            self._notify()
+            self._notify(schedule=True)
 
     async def finished(self) -> None:
-        await self._wait_until(lambda: not self._active and not self._scheduled
+        await self._wait_until(lambda: not self._busy
                                and (self._state in {"closed", "paused"} or self._state != "waiting" and not self._queued() and not self._has_events()))
 
     async def _halt(self, state: Literal["paused", "closed", "idle"]) -> None:
@@ -413,13 +418,7 @@ class SessionScheduler:
             try:
                 await self._discard(self._state)
             except Exception as exc:
-                self._record_error(exc)
-                if self.status().state != "closed":
-                    self._generation += 1
-                    self._state = "paused"
-                if self._signal is not None:
-                    self._signal.set()
-                self._notify()
+                self._queue_failed(exc)
                 raise
             self._notify()
             return count
@@ -432,7 +431,7 @@ class SessionScheduler:
     async def recover(self, state: str = "foreground-only", *, resume_turn: bool = False) -> None:
         if self._state == "closed":
             return
-        if self._active or self._scheduled:
+        if self._busy:
             raise RuntimeError("请先等待当前调度轮次停止，再恢复状态。")
         async with self._control:
             self._state = "recovering"
@@ -457,5 +456,4 @@ class SessionScheduler:
                 self._notify()
                 raise
             self._state = recovered
-            self._schedule()
-            self._notify()
+            self._notify(schedule=True)

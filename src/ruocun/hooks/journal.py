@@ -9,9 +9,10 @@ import hashlib
 import json
 import threading
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from typing import Any, Protocol
 
+from ..json_codec import strictJson
 from ..session.contract import ToolResult
 from .hooks import HookOutcome, HookRuntime, HookSpec, RunCtx
 
@@ -26,8 +27,7 @@ class HookOutcomeUnknown(RuntimeError):
 
 
 def hookJSON(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
-        "utf-8", errors="backslashreplace").decode("utf-8")
+    return strictJson(value).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _digest(text: str) -> str:
@@ -47,7 +47,8 @@ async def runJournaledHooks(
         return HookOutcome()
     call_id = hookIntentId(event, identity)
     name = f"{event}:{context.tool_name}" if context.tool_name is not None else event
-    fingerprint = _digest(hookJSON([asdict(spec) for spec in commands]))
+    # HookSpec 仅含标量。按声明顺序取值，保持既有审计指纹。
+    fingerprint = _digest(hookJSON([{f.name: getattr(spec, f.name) for f in fields(spec)} for spec in commands]))
     metadata = {"toolCallId": identity, "args": context.args_json, "selection": fingerprint, "cwd": context.cwd}
     if context.tool_name is None:
         metadata["payloadDigest"] = _digest(hookJSON(context.payload))

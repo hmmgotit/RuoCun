@@ -5,10 +5,10 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Iterator, Mapping, Sequence
+from itertools import islice
+from typing import Any, TypeVar
 
-from ..memory.hash import contentHash
 from ..memory.project_clues import ReadReceipt, command_payload, test_path
 from ..memory.project_store import ProjectMemory
 from ..memory.project_test_invocation import PIPE_ATTEMPT, PIPE_FAILURE
@@ -18,7 +18,13 @@ from ..session.archive import digest
 from ..session.contract import RuntimeRecord
 from ..session.project_history import project_history
 from ..tools.test_action import TestReceipt
-from .controlled_learning import MAX_SOURCE_BYTES, _relative_source, learningEvidence
+from .controlled_learning import (
+    _relative_source,
+    _tool_pairs,
+    learningEvidence,
+    learningTurnStart,
+    sourceSnapshot,
+)
 from .project_reflection import (
     apply_project_reflection as apply_project_reflection,
 )
@@ -30,6 +36,7 @@ from .project_reflection import (
 )
 from .runtime_context import isRuntimeContext
 
+_Receipt = TypeVar("_Receipt")
 _RAW = re.compile(r"([0-9a-f]{16})-r([1-9]\d*)v[1-9]\d*")
 _PERSISTENT = re.compile(r"从现在(?:起|开始)|从今往后|自即日起|以后|今后|长期|约定|规范|统一|始终|不要再|"
                          r"\b(?:always|never|convention|henceforth|from now on)\b", re.I)
@@ -52,24 +59,26 @@ def _counts() -> dict[str, int]:
     return {"scanned": 0, "added": 0, "existing": 0, "skipped": 0}
 
 
-def _raw_source(session: str, identity: str) -> str:
+def _source_prefix(session: str) -> str:
+    return f"{session}/main/{digest([session, 'main'])[:16]}"
+
+
+def _raw_source(prefix: str, identity: str) -> str:
     match = _RAW.fullmatch(identity)
-    if not match or match[1] != digest([session, "main"])[:16]:
-        return ""
-    return f"{session}/main/{match[1]}-r{match[2]}"
+    return f"{prefix}-r{match[2]}" if match and prefix.endswith(match[1]) else ""
 
 
 def _safe(text: str) -> bool:
     return not findSecrets(text) and "[REDACTED]" not in text and not _PRIVATE.search(text)
 
 
-def _managed_turn(user: str, messages: Sequence[Mapping[str, Any]]) -> bool:
+def _managed_turn(user: str, messages: Sequence[Mapping[str, Any]], start: int) -> bool:
     if _MEMORY_SUBJECT.search(user) and _MEMORY_ACTION.search(user):
         return True
     return any(isinstance(call, dict) and isinstance(call.get("function"), dict)
                and call["function"].get("name") == "MemoryWrite"
-               for message in messages if message.get("role") == "assistant"
-               for call in message.get("tool_calls") or ())
+               for i in range(start, len(messages)) if messages[i].get("role") == "assistant"
+               for call in messages[i].get("tool_calls") or ())
 
 
 def prepare_project_reflection(
@@ -79,16 +88,16 @@ def prepare_project_reflection(
     """只保留轮末已获准写入的主会话归档身份。待发送时重新读取对应版本。"""
     if not project.enabled or not messages or len(messages) != len(lineage):
         return {}
-    start = next((i for i in range(len(messages) - 1, -1, -1)
-                  if messages[i].get("role") == "user" and not isRuntimeContext(messages[i])), None)
+    start = learningTurnStart(messages)
     if (start is None or not isinstance(original_user, str) or messages[start].get("content") != original_user
-            or not _safe(original_user) or _managed_turn(original_user, messages[start:])):
+            or not _safe(original_user) or _managed_turn(original_user, messages, start)):
         return {}
-    positions = [start, *(start + item["position"] for item in learningEvidence(messages[start:])
+    positions = [start, *(start + item["position"] for item in learningEvidence(messages, _start=start)
                           if item["kind"] == "validation")]
+    prefix = _source_prefix(session_id)
     targets = []
     for position in positions:
-        source_id = _raw_source(session_id, lineage[position])
+        source_id = _raw_source(prefix, lineage[position])
         if not source_id:
             continue
         row = project.get_by_source_id(source_id)
@@ -98,28 +107,6 @@ def prepare_project_reflection(
         if len(targets) == 2:
             break
     return {"workspace": project.workspace_key, "targets": targets} if targets else {}
-
-
-def _unique_receipts(messages: Sequence[Mapping[str, Any]], start: int, *tools: str) -> dict[str, tuple[int, int]]:
-    """Pair each backend receipt with one completed tool call in the accepted main archive."""
-    calls: dict[str, tuple[str, int]] = {}
-    matched: dict[str, tuple[int, int]] = {}
-    ambiguous: set[str] = set()
-    for index in range(start + 1, len(messages)):
-        message = messages[index]
-        if message.get("role") == "assistant":
-            for call in message.get("tool_calls") or ():
-                if isinstance(call, dict) and isinstance(identity := call.get("id"), str):
-                    if identity in calls:
-                        ambiguous.add(identity)
-                    fn = call.get("function")
-                    calls[identity] = (fn.get("name", "") if isinstance(fn, dict) else "", index)
-        if message.get("role") == "tool" and isinstance(identity := message.get("tool_call_id"), str):
-            if identity in calls and calls[identity][0] in tools:
-                if identity in matched:
-                    ambiguous.add(identity)
-                matched[identity] = (calls[identity][1], index)
-    return {key: index for key, index in matched.items() if key not in ambiguous}
 
 
 def capture_project_turn(
@@ -135,9 +122,11 @@ def capture_project_turn(
     counts = _counts()
     if scope != "main" or not project.enabled or len(messages) != len(lineage):
         return counts
-    start = next((i for i in range(len(messages) - 1, -1, -1)
-                  if messages[i].get("role") == "user" and not isRuntimeContext(messages[i])), None)
-    if start is None or not (origin := _raw_source(session_id, lineage[start])):
+    start = learningTurnStart(messages)
+    if start is None:
+        return counts
+    prefix = _source_prefix(session_id)
+    if not (origin := _raw_source(prefix, lineage[start])):
         return counts
     counts["scanned"] = 1
 
@@ -158,13 +147,24 @@ def capture_project_turn(
     user_text = (original_user if isinstance(original_user, str) else
                  "\n".join(str(part.get("text", "")) for part in original_user
                            if isinstance(part, dict) and part.get("type") == "text"))
-    if not _safe(user_text) or _managed_turn(user_text, messages[start:]):
+    if not _safe(user_text) or _managed_turn(user_text, messages, start):
         return counts
+    paired = tuple(_tool_pairs(messages, start, unique=True)) if read_receipts or test_receipts or remote_receipts else ()
+
+    def receipts(rows: Mapping[str, _Receipt], *tools: str) -> Iterator[tuple[str, int, int, str, _Receipt]]:
+        for key, batch, position, function in paired:
+            if (name := function.get("name")) not in tools:
+                continue
+            row = rows.get(key)
+            if name == "RemoteCheck" and row is None:
+                continue
+            ref = _raw_source(prefix, lineage[position])
+            if ref and row is not None:
+                yield key, batch, position, ref, row
+
     if read_receipts:
-        for call_id, (call_index, index) in _unique_receipts(messages, start, "Read", "Grep").items():
-            read = read_receipts.get(call_id)
-            ref = _raw_source(session_id, lineage[index])
-            if not ref or read is None or read.workspace != str(project.cwd):
+        for call_id, call_index, index, ref, read in receipts(read_receipts, "Read", "Grep"):
+            if read.workspace != str(project.cwd):
                 continue
             read_path = read.path
             search_terms = " ".join(read.symbols)
@@ -174,10 +174,8 @@ def capture_project_turn(
                     source=read_path, source_hash=read.fingerprint, condition=search_terms, positions=(start, call_index, index))
     if test_receipts:
         failed: dict[tuple[str, tuple[str, ...], str, str], tuple[str, str, int, int]] = {}
-        for call_id, (call_index, index) in _unique_receipts(messages, start, "Bash").items():
-            test = test_receipts.get(call_id)
-            ref = _raw_source(session_id, lineage[index])
-            if (test is None or not ref or test.workspace != str(project.cwd) or
+        for call_id, call_index, index, ref, test in receipts(test_receipts, "Bash"):
+            if (test.workspace != str(project.cwd) or
                     type(test.exit_code) is not int and test.observed_condition not in {PIPE_ATTEMPT, PIPE_FAILURE}):
                 continue
             command = command_payload(test.cwd, test.argv)
@@ -199,7 +197,7 @@ def capture_project_turn(
             if previous is None or previous[0] == test.after or previous[2] >= call_index:
                 continue
             prior = test_receipts[previous[1]]
-            first_ref = _raw_source(session_id, lineage[previous[2]])
+            first_ref = _raw_source(prefix, lineage[previous[2]])
             condition = "同一测试定义和命令在相关源文件改版前失败、改版后通过。适用版本须复核。"
             proof = (f"{command}\n{first_ref}/{previous[1]} [exit {prior.exit_code}] {previous[0]}"
                      f"\n{ref}/{call_id} [exit 0] {test.after}\n测试定义 SHA-256：{test.check_hash}")
@@ -208,12 +206,8 @@ def capture_project_turn(
     if remote_receipts:
         # 只接受已完成工具调用的后端回执。工具输出、模型文字和回放均不能创建远端来源。
         failures_by_check: dict[tuple[RemoteSource, str, tuple[str, ...]], str] = {}
-        for call_id, (_, index) in _unique_receipts(messages, start, "RemoteCheck").items():
-            remote = remote_receipts.get(call_id)
-            if remote is None:
-                continue
-            ref = _raw_source(session_id, lineage[index])
-            if not ref or remote.exit_code is None or not remote.after or remote.before != remote.after:
+        for _, _, _, ref, remote in receipts(remote_receipts, "RemoteCheck"):
+            if remote.exit_code is None or not remote.after or remote.before != remote.after:
                 continue
             remote_key = (remote.origin, remote.name, remote.command)
             kind = "observation"
@@ -233,14 +227,14 @@ def capture_project_turn(
     if (0 < len(user_text) <= 1200 and _PERSISTENT.search(user_text) and _ENGINEERING.search(user_text)
             and not _TEMPORARY.search(user_text)):
         publish(user_text.strip(), origin, "rule", source="user_stated", condition="当前项目的用户陈述")
-    evidence = learningEvidence(messages[start:], include_failures=True)
+    evidence = learningEvidence(messages, _start=start, include_failures=True)
     files = []
     handoffs = []
     failures: dict[str, int] = {}
     snapshots = source_snapshots or {}
     for item in evidence:
         position = item.get("position")
-        if not isinstance(position, int) or not (ref := _raw_source(session_id, lineage[start + position])):
+        if not isinstance(position, int) or not (ref := _raw_source(prefix, lineage[start + position])):
             continue
         if item["kind"] == "handoff":
             handoffs.append(item)
@@ -276,40 +270,30 @@ def capture_project_turn(
         check_versions = snapshots.get(item["tool_call_id"], {})
         source = fingerprint = ""
         edited = False
+        prior_batch = failures.get(command)
         for entry in reversed(files):
+            candidate = prior_batch is not None and prior_batch < entry["batch"] < item["batch"]
             path = _relative_source(project.cwd, entry["source"])
             if not path:
                 continue
             candidate_hash = check_versions.get(path, "")
             if not source:
                 source, fingerprint = path, candidate_hash
-            edit_version = snapshots.get("edit:" + entry["tool_call_id"], {}).get(path)
-            if (candidate_hash and edit_version == candidate_hash and command in failures
-                    and failures[command] < entry["batch"] < item["batch"]):
-                try:
-                    with (project.cwd / path).open("rb") as stream:
-                        raw = stream.read(MAX_SOURCE_BYTES + 1)
-                    edited = len(raw) <= MAX_SOURCE_BYTES and contentHash(raw.decode("utf-8", "replace")) == candidate_hash
-                except OSError:
-                    edited = False
+            if candidate and candidate_hash and snapshots.get("edit:" + entry["tool_call_id"], {}).get(path) == candidate_hash:
+                edited = sourceSnapshot(project.cwd / path) == candidate_hash
             if edited:
                 source, fingerprint = path, candidate_hash
                 break
-        kind = "failure" if exit_code else "observation"
         if exit_code:
             failures[command] = item["batch"]
-        elif edited:
-            kind = "verified"
-        lines = [line.strip()[:220] for line in item["text"].splitlines() if _DIAGNOSTIC.match(line.strip())]
-        text = f"{command}\n[exit {exit_code}]"
-        if lines:
-            text += "\n" + "\n".join(lines[:3])
+        kind = "failure" if exit_code else "verified" if edited else "observation"
+        diagnostics = (line[:220] for line in map(str.strip, item["text"].splitlines()) if _DIAGNOSTIC.match(line))
+        lines = [command, f"[exit {exit_code}]", *islice(diagnostics, 3)]
         if source:
-            text += "\n相关文件：" + source
-        condition = "当前会话中该命令的实际结果"
-        if kind == "verified":
-            condition = "同一检查先失败，文件修改后在所记版本通过；用于其他输入前须复核"
-        publish(text, ref, kind, source=source, source_hash=fingerprint, condition=condition)
+            lines.append("相关文件：" + source)
+        condition = ("同一检查先失败，文件修改后在所记版本通过；用于其他输入前须复核"
+                     if kind == "verified" else "当前会话中该命令的实际结果")
+        publish("\n".join(lines), ref, kind, source=source, source_hash=fingerprint, condition=condition)
     return counts
 
 def backfill_project(
@@ -343,6 +327,7 @@ def backfill_project(
             continue
         counts["scanned"] += 1
         records, inputs = history
+        prefix = _source_prefix(sid)
         turn: list[dict[str, Any]] = []
         refs: list[str] = []
         eligible: set[str] = set()
@@ -367,6 +352,6 @@ def backfill_project(
             turn.append(message)
             refs.append(row["id"])
             if row["selected"]:
-                eligible.add(_raw_source(sid, row["id"]))
+                eligible.add(_raw_source(prefix, row["id"]))
         collect()
     return counts

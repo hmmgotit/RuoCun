@@ -13,6 +13,8 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from ..client.types import ApiTool
+from ..json_codec import compactJson, jsonReader, textJson
+from ..utf16 import utf16_slice
 from .schema import parseSchema, toJsonSchema
 from .types import Tool, ToolContext
 
@@ -98,7 +100,7 @@ class ToolRegistry:
 
     def searchTools(self, query: str, lang: str | None, denied: Container[str]) -> str:
         deferred = self.searchAndActivateDeferred(query, lang, denied=denied)
-        if not self.countMcpTools():
+        if not self._activated_mcp and not self.countMcpTools():
             return deferred
         external = self.searchAndActivateMcp(query, denied=denied)
         hits = [value for value in (deferred, external) if not value.startswith("没有")]
@@ -119,11 +121,11 @@ class ToolRegistry:
             if deferred and hideUnactivatedDeferred:
                 continue
             description = tool.descriptionEn if lang == "en" and tool.descriptionEn else tool.description
-            parameters = copy.deepcopy(tool.apiParameters) if tool.apiParameters is not None else toJsonSchema(tool.schema)
             if deferred:
-                description = re.split(r"[。\n]", description)[0].encode(
-                    "utf-16-le", errors="surrogatepass")[:160].decode("utf-16-le", errors="surrogatepass")
+                description = utf16_slice(re.split(r"[。\n]", description, maxsplit=1)[0], 80)
                 parameters = {"type": "object", "properties": {}, "additionalProperties": False}
+            else:
+                parameters = copy.deepcopy(tool.apiParameters) if tool.apiParameters is not None else toJsonSchema(tool.schema)
             result.append({"type": "function", "function": {
                 "name": tool.name, "description": description, "parameters": parameters,
             }})
@@ -147,8 +149,7 @@ class ToolRegistry:
                 continue
             self._activated_deferred.add(tool.name)
             parameters = copy.deepcopy(tool.apiParameters) if tool.apiParameters is not None else toJsonSchema(tool.schema)
-            hits.append(f"{tool.name}: {description}\n参数: " + json.dumps(
-                parameters, ensure_ascii=False, separators=(",", ":")))
+            hits.append(f"{tool.name}: {description}\n参数: " + compactJson(parameters))
         if not hits:
             return f"没有延迟加载工具匹配「{query}」。"
         return "\n\n".join(hits) + f"\n\n(以上 {len(hits)} 个工具已激活,从下一次工具调用起可直接调用它们。)"
@@ -159,7 +160,7 @@ class ToolRegistry:
         if tool is None:
             raise ValueError(f"unknown tool: {name}")
         try:
-            args = json.loads(rawArgs, parse_constant=_reject_constant)
+            args = _readJson(rawArgs)
         except (ValueError, TypeError) as exc:
             hint = _truncated_hint(rawArgs)
             raise ValueError(f"invalid JSON arguments for {name}{hint}") from exc
@@ -180,16 +181,15 @@ class ToolRegistry:
             ) or "(无参数)"
             message = str(exc)
             if message.startswith("缺少必填参数"):
-                missing = [key for key in required if not isinstance(args, dict) or key not in args]
-                keys = list(args) if isinstance(args, dict) else []
+                keys = args if isinstance(args, dict) else {}
+                missing = [key for key in required if key not in keys]
                 field = missing[0] if missing else "(root)"
                 hint = (f"你传了 [{', '.join(keys)}],但 {name} 需要参数「{field}」——参数名可能写错了。"
                         if keys else f"{name} 需要参数「{field}」,但你没传任何参数。")
                 message += f"。{hint}"
-            result = f"{name} {message} {name} 接受的参数:{params}"
-            if message.startswith("缺少必填参数") and len(required) == 1:
-                result += f' 最小调用示例:{name}({{"{required[0]}": "<值>"}})'
-            raise ValueError(result) from exc
+                if len(required) == 1:
+                    params += f' 最小调用示例:{name}({{"{required[0]}": "<值>"}})'
+            raise ValueError(f"{name} {message} {name} 接受的参数:{params}") from exc
 
     async def dispatch(self, name: str, rawArgs: str, ctx: ToolContext) -> str:
         args = self.validate(name, rawArgs)
@@ -199,30 +199,24 @@ class ToolRegistry:
         return await tool.handler(args, ctx)
 
 
-def _reject_constant(value: str) -> None:
-    raise ValueError("invalid JSON constant")
+_readJson = jsonReader("invalid JSON constant")
 
 
 def _truncated_hint(raw: str) -> str:
     stack: list[str] = []
-    in_string = False
-    escaped = False
-    for char in raw:
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        elif char == '"':
-            in_string = True
-        elif char in "{[":
-            stack.append(char)
-        elif char in "}]" and stack:
-            stack.pop()
-    repaired = raw + ('"' if in_string else "")
-    repaired += "".join("}" if char == "{" else "]" for char in reversed(stack))
+    quoted = False
+    # 先消掉成对反斜杠，再忽略转义引号。只用副本判断括号，仍按原文校验和提示。
+    structure = raw.replace("\\\\", "").replace('\\"', "") if isinstance(raw, str) else raw
+    for char in structure:
+        if char == '"':
+            quoted = not quoted
+        elif not quoted:
+            if char in "{[":
+                stack.append("}" if char == "{" else "]")
+            elif char in "}]" and stack:
+                stack.pop()
+    del structure
+    repaired = raw + ('"' if quoted else "") + "".join(reversed(stack))
     try:
         partial = json.loads(repaired)
     except ValueError:
@@ -231,7 +225,7 @@ def _truncated_hint(raw: str) -> str:
         return ""
     summary = "; ".join(
         f'{key}({len(value)} 字符,结尾"{value[-60:]}")' if isinstance(value, str)
-        else f"{key}={json.dumps(value, ensure_ascii=False)}"
+        else f"{key}={textJson(value)}"
         for key, value in partial.items()
     )
     return f":参数可能被截断。{summary}。请拆成更小的几次调用;不执行不完整参数。"

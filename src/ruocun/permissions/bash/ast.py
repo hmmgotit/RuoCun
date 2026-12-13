@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import re
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict
 
 from .parser import _ParseAborted, jsTrim
 from .types import Node
@@ -20,10 +20,6 @@ class Redirect(TypedDict):
 class EnvVar(TypedDict):
     name: str
     value: str
-
-
-class Assignment(EnvVar):
-    isAppend: bool
 
 
 class SimpleCommand(TypedDict):
@@ -56,7 +52,7 @@ class SemanticCheckResult(TypedDict):
     reason: NotRequired[str]
 
 
-_STRUCTURAL = {"program", "list", "pipeline", "redirected_statement"}
+_STRUCTURAL = {"program", "list", "pipeline"}
 _SEPARATORS = {"&&", "||", "|", ";", "&", "|&", "\n"}
 _CMDSUB = "__CMDSUB_OUTPUT__"
 _VAR = "__TRACKED_VAR__"
@@ -87,52 +83,39 @@ def _error(reason: str, nodeType: str | None = None) -> Complex:
 
 
 def _maskBraces(cmd: str) -> str:
-    if "{" not in cmd:
+    if '"' not in cmd and "'" not in cmd:
         return cmd
     output: list[str] = []
-    single = double = False
-    index = 0
-    while index < len(cmd):
-        char = cmd[index]
-        if single:
-            if char == "'":
-                single = False
-            output.append(" " if char == "{" else char)
-            index += 1
-        elif double:
-            if char == "\\" and index + 1 < len(cmd) and cmd[index + 1] in ('"', "\\"):
-                output.extend(cmd[index:index + 2])
-                index += 2
-            else:
-                if char == '"':
-                    double = False
-                output.append(" " if char == "{" else char)
-                index += 1
-        elif char == "\\" and index + 1 < len(cmd):
-            output.extend(cmd[index:index + 2])
-            index += 2
-        else:
-            if char == "'":
-                single = True
-            elif char == '"':
-                double = True
-            output.append(char)
-            index += 1
+    quote = ""
+    escaped = False
+    for char in cmd:
+        # 单引号内反斜杠没有转义作用。双引号内遇到转义仍要遮蔽左花括号。
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif not quote and char in ('"', "'"):
+            quote = char
+        elif char == quote:
+            quote = ""
+        output.append(" " if quote and char == "{" else char)
     return "".join(output)
 
 
+_CHECKS = (
+    (re.compile(r"[\x00-\x08\x0B-\x1F\x7F]"), "Contains control characters"),
+    (re.compile(r"[\u00A0\u1680\u2000-\u200B\u2028\u2029\u202F\u205F\u3000\uFEFF]"), "Contains Unicode whitespace"),
+    (re.compile(r"\\[ \t]|[^ \t\n\\]\\\n"), "Contains backslash-escaped whitespace"),
+    (re.compile(r"~\["), "Contains zsh ~[ dynamic directory syntax"),
+    (re.compile(r"(?:^|[\s;&|])=[a-zA-Z_]"), "Contains zsh =cmd equals expansion"),
+)
+
+
 def parseForSecurityFromAst(cmd: str, root: Node | _ParseAborted) -> ParseForSecurityResult:
-    checks = (
-        (r"[\x00-\x08\x0B-\x1F\x7F]", "Contains control characters"),
-        (r"[\u00A0\u1680\u2000-\u200B\u2028\u2029\u202F\u205F\u3000\uFEFF]", "Contains Unicode whitespace"),
-        (r"\\[ \t]|[^ \t\n\\]\\\n", "Contains backslash-escaped whitespace"),
-        (r"~\[", "Contains zsh ~[ dynamic directory syntax"),
-        (r"(?:^|[\s;&|])=[a-zA-Z_]", "Contains zsh =cmd equals expansion"),
-    )
-    for pattern, reason in checks:
-        if re.search(pattern, cmd):
+    for pattern, reason in _CHECKS:
+        if pattern.search(cmd):
             return _error(reason)
-    if re.search(r"\{[^}]*['\"]", _maskBraces(cmd)):
+    if "{" in cmd and re.search(r"\{[^}]*['\"]", _maskBraces(cmd)):
         return _error("Contains brace with quote character (expansion obfuscation)")
     if not jsTrim(cmd):
         return {"kind": "simple", "commands": []}
@@ -143,71 +126,48 @@ def parseForSecurityFromAst(cmd: str, root: Node | _ParseAborted) -> ParseForSec
     return error if error is not None else {"kind": "simple", "commands": commands}
 
 
-def _applyVar(scope: dict[str, str], value: Assignment) -> None:
-    combined = scope.get(value["name"], "") + value["value"] if value["isAppend"] else value["value"]
-    scope[value["name"]] = _VAR if _containsPlaceholder(combined) else combined
-
-
-def _collectCommands(node: Node, commands: list[SimpleCommand], scope: dict[str, str]) -> Complex | None:
+def _collectCommands(node: Node, commands: list[SimpleCommand], scope: dict[str, str],
+                     substitution: bool = False) -> Complex | None:
     if node.type == "command":
-        result = _walkCommand(node, [], commands, scope)
-        if result["kind"] != "simple":
-            return result
-        commands.extend(result["commands"])
-        return None
+        return _walkCommand(node, commands, scope)
     if node.type == "redirected_statement":
         return _walkRedirectedStatement(node, commands, scope)
     if node.type == "comment":
         return None
-    if node.type in _STRUCTURAL:
-        pipeline = node.type == "pipeline"
-        snapshot = dict(scope) if not pipeline and any(child.type in ("||", "&") for child in node.children) else None
-        local = dict(scope) if pipeline else scope
-        for child in node.children:
-            if child.type in _SEPARATORS:
-                if child.type in ("||", "|", "|&", "&"):
-                    local = dict(scope if snapshot is None else snapshot)
-                continue
-            error = _collectCommands(child, commands, local)
-            if error is not None:
-                return error
-        return None
     if node.type == "negated_command":
-        return next((_collectCommands(child, commands, scope) for child in node.children if child.type != "!"), None)
-    if node.type == "declaration_command":
+        return _walkNegated(node, commands, scope)
+    if node.type in ("declaration_command", "unset_command"):
+        unset = node.type == "unset_command"
+        names = ("unset", "variable_name") if unset else ("export", "local", "readonly", "declare", "typeset", "variable_name")
+        arguments = ("word",) if unset else ("word", "number", "raw_string", "string", "concatenation")
         argv: list[str] = []
         for child in node.children:
-            if child.type in ("export", "local", "readonly", "declare", "typeset", "variable_name"):
+            if child.type in names:
                 argv.append(child.text)
-            elif child.type in ("word", "number", "raw_string", "string", "concatenation"):
+                if unset and child.type == "variable_name":
+                    scope.pop(child.text, None)
+            elif child.type in arguments:
                 arg = _walkArgument(child, commands, scope)
                 if not isinstance(arg, str):
                     return arg
-                if argv and argv[0] in ("declare", "typeset", "local"):
+                if not unset and argv and argv[0] in ("declare", "typeset", "local"):
                     if re.search(r"^-[a-zA-Z]*[niaA]", arg):
                         return _error(f"declare flag {arg} changes assignment semantics (nameref/integer/array)", "declaration_command")
                     if not arg.startswith("-") and re.search(r"^[^=]*\[", arg):
                         return _error(f"declare positional '{arg}' contains array subscript — bash evaluates $(cmd) in subscripts", "declaration_command")
                 argv.append(arg)
-            elif child.type == "variable_assignment":
-                value = _walkVariableAssignment(child, commands, scope)
-                if "kind" in value:
-                    return cast(Complex, value)
-                _applyVar(scope, value)
-                argv.append(f"{value['name']}={value['value']}")
+            elif not unset and child.type == "variable_assignment":
+                if error := _walkVariableAssignment(child, commands, scope, argv=argv):
+                    return error
             else:
                 return _complex(child)
         commands.append({"argv": argv, "envVars": [], "redirects": [], "text": node.text})
         return None
     if node.type == "variable_assignment":
-        value = _walkVariableAssignment(node, commands, scope)
-        if "kind" in value:
-            return cast(Complex, value)
-        _applyVar(scope, value)
-        return None
+        return _walkVariableAssignment(node, commands, scope)
     if node.type == "for_statement":
         loopVar: str | None = None
-        group: Node | None = None
+        group = None
         for child in node.children:
             if child.type == "variable_name":
                 loopVar = child.text
@@ -216,8 +176,7 @@ def _collectCommands(node: Node, commands: list[SimpleCommand], scope: dict[str,
             elif child.type in ("for", "in", "select", ";"):
                 continue
             elif child.type == "command_substitution":
-                error = _collectCommandSubstitution(child, commands, scope)
-                if error is not None:
+                if error := _collectCommands(child, commands, scope, substitution=True):
                     return error
             else:
                 arg = _walkArgument(child, commands, scope)
@@ -228,12 +187,25 @@ def _collectCommands(node: Node, commands: list[SimpleCommand], scope: dict[str,
         if loopVar in ("PS4", "IFS"):
             return _error(f"{loopVar} as loop variable bypasses assignment validation", "for_statement")
         scope[loopVar] = _VAR
-        local = dict(scope)
-        for child in group.children:
-            if child.type not in ("do", "done", ";"):
-                error = _collectCommands(child, commands, local)
-                if error is not None:
-                    return error
+        node = group
+        skip: tuple[str, ...] = ("do", "done", ";")
+    elif node.type == "subshell":
+        skip = ("(", ")")
+    elif substitution and node.type == "command_substitution":
+        skip = ("$(", "`", ")")
+    else:
+        skip = ()
+    if skip or node.type in _STRUCTURAL:
+        # 只有列表和顶层在原作用域内顺序赋值。管道的各段及隔离体从独立副本开始。
+        isolated = bool(skip) or node.type == "pipeline"
+        snapshot = dict(scope) if not isolated and any(child.type in ("||", "&") for child in node.children) else scope
+        local = dict(scope) if isolated else scope
+        for child in node.children:
+            if child.type in (skip or _SEPARATORS):
+                if child.type in ("||", "|", "|&", "&"):
+                    local = dict(snapshot)
+            elif error := _collectCommands(child, commands, local):
+                return error
         return None
     if node.type in ("if_statement", "while_statement"):
         seenThen = False
@@ -248,14 +220,12 @@ def _collectCommands(node: Node, commands: list[SimpleCommand], scope: dict[str,
                 for grandchild in child.children:
                     if grandchild.type in ("do", "done", ";", "elif", "else", "then"):
                         continue
-                    error = _collectCommands(grandchild, commands, local)
-                    if error is not None:
+                    if error := _collectCommands(grandchild, commands, local):
                         return error
                 continue
             target = dict(scope) if seenThen else scope
             before = len(commands)
-            error = _collectCommands(child, commands, target)
-            if error is not None:
+            if error := _collectCommands(child, commands, target):
                 return error
             if not seenThen:
                 for command in commands[before:]:
@@ -267,47 +237,28 @@ def _collectCommands(node: Node, commands: list[SimpleCommand], scope: dict[str,
                                     return _error(f"'read {arg}' in condition may not execute (||/pipeline/subshell); cannot prove it overwrites tracked literal '{existing}'", "if_statement")
                                 scope[arg] = _VAR
         return None
-    if node.type == "subshell":
-        local = dict(scope)
-        for child in node.children:
-            if child.type not in ("(", ")"):
-                error = _collectCommands(child, commands, local)
-                if error is not None:
-                    return error
-        return None
     if node.type == "test_command":
         argv = ["[["]
         for child in node.children:
             if child.type not in ("[[", "]]", "[", "]"):
-                error = _walkTestExpr(child, argv, commands, scope)
-                if error is not None:
+                if error := _walkTestExpr(child, argv, commands, scope):
                     return error
-        commands.append({"argv": argv, "envVars": [], "redirects": [], "text": node.text})
-        return None
-    if node.type == "unset_command":
-        argv = []
-        for child in node.children:
-            if child.type in ("unset", "variable_name"):
-                argv.append(child.text)
-                if child.type == "variable_name":
-                    scope.pop(child.text, None)
-            elif child.type == "word":
-                arg = _walkArgument(child, commands, scope)
-                if not isinstance(arg, str):
-                    return arg
-                argv.append(arg)
-            else:
-                return _complex(child)
         commands.append({"argv": argv, "envVars": [], "redirects": [], "text": node.text})
         return None
     return _complex(node)
 
 
+def _walkNegated(node: Node, commands: list[SimpleCommand], scope: dict[str, str]) -> Complex | None:
+    for child in node.children:
+        if child.type != "!":
+            return _collectCommands(child, commands, scope)
+    return None
+
+
 def _walkTestExpr(node: Node, argv: list[str], commands: list[SimpleCommand], scope: dict[str, str]) -> Complex | None:
     if node.type in ("unary_expression", "binary_expression", "negated_expression", "parenthesized_expression"):
         for child in node.children:
-            error = _walkTestExpr(child, argv, commands, scope)
-            if error is not None:
+            if error := _walkTestExpr(child, argv, commands, scope):
                 return error
         return None
     if node.type in ("test_operator", "!", "(", ")", "&&", "||", "==", "=", "!=", "<", ">", "=~", "regex", "extglob_pattern"):
@@ -325,13 +276,10 @@ def _walkRedirectedStatement(node: Node, commands: list[SimpleCommand], scope: d
     inner: Node | None = None
     for child in node.children:
         if child.type == "file_redirect":
-            redirect = _walkFileRedirect(child, commands, scope)
-            if "kind" in redirect:
-                return cast(Complex, redirect)
-            redirects.append(redirect)
+            if error := _walkFileRedirect(child, commands, scope, redirects):
+                return error
         elif child.type == "heredoc_redirect":
-            error = _walkHeredocRedirect(child)
-            if error is not None:
+            if error := _walkHeredocRedirect(child):
                 return error
         elif child.type in ("command", "pipeline", "list", "negated_command", "declaration_command", "unset_command"):
             inner = child
@@ -341,15 +289,16 @@ def _walkRedirectedStatement(node: Node, commands: list[SimpleCommand], scope: d
         commands.append({"argv": [], "envVars": [], "redirects": redirects, "text": node.text})
         return None
     before = len(commands)
-    error = _collectCommands(inner, commands, scope)
-    if error is not None:
+    if error := _collectCommands(inner, commands, scope):
         return error
     if len(commands) > before and redirects:
         commands[-1]["redirects"].extend(redirects)
     return None
 
 
-def _walkFileRedirect(node: Node, commands: list[SimpleCommand], scope: dict[str, str]) -> Redirect | Complex:
+def _walkFileRedirect(
+    node: Node, commands: list[SimpleCommand], scope: dict[str, str], redirects: list[Redirect],
+) -> Complex | None:
     op: str | None = None
     target: str | None = None
     fd: float | None = None
@@ -376,7 +325,8 @@ def _walkFileRedirect(node: Node, commands: list[SimpleCommand], scope: dict[str
     result: Redirect = {"op": op, "target": target}
     if fd is not None:
         result["fd"] = fd
-    return result
+    redirects.append(result)
+    return None
 
 
 def _walkHeredocRedirect(node: Node) -> Complex | None:
@@ -411,45 +361,31 @@ def _walkHerestringRedirect(node: Node, commands: list[SimpleCommand], scope: di
     return None
 
 
-def _walkCommand(node: Node, extraRedirects: list[Redirect], commands: list[SimpleCommand], scope: dict[str, str]) -> Simple | Complex:
+def _walkCommand(node: Node, commands: list[SimpleCommand], scope: dict[str, str]) -> Complex | None:
     argv: list[str] = []
     env: list[EnvVar] = []
-    redirects = list(extraRedirects)
+    redirects: list[Redirect] = []
     for child in node.children:
         if child.type == "variable_assignment":
-            value = _walkVariableAssignment(child, commands, scope)
-            if "kind" in value:
-                return cast(Complex, value)
-            env.append({"name": value["name"], "value": value["value"]})
+            if error := _walkVariableAssignment(child, commands, scope, env=env):
+                return error
         elif child.type in ("command_name", "word", "number", "raw_string", "string", "concatenation", "arithmetic_expansion", "simple_expansion"):
             arg = _walkArgument(child.children[0] if child.type == "command_name" and child.children else child, commands, scope)
             if not isinstance(arg, str):
                 return arg
             argv.append(arg)
         elif child.type == "file_redirect":
-            redirect = _walkFileRedirect(child, commands, scope)
-            if "kind" in redirect:
-                return cast(Complex, redirect)
-            redirects.append(redirect)
+            if error := _walkFileRedirect(child, commands, scope, redirects):
+                return error
         elif child.type == "herestring_redirect":
-            error = _walkHerestringRedirect(child, commands, scope)
-            if error is not None:
+            if error := _walkHerestringRedirect(child, commands, scope):
                 return error
         else:
             return _complex(child)
     text = node.text
     if re.search(r"\$[A-Za-z_]", text) or "\n" in text:
         text = " ".join("'" + arg.replace("'", "'\\''") + "'" if arg == "" or re.search(r'''["'\\ \t\n$`;|&<>(){}*?\[\]~#]''', arg) else arg for arg in argv)
-    return {"kind": "simple", "commands": [{"argv": argv, "envVars": env, "redirects": redirects, "text": text}]}
-
-
-def _collectCommandSubstitution(node: Node, commands: list[SimpleCommand], scope: dict[str, str]) -> Complex | None:
-    local = dict(scope)
-    for child in node.children:
-        if child.type not in ("$(", "`", ")"):
-            error = _collectCommands(child, commands, local)
-            if error is not None:
-                return error
+    commands.append({"argv": argv, "envVars": env, "redirects": redirects, "text": text})
     return None
 
 
@@ -457,7 +393,7 @@ def _walkArgument(node: Node | None, commands: list[SimpleCommand], scope: dict[
     if node is None:
         return _error("Null argument node")
     if node.type == "word":
-        if _BRACE.search(node.text):
+        if "{" in node.text and _BRACE.search(node.text):
             return _error("Word contains brace expansion syntax", "word")
         return re.sub(r"\\(.)", r"\1", node.text)
     if node.type == "number":
@@ -496,11 +432,8 @@ def _walkString(node: Node, commands: list[SimpleCommand], scope: dict[str, str]
         cursor = child.endIndex
         if child.type == '"':
             continue
-        if child.type == "string_content":
-            result += re.sub(r'''\\([$`"\\])''', r"\1", child.text)
-            literal = True
-        elif child.type == "$":
-            result += "$"
+        if child.type in ("string_content", "$"):
+            result += "$" if child.type == "$" else re.sub(r'''\\([$`"\\])''', r"\1", child.text)
             literal = True
         elif child.type == "command_substitution":
             body = _extractSafeCatHeredoc(child)
@@ -512,8 +445,7 @@ def _walkString(node: Node, commands: list[SimpleCommand], scope: dict[str, str]
                     result += trimmed
                 literal = True
                 continue
-            error = _collectCommandSubstitution(child, commands, scope)
-            if error is not None:
+            if error := _collectCommands(child, commands, scope, substitution=True):
                 return error
             result += _CMDSUB
             dynamic = True
@@ -527,16 +459,13 @@ def _walkString(node: Node, commands: list[SimpleCommand], scope: dict[str, str]
                 literal = True
             result += value
         elif child.type == "arithmetic_expansion":
-            error = _walkArithmetic(child)
-            if error is not None:
+            if error := _walkArithmetic(child):
                 return error
             result += child.text
             literal = True
         else:
             return _complex(child)
-    if dynamic and not literal:
-        return _complex(node)
-    if not literal and not dynamic and len(node.text.encode("utf-16-le", errors="surrogatepass")) // 2 > 2:
+    if not literal and (dynamic or len(node.text.encode("utf-16-le", errors="surrogatepass")) // 2 > 2):
         return _complex(node)
     return result
 
@@ -547,8 +476,7 @@ def _walkArithmetic(node: Node) -> Complex | None:
             if not _ARITH_LEAF.search(child.text):
                 return _error(f"Arithmetic expansion references variable or non-literal: {child.text}", "arithmetic_expansion")
         elif child.type in ("binary_expression", "unary_expression", "ternary_expression", "parenthesized_expression"):
-            error = _walkArithmetic(child)
-            if error is not None:
+            if error := _walkArithmetic(child):
                 return error
         else:
             return _complex(child)
@@ -587,7 +515,11 @@ def _extractSafeCatHeredoc(node: Node) -> str | None:
     return body
 
 
-def _walkVariableAssignment(node: Node, commands: list[SimpleCommand], scope: dict[str, str]) -> Assignment | Complex:
+def _walkVariableAssignment(
+    node: Node, commands: list[SimpleCommand], scope: dict[str, str],
+    *, env: list[EnvVar] | None = None, argv: list[str] | None = None,
+) -> Complex | None:
+    """命令前缀只写入该命令的环境。独立赋值和声明更新作用域，声明还需还原参数。"""
     name: str | None = None
     value, append = "", False
     for child in node.children:
@@ -596,8 +528,7 @@ def _walkVariableAssignment(node: Node, commands: list[SimpleCommand], scope: di
         elif child.type in ("=", "+="):
             append = child.type == "+="
         elif child.type == "command_substitution":
-            error = _collectCommandSubstitution(child, commands, scope)
-            if error is not None:
+            if error := _collectCommands(child, commands, scope, substitution=True):
                 return error
             value = _CMDSUB
         else:
@@ -620,7 +551,14 @@ def _walkVariableAssignment(node: Node, commands: list[SimpleCommand], scope: di
             return _error("PS4 value outside safe charset — only ${VAR} refs and [A-Za-z0-9 _+:.=/[]-] allowed", "variable_assignment")
     if "~" in value:
         return _error("Tilde in assignment value — bash may expand at assignment time", "variable_assignment")
-    return {"name": name, "value": value, "isAppend": append}
+    if env is not None:
+        env.append({"name": name, "value": value})
+    else:
+        combined = scope.get(name, "") + value if append else value
+        scope[name] = _VAR if _containsPlaceholder(combined) else combined
+        if argv is not None:
+            argv.append(f"{name}={value}")
+    return None
 
 
 def _resolveSimpleExpansion(node: Node, scope: dict[str, str], insideString: bool) -> str | Complex:
@@ -650,90 +588,75 @@ _SUBSCRIPT_FLAGS = {
     "test": {"-v", "-R"}, "[": {"-v", "-R"}, "[[": {"-v", "-R"},
     "printf": {"-v"}, "read": {"-a"}, "unset": {"-v"}, "wait": {"-p"},
 }
-_READ_DATA_FLAGS = {"-p", "-d", "-n", "-N", "-t", "-u", "-i"}
+# read 的第一个带值选项若位于组合末尾，下一项才是它的值。
+_READ_DATA_FLAG = re.compile(r"-(?!-)[^pdnNtui]*[pdnNtui]")
 
 
 def _semanticError(reason: str) -> SemanticCheckResult:
     return {"ok": False, "reason": reason}
 
 
+_TIMEOUT_ATTACHED = re.compile(r"(?:--(?:kill-after|signal)=|-[ks])[A-Za-z0-9_.+-]+")
+_TIMEOUT_VALUE = re.compile(r"[A-Za-z0-9_.+-]+")
+_DURATION = re.compile(r"[0-9]+(?:\.[0-9]+)?[smhd]?")
+_STDBUF_ATTACHED = re.compile(r"-[ioe].|--(?:input|output|error)=")
+
+
 def _unwrap(argv: list[str]) -> list[str] | SemanticCheckResult:
-    a = argv
-    while a:
-        name = a[0]
-        if name in ("time", "nohup"):
-            a = a[1:]
-        elif name == "timeout":
-            index = 1
-            while index < len(a):
-                arg = a[index]
-                nextArg = a[index + 1] if index + 1 < len(a) else ""
-                if arg in ("--foreground", "--preserve-status", "--verbose") or re.fullmatch(r"--(?:kill-after|signal)=[A-Za-z0-9_.+-]+", arg):
-                    index += 1
-                elif arg in ("--kill-after", "--signal") and re.fullmatch(r"[A-Za-z0-9_.+-]+", nextArg):
-                    index += 2
-                elif arg.startswith("--"):
-                    return _semanticError(f"timeout with {arg} flag cannot be statically analyzed")
-                elif arg == "-v" or re.fullmatch(r"-[ks][A-Za-z0-9_.+-]+", arg):
-                    index += 1
-                elif arg in ("-k", "-s") and re.fullmatch(r"[A-Za-z0-9_.+-]+", nextArg):
-                    index += 2
-                elif arg.startswith("-"):
-                    return _semanticError(f"timeout with {arg} flag cannot be statically analyzed")
-                else:
-                    break
-            duration = a[index] if index < len(a) else ""
-            if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?[smhd]?", duration):
-                a = a[index + 1:]
-            elif duration:
-                return _semanticError(f"timeout duration '{duration}' cannot be statically analyzed")
-            else:
-                break
-        elif name == "nice":
-            arg = a[1] if len(a) > 1 else ""
-            if arg == "-n" and len(a) > 2 and re.fullmatch(r"-?[0-9]+", a[2]):
-                a = a[3:]
+    """按原始参数前移，只有找到完整的包装层才更新命令起点。"""
+    start = 0
+    end = len(argv)
+    while start < end and (name := argv[start]) in {"time", "nohup", "nice", "timeout", "env", "stdbuf"}:
+        if name in {"time", "nohup"}:
+            start += 1
+            continue
+        index = start + 1
+        if name == "nice":
+            arg = argv[index] if index < end else ""
+            if arg == "-n" and index + 1 < end and re.fullmatch(r"-?[0-9]+", argv[index + 1]):
+                index += 2
             elif re.fullmatch(r"-[0-9]+", arg):
-                a = a[2:]
+                index += 1
             elif re.search(r"[$(`]", arg):
                 return _semanticError(f"nice argument '{arg}' contains expansion — cannot statically determine wrapped command")
-            else:
-                a = a[1:]
-        elif name == "env":
-            index = 1
-            while index < len(a):
-                arg = a[index]
-                if "=" in arg and not arg.startswith("-") or arg in ("-i", "-0", "-v"):
-                    index += 1
-                elif arg == "-u" and index + 1 < len(a) and a[index + 1]:
-                    index += 2
-                elif arg.startswith("-"):
-                    return _semanticError(f"env with {arg} flag cannot be statically analyzed")
-                else:
-                    break
-            if index < len(a):
-                a = a[index:]
-            else:
-                break
-        elif name == "stdbuf":
-            index = 1
-            while index < len(a):
-                arg = a[index]
-                if re.fullmatch(r"-[ioe]", arg) and index + 1 < len(a) and a[index + 1]:
-                    index += 2
-                elif re.search(r"^-[ioe].", arg) or re.search(r"^--(input|output|error)=", arg):
-                    index += 1
-                elif arg.startswith("-"):
-                    return _semanticError(f"stdbuf with {arg} flag cannot be statically analyzed")
-                else:
-                    break
-            if 1 < index < len(a):
-                a = a[index:]
-            else:
-                break
         else:
-            break
-    return a
+            while index < end:
+                arg = argv[index]
+                if not arg or arg[0] != "-":
+                    if name == "env" and "=" in arg:
+                        index += 1
+                        continue
+                    break
+                if name == "env":
+                    if arg in {"-i", "-0", "-v"}:
+                        index += 1
+                        continue
+                    takes_value = arg == "-u" and index + 1 < end and bool(argv[index + 1])
+                elif name == "timeout":
+                    if arg in ("--foreground", "--preserve-status", "--verbose", "-v") or _TIMEOUT_ATTACHED.fullmatch(arg):
+                        index += 1
+                        continue
+                    takes_value = (arg in ("-k", "-s", "--kill-after", "--signal") and index + 1 < end
+                                   and bool(_TIMEOUT_VALUE.fullmatch(argv[index + 1])))
+                else:
+                    if _STDBUF_ATTACHED.match(arg):
+                        index += 1
+                        continue
+                    takes_value = arg in ("-i", "-o", "-e") and index + 1 < end and bool(argv[index + 1])
+                if not takes_value:
+                    return _semanticError(f"{name} with {arg} flag cannot be statically analyzed")
+                index += 2
+            if index == end or name == "stdbuf" and index == start + 1:
+                break
+            if name == "timeout":
+                duration = argv[index]
+                if not duration:
+                    break
+                if not _DURATION.fullmatch(duration):
+                    return _semanticError(f"timeout duration '{duration}' cannot be statically analyzed")
+                index += 1
+        start = index
+    return argv[start:] if start else argv
 
 
 def checkSemantics(commands: list[SimpleCommand]) -> SemanticCheckResult:
@@ -760,35 +683,27 @@ def checkSemantics(commands: list[SimpleCommand]) -> SemanticCheckResult:
                 nextArg = a[index + 1] if index + 1 < len(a) else ""
                 if arg in dangerFlags and "[" in nextArg:
                     return _semanticError(f"'{name} {arg}' operand contains array subscript — bash evaluates $(cmd) in subscripts")
-                if len(arg) > 2 and arg[0] == "-" and arg[1] != "-" and "[" not in arg:
+                if len(arg) <= 2 or arg[0] != "-" or arg[1] == "-":
+                    continue
+                if "[" in arg:
+                    if arg[:2] in dangerFlags:
+                        return _semanticError(f"'{name} {arg[:2]}' (fused) operand contains array subscript — bash evaluates $(cmd) in subscripts")
+                elif "[" in nextArg:
                     for flag in dangerFlags:
-                        if len(flag) == 2 and flag[1] in arg and "[" in nextArg:
+                        if flag[1] in arg:
                             return _semanticError(f"'{name} {flag}' (combined in '{arg}') operand contains array subscript — bash evaluates $(cmd) in subscripts")
-                for flag in dangerFlags:
-                    if len(flag) == 2 and arg.startswith(flag) and len(arg) > 2 and "[" in arg:
-                        return _semanticError(f"'{name} {flag}' (fused) operand contains array subscript — bash evaluates $(cmd) in subscripts")
         if name == "[[":
             for index in range(2, len(a)):
                 if a[index] in ("-eq", "-ne", "-lt", "-le", "-gt", "-ge") and ("[" in a[index - 1] or (index + 1 < len(a) and "[" in a[index + 1])):
                     return _semanticError(f"'[[ ... {a[index]} ... ]]' operand contains array subscript — bash arithmetically evaluates $(cmd) in subscripts")
         if name in ("read", "unset"):
-            skip = False
-            for arg in a[1:]:
-                if skip:
-                    skip = False
-                    continue
+            operands = iter(a)
+            next(operands)
+            for arg in operands:
                 if arg.startswith("-"):
-                    if name == "read":
-                        if arg in _READ_DATA_FLAGS:
-                            skip = True
-                        elif len(arg) > 2 and arg[1] != "-":
-                            for index in range(1, len(arg)):
-                                if "-" + arg[index] in _READ_DATA_FLAGS:
-                                    if index == len(arg) - 1:
-                                        skip = True
-                                    break
-                    continue
-                if "[" in arg:
+                    if name == "read" and _READ_DATA_FLAG.fullmatch(arg):
+                        next(operands, None)
+                elif "[" in arg:
                     return _semanticError(f"'{name}' positional NAME '{arg}' contains array subscript — bash evaluates $(cmd) in subscripts")
         if name in SHELL_KEYWORDS:
             return _semanticError(f"Shell keyword '{name}' as command name — tree-sitter mis-parse")

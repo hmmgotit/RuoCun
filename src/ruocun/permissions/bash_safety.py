@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from .rules import splitBashCommands
+from .rules import Decision, splitBashCommands
 
 _DEV_NULL = re.compile(r"\s*&?\d*>>?\s*(/dev/null\b|&\d+\b)", re.ASCII)
 _READONLY = set("ls pwd cat head tail wc file stat du df tree echo printf which type whereis basename dirname realpath readlink date whoami hostname uname id env printenv uptime locale grep egrep fgrep rg ag sort uniq cut nl column comm tr tac rev fold expand cksum sha1sum sha256sum md5 md5sum diff cmp jq yq xxd od strings cd".split())
@@ -73,31 +73,39 @@ def isDangerousCommand(command: str) -> str | None:
     if re.search(r":\(\)\{:\|:&\};:", re.sub(r"\s", "", command)):
         return "fork bomb(耗尽进程)"
     for segment in splitBashCommands(command):
-        reason = _dangerSegment(segment.strip())
+        reason = _dangerSegment(segment)
         if reason:
             return reason
     return None
 
 
-def isReadOnlyShellCommand(command: str) -> bool:
+def shellSafetyDecision(command: str) -> Decision | None:
+    """区分危险、已知只读和无法判定的命令，未知时交给调用方检查模式和目标。"""
+    if isDangerousCommand(command):
+        return "ask"
     s = command.strip()
-    if not s or isDangerousCommand(s):
-        return False
+    # 原文与去掉两端空白的命令可能命中不同模式。只有二者都安全时才判断只读。
+    if not s or s != command and isDangerousCommand(s):
+        return None
     sansDevNull = _DEV_NULL.sub("", s)
     if re.search(r"<|>|`", sansDevNull) or "$(" in s or "||" in s or "&" in sansDevNull.replace("&&", ""):
-        return False
-    segments = [part.strip() for part in re.split(r";|\n|&&|\|", s) if part.strip()]
+        return None
+    segments = splitBashCommands(s)
     if not segments:
-        return False
+        return None
     for segment in segments:
-        tokens = re.split(r"\s+", segment)
+        tokens = segment.split()
         command = tokens[0].rsplit("/", 1)[-1]
         if command == "git":
             if len(tokens) < 2 or tokens[1] not in _GIT:
-                return False
+                return None
         elif command == "find":
             if _has(r"(^|\s)-(delete|exec|execdir|ok|okdir|fprint|fprintf|fls)\b", segment, sensitive=True):
-                return False
+                return None
         elif command not in _READONLY:
-            return False
-    return True
+            return None
+    return "allow"
+
+
+def isReadOnlyShellCommand(command: str) -> bool:
+    return shellSafetyDecision(command.strip()) == "allow"

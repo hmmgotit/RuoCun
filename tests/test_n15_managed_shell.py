@@ -448,3 +448,30 @@ asyncio.run(scenario())
 
 def test_real_runner_loss_stays_unknown_and_does_not_restart(tmp_path):
     _run_case(_LOSS, tmp_path)
+
+
+def test_helper_exits_between_probe_and_termination(tmp_path):
+    _run_case(_CODE[:_CODE.index("async def scenario():")] + r"""
+from unittest.mock import patch
+from ruocun.platform.windows import ipc
+
+helper = ipc._Helper(role + ["--ruocun-ipc-helper"], None, time.monotonic() + 10)
+wait = ipc.K.WaitForSingleObject
+observed = []
+
+def exit_after_probe(handle, timeout):
+    assert handle == helper._handle
+    status = wait(handle, timeout)
+    observed.append(status)
+    if len(observed) == 1:
+        assert timeout == 0 and status == 258
+        helper.process.stdin.close()
+        helper.process.wait(timeout=5)
+    return status
+
+with patch.object(ipc.K, "WaitForSingleObject", exit_after_probe):
+    helper.close(time.monotonic() + 10)
+assert observed == [258, 0]
+assert helper._finished and helper._handle is None and not helper._reader.is_alive()
+assert helper not in ipc._UNCONFIRMED_HELPERS
+""", tmp_path)

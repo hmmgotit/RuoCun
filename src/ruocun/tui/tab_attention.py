@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from typing import Literal
 
 from .brand import DISPLAY_NAME
@@ -28,10 +29,8 @@ class TabAttention:
 
     def _emit(self, value: str) -> None:
         if self._enabled:
-            try:
+            with suppress(Exception):  # 终端标签页更新失败时保留已经得到的任务结果。
                 self._write(value)
-            except Exception:
-                pass  # 终端标签页更新失败时保留已经得到的任务结果。
 
     def _title(self, value: str) -> None:
         self._emit(f"\x1b]0;{value}\x1b\\")

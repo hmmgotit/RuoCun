@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
+from typing import Any
 
 from wcwidth import grapheme_boundary_before, iter_graphemes
 
@@ -15,32 +16,37 @@ _SURROGATES = re.compile("[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]")
 
 def normalizeSurrogates(text: str) -> str:
     """把 Windows 输入和旧转录中的 UTF-16 代理对还原成 Unicode 字符。"""
+    if text.isascii():
+        return text
     return _SURROGATES.sub(lambda match: match[0].encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace"),
                            text)
+
+
+_PLACEHOLDER = re.compile(r"\[(?:粘贴#[0-9]+ \+[0-9]+行|图片#[0-9]+)\]")
 
 
 class PasteStore:
     def __init__(self) -> None:
         self._sequence = 0
-        self._parts: dict[str, Content] = {}
+        self._parts: dict[str, str | dict[str, Any]] = {}
 
     def insert(self, text: str) -> str:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         trimmed = text.rstrip("\n")
-        lines = len(trimmed.split("\n")) if trimmed else 0
-        if len(text.encode("utf-16-le", errors="surrogatepass")) // 2 <= 280 and lines <= 6:
+        lines = trimmed.count("\n") + 1 if trimmed else 0
+        if lines <= 6 and len(text) <= 280 and len(text.encode("utf-16-le", "surrogatepass")) <= 560:
             return text
+        return self._store(text, lines)
+
+    def _store(self, part: str | dict[str, Any], lines: int | None = None) -> str:
         self._sequence += 1
-        placeholder = f"[粘贴#{self._sequence} +{lines}行]"
-        self._parts[placeholder] = text
+        placeholder = f"[图片#{self._sequence}]" if lines is None else f"[粘贴#{self._sequence} +{lines}行]"
+        self._parts[placeholder] = part
         return placeholder
 
     def insert_image(self, image: ImageData) -> str:
-        self._sequence += 1
-        placeholder = f"[图片#{self._sequence}]"
-        self._parts[placeholder] = [{"type": "image_url", "image_url": {
-            "url": f"data:{image['mediaType']};base64,{image['base64']}"}}]
-        return placeholder
+        url = f"data:{image['mediaType']};base64,{image['base64']}"
+        return self._store({"type": "image_url", "image_url": {"url": url}})
 
     def restore_content(self, content: Content) -> str:
         if isinstance(content, str):
@@ -50,34 +56,32 @@ class PasteStore:
             if part.get("type") == "text":
                 result.append(str(part.get("text", "")))
             elif part.get("type") == "image_url":
-                self._sequence += 1
-                placeholder = f"[图片#{self._sequence}]"
-                self._parts[placeholder] = [deepcopy(part)]
-                result.append(placeholder)
+                result.append(self._store(deepcopy(part)))
         return "".join(result)
 
     def expand(self, text: str) -> Content:
         if not self._parts:
             return text
-        pattern = "|".join(re.escape(key) for key in self._parts if key in text)
-        if not pattern:
-            return text
+        if text.startswith("[") and (single := self._parts.get(text)) is not None:
+            return single if isinstance(single, str) else [deepcopy(single)]
+        # 按占位符一次扫描。手工输入、未登记的编号保留原文。
         parts = []
-        pending, previous, has_image = "", 0, False
-        for match in re.finditer(pattern, text):
+        pending, previous = "", 0
+        for match in _PLACEHOLDER.finditer(text):
+            value = self._parts.get(match[0])
+            if value is None:
+                continue
             pending += text[previous:match.start()]
-            value = self._parts[match[0]]
             if isinstance(value, str):
                 pending += value
             else:
-                has_image = True
                 if pending:
                     parts.append({"type": "text", "text": pending})
                     pending = ""
-                parts.extend(deepcopy(value))
+                parts.append(deepcopy(value))
             previous = match.end()
         pending += text[previous:]
-        if not has_image:
+        if not parts:
             return pending
         if pending:
             parts.append({"type": "text", "text": pending})

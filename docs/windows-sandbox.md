@@ -47,7 +47,9 @@ Windows、Linux 和 macOS 的原生前台 Bash 可通过 `stdoutFile` 把标准�
 
 ## 需要本地测试服务时
 
-Windows 原生的 cmd、PowerShell 和 Windows 程序使用 MXC。当前支持的 MXC 策略会阻止同一进程树的 TCP 连接。显式请求私有回环时，若存会在启动前返回能力限制。[微软问题记录](https://github.com/microsoft/mxc/issues/1261)
+Windows 原生的 cmd、PowerShell 和 Windows 程序使用 MXC。不同系统上，单靠默认的出站拒绝仍可能允许容器内自连。若存为 IPv4 和 IPv6 添加显式拒绝规则，默认禁止同一容器内的程序通过 TCP 回连自己。显式请求私有回环时，若存会在启动前返回能力限制。[微软维护者对容器内回环的说明](https://github.com/microsoft/mxc/issues/1261)和[固定版本的网络规则](https://github.com/microsoft/mxc/blob/v1.1.0/docs/backends/process-container/networking.md)解释了两者的区别。
+
+即使程序不访问外网，Windows 版 Python 也可能在创建 `socket.socketpair()` 或 `asyncio` 事件循环时等待本机连接，直到命令超时。若存会保留沙箱限制。需要这类连接的 Linux 兼容测试可以使用下文的 WSL2 私有回环。
 
 Linux 兼容的测试可以在 Windows 上通过 Bash 的 `shell="linux"` 运行。开启沙箱后，若存以已注册的默认 WSL2 发行版启动 Bubblewrap，为每次调用建立单独的网络命名空间。项目挂载为 `/workspace`，该次批准的额外 Windows 目录按顺序挂载为 `/grants/1`、`/grants/2` 等。需要 TCP 的测试显式传入 `"privateLoopback": true`，并在同一条命令中启动服务和客户端。它们可通过 `127.0.0.1` 通信，宿主和其他调用的监听端口保持隔离。
 

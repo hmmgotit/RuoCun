@@ -3,25 +3,18 @@
 from __future__ import annotations
 
 import os
-from typing import Any
 
-from .file_recovery import PreparedFileWrite, runRecoverableFileWrite
-from .paths import approvedPath, checkReadBaseline
-from .schema import objectSchema
-from .types import Tool, ToolContext, ToolRejected
-
-
-async def _write(args: dict[str, Any], ctx: ToolContext) -> str:
-    absolute = await approvedPath(ctx, args["path"], write=True)
-    result = await runRecoverableFileWrite(absolute, ctx, lambda: _prepare_write(absolute, args, ctx), track_write=True)
-    if ctx.onFileWritten is not None:
-        ctx.onFileWritten(absolute)
-    if ctx.onFileAccessed is not None:
-        ctx.onFileAccessed(absolute)
-    return result
+from .file_recovery import PreparedFileWrite, runPreparedFileWrite
+from .paths import checkReadBaseline
+from .schema import parameter
+from .types import ToolArgs, ToolContext, ToolRejected, builtinTool
 
 
-def _prepare_write(absolute: str, args: dict[str, Any], ctx: ToolContext) -> PreparedFileWrite:
+async def _write(args: ToolArgs, ctx: ToolContext) -> str:
+    return await runPreparedFileWrite(args, ctx, _prepare_write, track_write=True)
+
+
+def _prepare_write(absolute: str, args: ToolArgs, ctx: ToolContext) -> PreparedFileWrite:
     exists = os.path.exists(absolute)
     if exists:
         if absolute not in ctx.readFiles:
@@ -33,24 +26,20 @@ def _prepare_write(absolute: str, args: dict[str, Any], ctx: ToolContext) -> Pre
                 "请先运行与该文件有关的检查，再根据反馈决定是否整篇覆盖。已经定位到局部问题时可直接用 Edit。"
             )
         checkReadBaseline(absolute, args["path"], ctx)
-    count = len(args["content"].split("\n"))
+    count = args["content"].count("\n") + 1
     result = f"Wrote {args['path']} ({count} lines)" if ctx.lang == "en" else f"已写入 {args['path']}({count} 行)"
     return PreparedFileWrite(args["content"], result, expect_missing=not exists)
 
 
-writeFileTool = Tool(
-    name="Write",
-    description=(
-        "创建文件或替换整个文件，content 应是写完后要保留的完整内容。覆盖已有文件前先用 Read 查看。局部改动用 "
-        "Edit；新文件放在工作区允许的路径。写入后检查文件内容和变更范围。"
-    ),
-    descriptionEn=(
-        "Create a file or replace its entire contents. Supply the complete desired file in "
-        "content and read an existing file first. Use Edit for local changes. Keep the path "
-        "within the workspace and verify the resulting contents and diff."
-    ),
-    schema=objectSchema({
-        "path": {"type": "string", "description": "相对工作区根目录的文件路径"},
-        "content": {"type": "string", "description": "文件的完整内容"},
-    }, ["path", "content"]), capability="write", handler=_write,
+writeFileTool = builtinTool(
+    "Write", "write", _write,
+    "创建文件或替换整个文件，content 应是写完后要保留的完整内容。覆盖已有文件前先用 Read 查看。局部改动用 "
+    "Edit；新文件放在工作区允许的路径。写入后检查文件内容和变更范围。",
+    "Create a file or replace its entire contents. Supply the complete desired file in "
+    "content and read an existing file first. Use Edit for local changes. Keep the path "
+    "within the workspace and verify the resulting contents and diff.",
+    {
+        "path": parameter("string", "相对工作区根目录的文件路径"),
+        "content": parameter("string", "文件的完整内容"),
+    }, required=["path", "content"],
 )

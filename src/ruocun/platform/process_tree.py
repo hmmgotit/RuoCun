@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal
 
@@ -30,8 +31,20 @@ OutputCallback = Callable[[Literal["stdout", "stderr"], str], None]
 ChunkCallback = Callable[[int, bytes], None]
 
 
+_PSEC_DENIED = (b'{"error":{"code":"backend_error","message":"failed to create the process security environment: '
+                b'CreateProcessSecurityEnvironment failed (HRESULT = 0x80070005)"}}')
+MXC_PSEC_HINT = (
+    "MXC 报告 Windows 拒绝创建进程隔离环境（CreateProcessSecurityEnvironment，0x80070005）。"
+    "请先核对任务现场，勿重复执行。可在普通 Windows 终端运行 ruocun --sandbox-check 检查宿主。"
+)
+
+
 class ShellLaunchUnconfirmed(RuntimeError):
-    """沙箱没有确认原始命令进程已创建。"""
+    """沙箱没有确认原始命令进程已创建。诊断不构成可重放凭证。"""
+
+    def __init__(self, message: str = "", *, mxc_psec_denied: bool = False) -> None:
+        self.mxc_psec_denied = mxc_psec_denied
+        super().__init__(message + MXC_PSEC_HINT if mxc_psec_denied else message)
 
 
 class ShellLaunchRejected(RuntimeError):
@@ -94,6 +107,56 @@ def _write_process_input(stream: BinaryIO, payload: bytes, errors: list[BaseExce
         errors.append(error)
 
 
+class _PipeCapture:
+    """共用 stdout/stderr 的限额与错误传播；各平台仍单独负责进程树回收。"""
+
+    def __init__(self, cap: int, capture: bool, per_stream: bool, on_chunk: ChunkCallback | None,
+                 stdout_filter: Callable[[bytes], bytes] | None) -> None:
+        self.output = [bytearray(), bytearray()]
+        self.errors: list[BaseException] = []
+        self.capped = threading.Event()
+        self.lock = threading.Lock()
+        self.cap, self.capture, self.per_stream = cap, capture, per_stream
+        self.on_chunk, self.stdout_filter = on_chunk, stdout_filter
+
+    def drain(self, source: BinaryIO | int, index: int) -> None:
+        try:
+            # Windows 的管道由读线程接管；POSIX 复用 Popen 的流并按原方式无缓冲读取。
+            with os.fdopen(source, "rb", buffering=0) if isinstance(source, int) else source as stream:
+                read = stream.read if isinstance(source, int) else partial(os.read, stream.fileno())
+                while chunk := read(65536):
+                    if index == 0 and self.stdout_filter is not None:
+                        chunk = self.stdout_filter(chunk)
+                        if not chunk:
+                            continue
+                    if self.capture:
+                        with self.lock:
+                            used = len(self.output[index])
+                            if not self.per_stream:
+                                used += len(self.output[1 - index])
+                            remaining = self.cap - used
+                            if len(chunk) > remaining:
+                                chunk = chunk[:remaining]
+                                self.capped.set()
+                            self.output[index].extend(chunk)
+                    if chunk and self.on_chunk is not None:
+                        self.on_chunk(index, chunk)
+        except BaseException as error:
+            self.errors.append(error)
+
+    def finish(self, readers: list[threading.Thread], code: int, aborted: bool) -> tuple[bytes, bytes, int, bool, bool]:
+        for reader in readers:
+            reader.join(10)
+            if reader.is_alive():
+                raise RuntimeError("Shell输出管道退出未确认。")
+        for error in self.errors:
+            if isinstance(error, ShellLaunchUnconfirmed):
+                raise error
+        if self.errors:
+            raise RuntimeError("无法读取Shell输出。") from self.errors[0]
+        return bytes(self.output[0]), bytes(self.output[1]), code, aborted, self.capped.is_set()
+
+
 def _run_posix(
     argv: list[str], cwd: str, env: dict[str, str], signal: threading.Event,
     onChunk: ChunkCallback | None = None, *, captureOutput: bool = True,
@@ -118,10 +181,7 @@ def _run_posix(
     # 以独立进程组启动，后续可一次终止 Shell 和同组子进程。
     signals = importlib.import_module("signal")
     killpg = getattr(os, "killpg")
-    output = [bytearray(), bytearray()]
-    lock = threading.Lock()
-    capped = threading.Event()
-    read_errors: list[BaseException] = []
+    capture = _PipeCapture(cap, captureOutput, perStreamLimit, onChunk, stdoutFilter)
 
     def stop_group() -> None:
         try:
@@ -129,33 +189,11 @@ def _run_posix(
         except ProcessLookupError:
             pass
 
-    def drain(index: int) -> None:
-        stream = process.stdout if index == 0 else process.stderr
-        assert stream is not None
-        try:
-            with stream:
-                while chunk := os.read(stream.fileno(), 65536):
-                    if index == 0 and stdoutFilter is not None:
-                        chunk = stdoutFilter(chunk)
-                        if not chunk:
-                            continue
-                    with lock:
-                        used = len(output[index]) if perStreamLimit else len(output[0]) + len(output[1])
-                        remaining = cap - used if captureOutput else len(chunk)
-                        if captureOutput:
-                            output[index].extend(chunk[:remaining])
-                        if len(chunk) > remaining:
-                            capped.set()
-                    if onChunk is not None and chunk[:remaining]:
-                        onChunk(index, chunk[:remaining])
-        except BaseException as error:
-            read_errors.append(error)
-
-    readers = [threading.Thread(target=drain, args=(index,), daemon=True) for index in range(2)
-               if index != 0 or stdoutStream is None]
+    readers = [threading.Thread(target=capture.drain, args=(stream, index), daemon=True)
+               for index, stream in enumerate((process.stdout, process.stderr)) if stream is not None]
     if stdinData is not None:
         assert process.stdin is not None
-        readers.append(threading.Thread(target=_write_process_input, args=(process.stdin, stdinData, read_errors), daemon=True))
+        readers.append(threading.Thread(target=_write_process_input, args=(process.stdin, stdinData, capture.errors), daemon=True))
     aborted = False
     try:
         if onStarted is not None:
@@ -163,7 +201,7 @@ def _run_posix(
         for reader in readers:
             reader.start()
         while not (darwin_group.leader_exited(process.pid) if darwin_group else process.poll() is not None):
-            if signal.is_set() or capped.is_set() or read_errors:
+            if signal.is_set() or capture.capped.is_set() or capture.errors:
                 aborted = signal.is_set()
                 break
             time.sleep(.02)
@@ -177,13 +215,7 @@ def _run_posix(
         else:
             stop_group()
         code = process.wait()
-    for reader in readers:
-        reader.join(10)
-        if reader.is_alive():
-            raise RuntimeError("Shell输出管道退出未确认。")
-    if read_errors:
-        raise RuntimeError("无法读取Shell输出。") from read_errors[0]
-    return bytes(output[0]), bytes(output[1]), code, aborted, capped.is_set()
+    return capture.finish(readers, code, aborted)
 
 
 def run_foreground_argv(
@@ -354,15 +386,31 @@ def run_foreground_plan(plan: "ShellExecutionPlan", signal: threading.Event, *, 
                 raise ShellLaunchRejected("标准输出路径、目录身份或原生后端不可用，命令未执行。") from error
         elif plan.stdoutFile is not None and not execution_signal.is_set():
             raise ShellLaunchRejected("当前执行后端不支持可信的标准输出文件，命令未执行。")
+        raw_output = onRawOutput
+        startup_error = bytearray()
+        if os.name == "nt" and markers is not None and not captureOutput:
+            # 受管命令按块落盘。只在启动帧前暂存一条固定长度的诊断，不复制完整日志。
+            def observe(index: int, data: bytes) -> None:
+                if index == 1 and not confirmed and len(startup_error) < 256:
+                    startup_error.extend(data[:256 - len(startup_error)])
+                if onRawOutput is not None:
+                    onRawOutput(index, data)
+
+            raw_output = observe
         result = run_foreground_argv(
             argv, plan.cwd, execution_signal, environ=dict(plan.environment), commandLine=plan.commandLine,
-            codec=plan.codec, onOutput=onOutput, decodeClixml=decode_clixml, onRawOutput=onRawOutput,
+            codec=plan.codec, onOutput=onOutput, decodeClixml=decode_clixml, onRawOutput=raw_output,
             captureOutput=captureOutput, onLogOutput=onLogOutput, stdoutFilter=accept_start if markers is not None else None,
             onStarted=onStarted if markers is None else None, stdoutStream=stdout_stream,
         )
         if not result.aborted and not execution_signal.is_set():
             if markers is not None and not (confirmed or rejected or blocked):
-                raise ShellLaunchUnconfirmed(f"{backend_name} 执行器退出（exit={result.code}），原命令启动未确认。")
+                # stderr 只为用户提供诊断，永远不能作为启动拒绝或允许重放的证据。
+                error_bytes = result.stderrRaw if captureOutput else startup_error
+                psec = (os.name == "nt" and not received and result.code != 0
+                        and len(error_bytes) < 256 and error_bytes.strip() == _PSEC_DENIED)
+                raise ShellLaunchUnconfirmed(
+                    f"{backend_name} 执行器退出（exit={result.code}），原命令启动未确认。", mxc_psec_denied=psec)
             if sys.platform in {"linux", "darwin"} and blocked and posix_parent is not None and result.code == 1:
                 try:
                     if policyBlocked(plan, posix_parent):

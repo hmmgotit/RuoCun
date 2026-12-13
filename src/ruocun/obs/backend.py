@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import threading
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from contextvars import ContextVar
 from typing import Any, Literal, Protocol, TypedDict
 
@@ -40,6 +40,7 @@ _scope: ContextVar[dict[str, Any]] = ContextVar("ruocun_obs_scope", default={})
 _redact: Callable[[str], str] | None = None
 _requested = False
 _endpoint: str | None = None
+_ignore_observer_error = suppress(Exception)
 _flush_lock = threading.Lock()
 _flushing: set[tuple[int, str]] = set()
 
@@ -125,29 +126,23 @@ class _SafeSpan:
         self.raw = raw
 
     def setAttributes(self, attrs: Mapping[str, Any]) -> None:
-        try:
+        with _ignore_observer_error:
             if self.raw:
                 self.raw.setAttributes(safeValue(attrs))
-        except Exception:
-            pass
 
     def end(self) -> None:
-        try:
+        with _ignore_observer_error:
             if self.raw:
                 self.raw.end()
-        except Exception:
-            pass
 
 
 def startSpan(name: str, *, spanType: SpanType = "DEFAULT", input: Any = None,
               metadata: Mapping[str, Any] | None = None) -> _SafeSpan:
     raw = None
-    try:
+    with _ignore_observer_error:
         if _backend:
             raw = _backend.startSpan(safeValue({"name": name, "spanType": spanType, "input": input,
                 "sessionId": getObsSession(), "metadata": {**getObsMeta(), **(metadata or {})}}))
-    except Exception:
-        pass
     return _SafeSpan(raw)
 
 
@@ -155,6 +150,9 @@ def startSpan(name: str, *, spanType: SpanType = "DEFAULT", input: Any = None,
 def spanScope(name: str, *, spanType: SpanType = "DEFAULT", input: Any = None,
               metadata: Mapping[str, Any] | None = None) -> Iterator[_SafeSpan]:
     backend = _backend
+    if backend is None:
+        yield _SafeSpan(None)
+        return
     span = startSpan(name, spanType=spanType, input=input, metadata=metadata)
     activation = None
     try:
@@ -168,10 +166,8 @@ def spanScope(name: str, *, spanType: SpanType = "DEFAULT", input: Any = None,
         yield span
     finally:
         if activation is not None:
-            try:
+            with _ignore_observer_error:
                 activation.__exit__(None, None, None)
-            except Exception:
-                pass
         span.end()
 
 
@@ -206,9 +202,10 @@ async def _bounded(callback: Callable[[], Any], key: tuple[int, str], timeoutMs:
 
     # 观测线程采用守护方式，避免退出时被卡住的观察器阻塞 asyncio.run 清理。
     threading.Thread(target=flush, name="ruocun-obs-flush", daemon=True).start()
-    deadline = asyncio.get_running_loop().time() + max(0, timeoutMs) / 1000
-    while not done.is_set() and asyncio.get_running_loop().time() < deadline:
-        await asyncio.sleep(min(0.01, max(0, deadline - asyncio.get_running_loop().time())))
+    now = asyncio.get_running_loop().time
+    deadline = now() + max(0, timeoutMs) / 1000
+    while not done.is_set() and (remaining := deadline - now()) > 0:
+        await asyncio.sleep(min(0.01, remaining))
 
 
 async def flushObs(timeoutMs: int = 2000) -> None:

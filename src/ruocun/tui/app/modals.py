@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
+from itertools import chain
 
 from prompt_toolkit.buffer import Buffer
 
@@ -11,7 +12,7 @@ from ...approval.types import ApprovalRequest
 from ...i18n.i18n import t
 from ...skills.control import SkillControls
 from ..onboarding.select import Select, SelectItem
-from .app import clean_text, wrap_panel_text
+from .app import clean_text, scroll_offset, wrap_panel_text
 
 
 def _normalized(value: str) -> str:
@@ -29,17 +30,18 @@ class Modal:
         self.option_count = len(items)
         self.fill_index = self.done_index = self.discuss_index = -1
         self.controls: SkillControls | None = None
-        self._skill_rows: list[dict[str, object]] = []
+        self._skill_targets: list[tuple[str, bool]] = []
         self.show_bundled = self.changed = False
 
     @classmethod
     def choice(cls, question: str, options: Sequence[str], multi: bool) -> Modal:
-        reserved = {_normalized(value) for value in [t("ui.choice.fill"), t("ui.choice.discuss"), t("ui.choice.done"),
+        fill, discuss, done = t("ui.choice.fill"), t("ui.choice.discuss"), t("ui.choice.done")
+        reserved = {_normalized(fill), _normalized(discuss), _normalized(done),
                     "其他", "其它", "以上都不是", "以上都不对", "都不是", "自定义", "自己输入", "手动输入",
-                    "other", "none of the above", "none of these", "something else", "custom"]}
+                    "other", "none of the above", "none of these", "something else", "custom"}
         cleaned = [value for value in options if _normalized(value) not in reserved]
-        labels = [*cleaned, *([t("ui.choice.done")] if multi else []), t("ui.choice.fill"), t("ui.choice.discuss")]
-        modal = cls(question, [{"label": label, "value": label} for label in labels])
+        extras = (done, fill, discuss) if multi else (fill, discuss)
+        modal = cls(question, [{"label": label, "value": label} for label in chain(cleaned, extras)])
         modal.kind, modal.multi, modal.option_count = "choice", multi, len(cleaned)
         modal.done_index = len(cleaned) if multi else -1
         modal.fill_index = len(cleaned) + int(multi)
@@ -68,7 +70,7 @@ class Modal:
         assert self.controls is not None
         all_rows = self.controls.listSkills()
         visible = all_rows if self.show_bundled else [row for row in all_rows if not row["source"].startswith("内置")]
-        self._skill_rows = [dict(row) for row in visible]
+        self._skill_targets = [(row["name"], row["on"]) for row in visible]
         self.selection.items = [{"label": f"{'● on ' if row['on'] else '○ off'} {row['name']} · {row['source']} · {row['detail'][:40]}",
                                  "value": row["name"]} for row in visible]
         self.selection.index = min(self.selection.index, max(0, len(visible) - 1))
@@ -83,77 +85,58 @@ class Modal:
             if self.typing:
                 answer.reset()
             return True
+        index = self.selection.index
+        editing = self.typing
+        shortcut = not editing and len(text) == 1 and text in "123456789"
         if self.kind == "skills":
             assert self.controls is not None
             if text == "t":
                 self.show_bundled = not self.show_bundled
                 self.selection.index = 0
-                self.refresh_skills()
-            elif text in {"a", "A", "b", "B", "i", "I"}:
-                self.controls.batchSkills({"a": "all", "b": "bundled", "i": "installed"}[text.lower()], text.islower())
+            elif scope := {"a": "all", "b": "bundled", "i": "installed"}.get(text.lower()):
+                self.controls.batchSkills(scope, text.islower())
                 self.changed = True
-                if text.lower() == "b":
-                    self.show_bundled = True
-                self.refresh_skills()
-            elif key == "enter" or text in "123456789" and len(text) == 1:
-                index = int(text) - 1 if text.isdecimal() else self.selection.index
-                if 0 <= index < len(self.selection.items):
-                    row = self._skill_rows[index]
-                    self.controls.setSkillEnabled(str(row["name"]), not row["on"])
-                    self.changed = True
-                    self.refresh_skills()
-            return True
-        if self.typing:
-            if key == "enter":
-                custom = answer.text.strip()
-                picked = [self.selection.items[index]["value"] for index in sorted(self.checked)]
-                if self.multi:
-                    self._finish(", ".join([*picked, *([custom] if custom else [])]) or t("ui.choice.noneSelected"))
-                else:
-                    self._finish(custom or t("ui.choice.empty"))
+                self.show_bundled = self.show_bundled or scope == "bundled"
+            elif key == "enter" or shortcut:
+                index = int(text) - 1 if text.isdecimal() else index
+                if not 0 <= index < len(self.selection.items):
+                    return True
+                name, enabled = self._skill_targets[index]
+                self.controls.setSkillEnabled(str(name), not enabled)
+                self.changed = True
+            else:
                 return True
-            return False
-        if len(text) == 1 and text in "123456789":
+            self.refresh_skills()
+            return True
+        if shortcut:
             index = int(text) - 1
-            if index < len(self.selection.items):
-                self.selection.index = index
-                if self.kind == "select":
-                    self._finish(self.selection.value)
-                elif index < self.option_count:
-                    if self.multi:
-                        self._toggle(index)
-                    else:
-                        self._finish(self.selection.value)
-                elif self.typing:
-                    answer.reset()
-                elif not self.multi and index == self.discuss_index:
-                    self._finish(t("ui.choice.discussValue"))
-            return True
-        if self.kind == "select":
-            if key == "enter":
-                self._finish(self.selection.value)
-            return True
-        index = self.selection.index
-        if key == "enter":
-            if index == self.discuss_index:
-                self._finish(t("ui.choice.discussValue"))
-            elif index == self.done_index:
-                if not self.checked:
-                    self.warn = True
-                else:
-                    self._finish(", ".join(self.selection.items[value]["value"] for value in sorted(self.checked)))
-            elif index < self.option_count:
-                if self.multi:
-                    self._toggle(index)
-                else:
-                    self._finish(self.selection.value)
-        elif text == " " and self.multi and index < self.option_count:
-            self._toggle(index)
+            if index >= len(self.selection.items):
+                return True
+            self.selection.index = index
+        elif key != "enter" and not (text == " " and self.multi and index < self.option_count):
+            return not editing  # 自填时把普通按键交给输入框。
+        if self.kind == "select" or (index < self.option_count and not self.multi):
+            self._finish(self.selection.value)
+        elif index < self.option_count:
+            self.warn = False
+            self.checked.symmetric_difference_update((index,))
+        elif index == self.fill_index and not editing:
+            answer.reset()
+        elif shortcut and self.multi:
+            return True  # 数字只定位到“完成”或“讨论”，仍须回车确认。
+        elif index == self.discuss_index:
+            self._finish(t("ui.choice.discussValue"))
+        elif not self.multi:
+            self._finish(answer.text.strip() or t("ui.choice.empty"))
+        elif index == self.done_index and not self.checked:
+            self.warn = True
+        else:
+            picked = [self.selection.items[i]["value"] for i in sorted(self.checked)]
+            if editing and (custom := answer.text.strip()):
+                picked.append(custom)
+            result = ", ".join(picked)
+            self._finish(result if result or not editing else t("ui.choice.noneSelected"))
         return True
-
-    def _toggle(self, index: int) -> None:
-        self.warn = False
-        self.checked.symmetric_difference_update({index})
 
     def render(self, answer: str, rows: int, columns: int = 80) -> str:
         labels = self.selection.items
@@ -161,8 +144,7 @@ class Modal:
         normal = self.option_count if self.kind == "choice" else count
         extras = count - normal
         window = max(5, min(normal, rows - 15 - extras))
-        anchor = min(index, max(0, normal - 1))
-        start = max(0, min(anchor - window // 2, max(0, normal - window)))
+        start = max(0, min(index - window // 2, normal - window))
         lines = [self.title] if self.title else []
         if self.kind == "skills":
             assert self.controls is not None
@@ -172,10 +154,9 @@ class Modal:
                        t("ui.skill.showAll" if self.show_bundled else "ui.skill.showThird"))]
         if start:
             lines.append(t("ui.resume.more", start))
-        shown = [*range(start, min(normal, start + window)), *range(normal, count)]
         if self.kind == "skills" and not labels:
             lines.append(t("ui.skill.empty", "" if self.show_bundled else t("ui.skill.thirdWord")))
-        for item_index in shown:
+        for item_index in chain(range(start, min(normal, start + window)), range(normal, count)):
             label = clean_text(labels[item_index]["label"])
             if self.kind == "choice":
                 label = re.sub(r"^\s*(?:[A-Za-z]|\d+)[.)、]\s*", "", label)
@@ -215,8 +196,7 @@ class ApprovalModal(Modal):
         elif text == "a" and not self._once_only and not self.request.get("dangerous"):
             self._finish("always")
         else:
-            move = {"up": -1, "down": 1, "pageup": -self._page, "pagedown": self._page}.get(key, 0)
-            self._offset = max(0, min(self._offset + move, len(self._lines) - self._page))
+            self._offset = scroll_offset(key, self._offset, self._page, len(self._lines) - self._page)
         return True
 
     def render(self, answer: str, rows: int, columns: int = 80) -> str:
@@ -257,17 +237,14 @@ class SecretValidationModal(Modal):
     def handle(self, key: str, text: str, answer: Buffer) -> bool:
         if self.busy or key == "escape":
             return True
-        if key in {"ctrl-c", "ctrl-d"}:
+        if key == "enter" and answer.text:
+            self.busy = True
+            self.submit(answer.text)
+        elif key in {"ctrl-c", "ctrl-d", "enter"}:
             self._finish(None)
-            return True
-        if key == "enter":
-            if answer.text:
-                self.busy = True
-                self.submit(answer.text)
-            else:
-                self._finish(None)
-            return True
-        return False
+        else:
+            return False
+        return True
 
     def render(self, answer: str, rows: int, columns: int = 80) -> str:
         return self.title + ("\n" + self.validating if self.busy else "")

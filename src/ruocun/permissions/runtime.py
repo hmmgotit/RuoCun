@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import sys
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, cast
+from typing import Literal
 
 from ..approval.stdin_prompt import makeApprovalPrompt
 from ..approval.store import appendAlwaysApproved, loadAlwaysApproved
@@ -33,6 +33,7 @@ from ..approval.types import (
 )
 from ..config.compat import Compatibility, CompatibilitySource, auto_approve
 from ..config.trust import hasProjectConfig, shouldTrustProject
+from ..json_codec import readJson, textJson
 from ..platform.sandbox_policy import (
     SandboxPolicy,
     createSandboxPolicy,
@@ -47,6 +48,7 @@ from ..tools.test_action import test_command_args, test_directory
 from ..tools.tool_batch import BatchCall
 from ..tools.types import Tool, ToolRejected
 from .audit import auditDecision
+from .bash_safety import isDangerousCommand
 from .engine import (
     decide,
     directlyRequestedSearch,
@@ -64,18 +66,19 @@ from .project_review import settings as reviewedSettings
 from .rules import (
     CallIdentity,
     Decision,
-    ParsedRule,
     evaluate,
+    matchesBashCommands,
+    matchesValue,
     parseRule,
     recognizesGitPush,
     ruleMatches,
 )
+from .sanitize import underRoots
 from .secrets import redactSecrets
 from .settings import (
     PermissionMode,
     PermissionsConfig,
     RuleKind,
-    _rejectConstant,
     appendRule,
     emptyPermissions,
     enterpriseSettingsPath,
@@ -89,6 +92,10 @@ from .task_scope import canonical as _canonical
 
 _GIT_PUSH: CallIdentity = {"ccTool": "Action", "value": "git.push"}
 _KINDS: tuple[RuleKind, ...] = ("allow", "ask", "deny")
+_MODE_ARGS: dict[str, PermissionMode] = {
+    "auto": "auto", "default": "default", "plan": "plan", "bypassPermissions": "bypassPermissions",
+    "yolo": "bypassPermissions", "bypass": "bypassPermissions", "全权放行": "bypassPermissions",
+}
 
 
 @dataclass
@@ -104,23 +111,14 @@ class _Tier:
         return self.kind in {"project", "local"} or self.source is not None and self.source.scope == "project"
 
 
-@dataclass
+@dataclass(slots=True)
 class _CallGrants:
     task: TaskScope
-    read: set[str] = field(default_factory=set)
-    write: set[str] = field(default_factory=set)
+    files: set[str] = field(default_factory=set)
 
 
 def _under(path: str | Path, roots: Sequence[Path], *, includeRoot: bool = True) -> bool:
-    absolute = _canonical(path)
-    for root in roots:
-        canonical = _canonical(root)
-        try:
-            if os.path.commonpath([absolute, canonical]) == canonical and (includeRoot or absolute != canonical):
-                return True
-        except ValueError:
-            continue
-    return False
+    return bool(roots) and underRoots(_canonical(path), roots, _canonical, includeRoot=includeRoot)
 
 
 def _approval_file(project: Path, user_root: Path) -> Path:
@@ -129,23 +127,22 @@ def _approval_file(project: Path, user_root: Path) -> Path:
 
 
 def isMutatingCommand(text: str) -> bool:
-    parts = text.strip().split()
+    parts = text.split()
     if not parts:
         return False
-    if parts[0] in ("/plan", "/bypass", "/yolo"):
-        return True
-    if parts[0] == "/mode":
-        return len(parts) > 1 and parts[1] in ("auto", "default", "plan", "yolo", "bypass", "bypassPermissions", "全权放行")
-    if parts[0] == "/permissions" and len(parts) == 3 and parts[1] == "approve":
-        return True
-    return (parts[0] == "/permissions" and len(parts) > 3
-            and parts[1] in ("add", "remove") and parts[2] in ("allow", "ask", "deny"))
+    name = parts[0]
+    if name == "/mode":
+        return len(parts) > 1 and parts[1] in _MODE_ARGS
+    if name == "/permissions":
+        return (len(parts) == 3 and parts[1] == "approve"
+                or len(parts) > 3 and parts[1] in ("add", "remove") and parts[2] in _KINDS)
+    return name in ("/plan", "/bypass", "/yolo")
 
 
 def _describe(tool: str, raw: str) -> str:
     # 把关键参数提炼成中文摘要，供终端审批展示。
     try:
-        args = json.loads(raw, parse_constant=_rejectConstant)
+        args = readJson(raw)
     except ValueError:
         return tool + " " + raw.encode("utf-16-le", errors="surrogatepass")[:400].decode("utf-16-le", errors="surrogatepass")
     args = args if isinstance(args, dict) else {}
@@ -210,7 +207,6 @@ class PermissionRuntime:
         self._auditDirectory: Path | None = None
         self._auditEnv: Mapping[str, str] = {}
         self._redact: Callable[[str], str] = redactSecrets
-        self._shellPlans: ContextVar[Mapping[tuple[str, str, str], ShellExecutionPlan]] = ContextVar("shell_plans", default=MappingProxyType({}))
         self._approvedShellPlans: ContextVar[Mapping[tuple[str, str, str], ShellExecutionPlan]] = ContextVar("approved_shell_plans", default=MappingProxyType({}))
         self.gate = PermissionGate(self.getMode, self.getRules, prompt, self._remember, self._sessionAllow.append,
                                    canClassify=self._canClassify, interactive=self._interactive)
@@ -234,7 +230,7 @@ class PermissionRuntime:
     @staticmethod
     def _dangerousShell(plan: ShellExecutionPlan) -> bool:
         for command in plan.analysis.commands:
-            if isDangerousCall("Bash", json.dumps({"command": command})):
+            if isDangerousCommand(command) is not None:
                 return True
             words = command.strip().split(maxsplit=1)
             name = Path(words[0]).stem.casefold() if words else ""
@@ -246,25 +242,11 @@ class PermissionRuntime:
 
     def _shellDecision(self, plan: ShellExecutionPlan) -> Decision:
         rules, mode = self.getRules(), self.getMode()
-        bound = rememberRule("Bash", json.dumps({"command": plan.command}), self._shellScope(plan))
-        if bound in rules["deny"]:
-            return "deny"
-        identities: list[CallIdentity] = [{"ccTool": "Bash", "value": command} for command in plan.analysis.commands]
-        identities.append({"ccTool": "Bash", "value": plan.command})
-        denyIdentities = identities
-        denyRules = rules["deny"]
-        if plan.dialect == "cmd":
-            # Windows 命令和 cmdlet 名称不区分大小写，统一比较后拒绝规则也能命中大小写变体。
-            denyIdentities = [{"ccTool": "Bash", "value": identity["value"].casefold()} for identity in identities]
-            folded: list[str] = []
-            for rule in denyRules:
-                parsed = parseRule(rule)
-                if parsed.get("tool") == "Bash" and "specifier" in parsed:
-                    folded.append("Bash(" + parsed["specifier"].casefold() + ")")
-                else:
-                    folded.append(rule)
-            denyRules = folded
-        if any(ruleMatches(parseRule(rule), identity) for rule in denyRules for identity in denyIdentities):
+        raw = json.dumps({"command": plan.command})
+        bound = rememberRule("Bash", raw, self._shellScope(plan))
+        commands = (*plan.analysis.commands, plan.command)
+        # Windows 命令和 cmdlet 名称不区分大小写，统一比较后拒绝规则也能命中大小写变体。
+        if bound in rules["deny"] or matchesBashCommands(rules["deny"], commands, fold=plan.dialect == "cmd"):
             return "deny"
         if mode == "plan":
             return "deny"
@@ -272,19 +254,19 @@ class PermissionRuntime:
             return "allow"
         if not plan.analysis.known or self._dangerousShell(plan):
             return "ask"
-        if bound in rules["ask"] or any(ruleMatches(parseRule(rule), identity) for rule in rules["ask"] for identity in identities):
+        if bound in rules["ask"] or matchesBashCommands(rules["ask"], commands):
             return "ask"
         if bound in rules["allow"]:
             return "allow"
         if evaluate(rules, _GIT_PUSH) == "allow" and self._plainGitPush(plan):
             return "allow"
         # 只有识别了实际命令语法，才使用整条命令的允许规则。
-        if any(ruleMatches(parseRule(rule), {"ccTool": "Bash", "value": plan.command}) for rule in rules["allow"]):
+        if matchesBashCommands(rules["allow"], (plan.command,)):
             return "allow"
         if mode == "auto":
             read_names = {"echo", "dir", "type", "cd", "chdir", "ver", "vol"} if plan.dialect == "cmd" else {"echo", "pwd"}
             if (not plan.analysis.wrappers and all(command.split(maxsplit=1)[0].casefold() in read_names
-                    for command in plan.analysis.commands) and not isSensitiveCall("Bash", json.dumps({"command": plan.command}))):
+                    for command in plan.analysis.commands) and not isSensitiveCall("Bash", raw)):
                 return "allow"
             if _under(plan.cwd, [self.cwd]) and plan.isLocalProjectCheck():
                 return "allow"
@@ -407,7 +389,7 @@ class PermissionRuntime:
         rules = self.getRules()
         if requiresCredentialApproval(tool, raw, self.cwd) or matching(rules["deny"]) or matching(rules["ask"]):
             return None
-        return FileEffect.for_tool(tool, json.dumps({"path": str(canonical)}), self.cwd)
+        return FileEffect(_canonical(canonical), tool == "Edit")
 
     def shellTask(self) -> ShellTaskLifetime:
         return self._task.shell_lifetime
@@ -462,13 +444,14 @@ class PermissionRuntime:
                     and self._shellDecision(plan) != "deny")
 
     def _controlFile(self, path: str) -> bool:
-        if any(Path(path).is_relative_to(bound) or bound.is_relative_to(path)
+        target = Path(path)
+        if any(target.is_relative_to(bound) or bound.is_relative_to(target)
                for bound in (Path(_canonical(file)) for file in self._ruleFiles)):
             return True
         if _under(path, [self._userRoot / "permissions"]):
             return True
         return (self._task.checkpoint is not None and path == _canonical(self._task.checkpoint)
-                or Path(path).name.casefold() == "task-permissions.json" and _under(path, [self._userRoot / "sessions"]))
+                or target.name.casefold() == "task-permissions.json" and _under(path, [self._userRoot / "sessions"]))
 
     def bindAudit(self, sessionDir: str | Path, env: Mapping[str, str], *, redact: Callable[[str], str] = redactSecrets) -> None:
         self._auditEnv, self._redact = env, redact
@@ -477,8 +460,6 @@ class PermissionRuntime:
 
 
     async def _reload(self) -> None:
-        configs: list[PermissionsConfig] = []
-        owners: dict[str, _Tier] = {}
         modeOwner: _Tier | None = None
         self.sourceStates.clear()
         for tier in self._tiers:
@@ -493,10 +474,10 @@ class PermissionRuntime:
                     tier.state = "缺失或不可读，未加载"
                     tier.config = emptyPermissions()
                 else:
-                    tier.config = parseSettings(raw)
                     try:
-                        json.loads(raw, parse_constant=_rejectConstant)
+                        tier.config = parseSettings(raw, strict=True)
                     except ValueError:
+                        tier.config = emptyPermissions()
                         tier.state = "坏 JSON，按来源使用空权限配置"
                     else:
                         tier.state = "已参与合并"
@@ -509,29 +490,23 @@ class PermissionRuntime:
             if tier.active and "defaultMode" in tier.config:
                 base_mode = tier.config["defaultMode"]
         effective = self.projectReview.update(proposed, [str(t.path) for t in project_tiers], base_mode) if project_tiers else set()
-        for tier in self._tiers:
-            if tier.active:
-                if tier.isProject() and tier.path is not None:
-                    tier.config = reviewedSettings(tier.path, effective)
-                configs.append(tier.config)
-                for kind in _KINDS:
-                    for rule in tier.config[kind]:
-                        owners[f"{kind}:{rule}"] = tier
-                if "defaultMode" in tier.config:
-                    modeOwner = tier
-        self._rules = mergePermissions(configs + [self._interactiveRules])
-        localOwner = _Tier("local", self.localSettingsFile)
-        for kind in _KINDS:
-            for rule in self._interactiveRules[kind]:
-                owners[f"{kind}:{rule}"] = localOwner
-        self._ruleOwners = owners
+        active = [tier for tier in self._tiers if tier.active]
+        for tier in active:
+            if tier.isProject() and tier.path is not None:
+                tier.config = reviewedSettings(tier.path, effective)
+            if "defaultMode" in tier.config:
+                modeOwner = tier
+        # 交互添加的规则最后生效，显示和删除时也归入本地设置。
+        active.append(_Tier("local", self.localSettingsFile, config=self._interactiveRules))
+        self._rules = mergePermissions([tier.config for tier in active])
+        self._ruleOwners = {f"{kind}:{rule}": tier for tier in active for kind in _KINDS for rule in tier.config[kind]}
         for tier in self._tiers:
             if tier.source is None:
                 continue
             state = tier.state
             if state == "已参与合并":
                 total = sum(len(tier.config[kind]) for kind in _KINDS)
-                owned = sum(owners.get(f"{kind}:{rule}") is tier for kind in _KINDS for rule in tier.config[kind])
+                owned = sum(self._ruleOwners.get(f"{kind}:{rule}") is tier for kind in _KINDS for rule in tier.config[kind])
                 state += f"：{total} 条规则，{owned} 条保留来源归属"
                 if "defaultMode" in tier.config:
                     state += "；默认模式进入合并结果" if modeOwner is tier else "；默认模式被后层覆盖"
@@ -605,9 +580,7 @@ class PermissionRuntime:
         self._yolo = mode == "bypassPermissions"
         self._override = mode
 
-    @staticmethod
-    def isMutatingCommand(text: str) -> bool:
-        return isMutatingCommand(text)
+    isMutatingCommand = staticmethod(isMutatingCommand)
 
     async def _remember(self, rule: str) -> None:
         await appendRule(self.localSettingsFile, rule)
@@ -615,60 +588,69 @@ class PermissionRuntime:
 
     def _restrictionMatcher(self, name: str, raw: str, plan: ShellExecutionPlan | None,
                             scope: str | None = None, *, cwd: Path | None = None,
-                            workspace: Path | None = None) -> Callable[[list[str]], set[str]]:
+                            workspace: Path | None = None) -> Callable[[Iterable[str]], set[str]]:
         identity = toCcIdentity(name, raw) or {"ccTool": name, "value": ""}
-        identities: list[CallIdentity] = [identity]
-        file_call = identity["ccTool"] in {"Read", "Write", "Edit"} and bool(identity["value"])
+        tool, value = identity["ccTool"], identity["value"]
+        targets: dict[str, tuple[str, ...]] = {tool: (value,)}
+        file_call = tool in {"Read", "Write", "Edit"} and bool(value)
         if file_call:
-            absolute = (cwd or self.cwd) / identity["value"]
+            absolute = (cwd or self.cwd) / value
             resolved = Path(os.path.realpath(absolute))
             root = (workspace or self.cwd).resolve()
-            paths = {identity["value"], str(absolute), absolute.as_posix(), str(resolved), resolved.as_posix()}
+            paths = {value, str(absolute), absolute.as_posix(), str(resolved), resolved.as_posix()}
             if resolved.is_relative_to(root):
                 paths.add(resolved.relative_to(root).as_posix())
-            identities = [{"ccTool": identity["ccTool"], "value": path} for path in paths]
-        if plan is not None:
-            identities.extend({"ccTool": "Bash", "value": part} for part in (*plan.analysis.commands, plan.command))
-        if name == "PushBranch" or plan is not None and any(
-            recognizesGitPush(part, windows=plan.dialect == "cmd") for part in plan.analysis.commands
-        ):
-            identities.append(_GIT_PUSH)
+            targets[tool] = tuple(paths)
+        windows_shell = plan is not None and plan.dialect == "cmd"
         exact = None
         if plan is not None:
+            targets["Bash"] = (*targets.get("Bash", ()), *plan.analysis.commands, plan.command)
             exact = rememberRule("Bash", raw, self._shellScope(plan))
         elif name.startswith("mcp__"):
             exact = rememberRule(name, raw, scope)
+        if name == "PushBranch" or plan is not None and any(
+            recognizesGitPush(part, windows=windows_shell) for part in plan.analysis.commands
+        ):
+            targets["Action"] = (*targets.get("Action", ()), _GIT_PUSH["value"])
 
         def matches(rule: str) -> bool:
             parsed = parseRule(rule)
-            if rule == exact or any(ruleMatches(parsed, item) for item in identities):
+            kind = parsed["tool"]
+            if rule == exact:
                 return True
+            values = targets.get(kind)
+            if not values:
+                return False
             if "specifier" not in parsed:
+                return True
+            pattern = parsed["specifier"]
+            if any(matchesValue(kind, pattern, item) for item in values):
+                return True
+            windows_file = file_call and os.name == "nt" and kind == tool
+            if not (windows_file or windows_shell and kind == "Bash"):
                 return False
-            tool = parsed["tool"]
-            windows_file = file_call and os.name == "nt" and tool == identity["ccTool"]
-            windows_command = plan is not None and plan.dialect == "cmd" and tool == "Bash"
-            if not (windows_file or windows_command):
-                return False
-            def normalize(value: str) -> str:
-                return (value.replace("\\", "/") if windows_file else value).casefold()
-            folded: ParsedRule = {"tool": tool, "specifier": normalize(parsed["specifier"])}
-            return any(ruleMatches(folded, {"ccTool": item["ccTool"], "value": normalize(item["value"])})
-                       for item in identities if item["ccTool"] == tool)
+            def normalize(text: str) -> str:
+                return (text.replace("\\", "/") if windows_file else text).casefold()
+            folded = normalize(pattern)
+            return any(matchesValue(kind, folded, normalize(item)) for item in values)
 
-        def matching(entries: list[str]) -> set[str]:
-            return {rule for rule in entries if matches(rule)}
-        return matching
+        return lambda entries: set(filter(matches, entries))
 
-    def _approvalCheck(self, matching: Callable[[list[str]], set[str]]) -> Callable[[], bool]:
+    def _approvalCheck(
+        self, matching: Callable[[Iterable[str]], set[str]], rules: PermissionsConfig,
+    ) -> tuple[set[str], Callable[[], bool]]:
+        """保留首次的询问范围，执行前仍按最新的拒绝和询问规则复核。"""
         mode = self.getMode()
-        previous_ask = matching(self.getRules()["ask"])
+        previous_ask = matching(rules["ask"])
         def current() -> bool:
             now = self.getMode()
             rules = self.getRules()
+            # 目标已冻结。旧询问规则已纳入本次审批，只需匹配其余规则，拒绝仍逐次核对。
             return (narrowMode(now, mode) == mode and not matching(rules["deny"])
-                    and (now == "bypassPermissions" or not matching(rules["ask"]) - previous_ask))
-        return current
+                    and (now == "bypassPermissions" or not rules["ask"]
+                         or not matching((rule for rule in rules["ask"] if rule not in previous_ask)
+                                         if previous_ask else rules["ask"])))
+        return previous_ask, current
 
     async def authorizeBatch(self, calls: Sequence[BatchCall], *, executionCwd: Path | None = None,
                              workspaceRoot: Path | None = None) -> dict[str, bool]:
@@ -718,18 +700,18 @@ class PermissionRuntime:
                         policy = replace(policy, writableRoots=(_canonical(workspace),))
                     plans[key] = replace(prepared_plan, workspaceRoot=workspace, sandbox=policy or prepared_plan.sandbox,
                                          protectedSettings=self.protectedSettings)
-        self._shellPlans.set(MappingProxyType(plans))
         self._approvedShellPlans.set(MappingProxyType({}))
         for call in calls:
             tool, raw = call.tool, call.raw_args
+            # 准入检查失败时直接保留拒绝。待审批项仍在答复后按原顺序加入结果。
+            new_call = call.call_id not in decisions
+            decisions[call.call_id] = False
             if tool.name == "Config":
                 config_args = json.loads(raw)
                 key = config_args.get("setting", "").split(".")[0]
                 if "value" in config_args and (self.getMode() == "plan" or self._parent and key in {"permissions", "sandbox"}):
-                    decisions[call.call_id] = False
                     continue
             if call.call_id in unavailable:
-                decisions[call.call_id] = False
                 continue
             shell_args = json.loads(raw) if tool.name in {"Bash", "Monitor"} else {}
             plan = plans[plan_keys[call.call_id]] if call.call_id in plan_keys else None
@@ -738,34 +720,26 @@ class PermissionRuntime:
                 try:
                     target = outputTarget(shell_args)
                 except ToolRejected:
-                    decisions[call.call_id] = False
                     continue
                 file_effect = FileEffect(_canonical(target), True)
                 if plan is None or self._protectedOutput(plan, target):
-                    decisions[call.call_id] = False
                     continue
                 if "hostRetry" in shell_args:
-                    host = self.hostRetry.take(shell_args, plan) if plan else None
+                    host = self.hostRetry.take(shell_args, plan)
                     if host is None:
-                        decisions[call.call_id] = False
                         continue
                     host_requests[call.call_id] = (shell_args["hostRetry"], host)
             if file_effect is not None:
                 effects[call.call_id] = file_effect
                 if file_effect.write and self._controlFile(file_effect.path):
-                    decisions[call.call_id] = False
                     continue
             if tool.capability == "network" or tool.name.startswith("mcp__"):
                 network_effects[call.call_id] = networkEffect(tool.name, raw, tool.approvalScope)
                 if network_effects[call.call_id] in task.network_denials:
-                    decisions[call.call_id] = False
                     continue
-            if task.input_id and (not task.active or file_effect is not None and task.blocks(file_effect)):
-                decisions[call.call_id] = False
-                continue
-            sandbox_bypass = tool.name == "Bash" and shell_args.get("dangerouslyDisableSandbox") is True
-            if sandbox_bypass or plan is not None and self._task.denies_shell(plan):
-                decisions[call.call_id] = False
+            if (task.input_id and (not task.active or file_effect is not None and task.blocks(file_effect))
+                    or tool.name == "Bash" and shell_args.get("dangerouslyDisableSandbox") is True
+                    or plan is not None and self._task.denies_shell(plan)):
                 continue
             if plan is not None and tool.name == "Bash":
                 decision = self._shellDecision(plan)
@@ -797,43 +771,40 @@ class PermissionRuntime:
                     decision = "allow"
                 elif self.getMode() != "bypassPermissions" and (configured != "allow" or "expectedRemoteCommit" in push):
                     decision = "ask"
-            hook = call.hook_decision
-            rules = self.getRules()
             matching = self._restrictionMatcher(tool.name, raw, plan, tool.approvalScope,
                                                 cwd=executionCwd, workspace=workspaceRoot)
-            guard = self._approvalCheck(matching)
-            guards[call.call_id] = guard
-            if hook == "deny" or matching(rules["deny"]):
-                decision = "deny"
-            elif decision != "deny" and self.getMode() != "bypassPermissions" and (hook == "ask" or matching(rules["ask"])):
-                decision = "ask"
-                force_human.add(call.call_id)
+            rules = self.getRules()
+            ask, guards[call.call_id] = self._approvalCheck(matching, rules)
+            if call.hook_decision == "deny" or matching(rules["deny"]) or decision == "deny":
+                continue
             credential = requiresCredentialApproval(tool.name, raw, executionCwd or self.cwd)
-            if credential and decision != "deny" and self.getMode() != "bypassPermissions":
-                decision = "ask"
-                force_human.add(call.call_id)
-            if ("stdoutFile" in shell_args and decision != "deny" and self.getMode() != "bypassPermissions"):
-                decision = "ask"
-                if call.call_id in host_requests and not self._interactive and (
-                        self.getMode() != "auto" or call.call_id in force_human):
-                    decision = "deny"
+            if self.getMode() != "bypassPermissions":
+                if credential or call.hook_decision == "ask" or ask:
+                    force_human.add(call.call_id)
+                    decision = "ask"
+                if "stdoutFile" in shell_args:
+                    decision = "ask"
+                    if call.call_id in host_requests and not self._interactive and (
+                            self.getMode() != "auto" or call.call_id in force_human):
+                        decision = "deny"
             if decision != "ask":
                 decisions[call.call_id] = decision == "allow"
                 continue
-            dangerous = isDangerousCall(tool.name, raw)
-            if plan is not None:
-                dangerous = dangerous or self._dangerousShell(plan)
+            if new_call:
+                del decisions[call.call_id]
+            dangerous = isDangerousCall(tool.name, raw) or plan is not None and self._dangerousShell(plan)
             sensitive = isSensitiveCall(tool.name, raw) or dangerous or credential
-            summary = plan.summary() if plan is not None else _describe(tool.name, raw)
             if tool.name.startswith("mcp__"):
                 params = json.loads(raw)
                 # 只展示识别出的目标字段；正文、认证材料不进入审批摘要。
                 fields = {"to", "recipient", "receiver", "project", "repository", "repo", "path", "uri", "channel", "destination"}
                 targets = {k: v for k, v in params.items() if k.casefold() in fields and isinstance(v, (str, int))}
-                summary = tool.name + " " + json.dumps(targets, ensure_ascii=False)
+                summary = tool.name + " " + textJson(targets)
                 summary += "（参数：" + "、".join(params) + "）"
-            if credential:
+            elif credential:
                 summary = "访问凭据原文：" + str((executionCwd or self.cwd) / json.loads(raw)["path"])
+            else:
+                summary = plan.summary() if plan is not None else _describe(tool.name, raw)
             if tool.name == "Bash" and "stdoutFile" in shell_args:
                 summary += "\n标准输出新文件：" + shell_args["stdoutFile"]
             if call.call_id in host_requests:
@@ -841,10 +812,9 @@ class PermissionRuntime:
                            f"任务 {task.input_id}  {task.original[:300]}\n工作目录 {plan.cwd if plan else self.cwd}。\n"
                            "原生沙箱拒绝创建标准输出文件，用户程序尚未启动。\n" + summary)
                 host_args = {key: value for key, value in shell_args.items() if key != "hostRetry"}
-                raw = json.dumps({**host_args, "executionLocation": "host",
-                                  "denial": "sandbox denied creation of stdout before workload start",
-                                  "taskId": task.input_id, "cwd": str(plan.cwd if plan else self.cwd)},
-                                 ensure_ascii=False)
+                raw = textJson({**host_args, "executionLocation": "host",
+                                "denial": "sandbox denied creation of stdout before workload start",
+                                "taskId": task.input_id, "cwd": str(plan.cwd if plan else self.cwd)})
             scope = self._shellScope(plan) if plan is not None and tool.name == "Bash" else tool.approvalScope
             requests.append({
                 "id": call.call_id, "toolName": tool.name, "capability": tool.capability,
@@ -866,16 +836,16 @@ class PermissionRuntime:
             decisions.update((request["id"], answers.get(request["id"], False)) for request in requests)
             decisions.reasons.update({key: redactSecrets(self._redact(reason)) for key, reason in answers.reasons.items()})
             if self._interactive and task.input_id and task.active:
-                refused = {effects[key] for key in asked if key in effects and not decisions[key] and self.gate.lastApprovalSource(key) == "human"}
-                refused_network = {network_effects[key] for key in asked if key in network_effects and not decisions[key] and self.gate.lastApprovalSource(key) == "human"}
-                if refused or refused_network:
-                    task.denials.update(refused)
-                    task.network_denials.update(refused_network)
+                refused = {key for key in asked if (key in effects or key in network_effects)
+                           and not decisions[key] and self.gate.lastApprovalSource(key) == "human"}
+                if refused:
+                    task.denials.update(effects[key] for key in refused if key in effects)
+                    task.network_denials.update(network_effects[key] for key in refused if key in network_effects)
                     task.save()
         if task is not self._task or task.input_id and not task.active:
             return dict.fromkeys(decisions, False)
-        for call_id in decisions:
-            if decisions[call_id] and not current(call_id):
+        for call_id, allowed in decisions.items():
+            if allowed and not current(call_id):
                 decisions[call_id] = False
         for call_id, (token, request) in host_requests.items():
             if decisions.get(call_id):
@@ -921,7 +891,6 @@ class PermissionRuntime:
         grants = self._callGrants.get()
         if not self._task.active or grants is not None and grants.task is not self._task:
             return False
-        once = (grants.write if write else grants.read) if grants is not None else None
         key = _canonical(absolute)
         if write and (self.getMode() == "plan" or self._controlFile(key)):
             return False
@@ -933,9 +902,9 @@ class PermissionRuntime:
             return True
         entry = ("file-write:" if write else "file-read:") + key
         extra = [Path(os.path.abspath(self.cwd / path)) for path in self.getRules()["additionalDirectories"]]
-        if self.getMode() == "bypassPermissions" or entry in self._fileApprovals or (once is not None and key in once) or _under(absolute, extra):
-            return True
-        if not write and _under(absolute, self._readOnlyRoots, includeRoot=False):
+        if (self.getMode() == "bypassPermissions" or entry in self._fileApprovals
+                or grants is not None and entry in grants.files or _under(absolute, extra)
+                or not write and _under(absolute, self._readOnlyRoots, includeRoot=False)):
             return True
         if not self._interactive:
             return False
@@ -961,8 +930,8 @@ class PermissionRuntime:
         if decision in ("always", "session"):
             task.allows.add(effect)
             task.save()
-        elif once is not None:
-            once.add(key)
+        elif grants is not None:
+            grants.files.add(entry)
         return True
 
     async def approveExternalRead(self, absolute: str) -> bool:
@@ -997,15 +966,15 @@ class PermissionRuntime:
                                                     for item in protected))
         if not isinstance(requested_roots, list):
             raise ToolRejected("额外写入目录必须是路径列表，命令未执行。")
-        roots: list[str] = []
         task = self._task
         pending: list[tuple[str, ApprovalRequest]] = []
         mode = self.getMode()
         if mode == "plan":
             raise ToolRejected("Plan 不能增加 Shell 的可写目录。")
         force_human: set[str] = set()
-        command_current = self._approvalCheck(self._restrictionMatcher(toolName, json.dumps({"command": plan.command}), plan))
-        directory_checks: list[Callable[[], bool]] = []
+        command_match = self._restrictionMatcher(toolName, json.dumps({"command": plan.command}), plan)
+        _, command_current = self._approvalCheck(command_match, self.getRules())
+        checks = [command_current]
         identities: dict[str, tuple[int, int]] = {}
         labels = {"once": "仅本次命令", "task": "当前任务内复用", "background": "仅本次后台进程树，允许跨过任务结束"}
         for requested in requested_roots:
@@ -1019,18 +988,18 @@ class PermissionRuntime:
                 raise ToolRejected("额外写入目录与受保护路径重叠，命令未执行。")
             if _under(root, [Path(root_path)]) or _under(root_path, [Path(root)]) or policy and policy.allowsWrite(root):
                 raise ToolRejected("该目录已在基本写入范围内，无需申请额外授权，命令未执行。")
-            if any(_under(root, [Path(existing)]) or _under(existing, [Path(root)]) for existing in roots):
+            if any(_under(root, [Path(existing)]) or _under(existing, [Path(root)]) for existing in identities):
                 raise ToolRejected("额外写入目录重复或相互包含，命令未执行。")
-            roots.append(root)
             scoped = task.directory_decision(root)
             if scoped is False:
                 raise ToolRejected("该额外目录与当前任务的授权冲突，命令未执行。")
             info = Path(root).stat()
             identities[root] = (info.st_dev, info.st_ino)
             directory: CallIdentity = {"ccTool": "SandboxWriteDirectory", "value": root}
-            def directory_matches(entries: list[str], target: CallIdentity = directory) -> set[str]:
+            def directory_matches(entries: Iterable[str], target: CallIdentity = directory) -> set[str]:
                 return {entry for entry in entries if ruleMatches(parseRule(entry), target)}
-            directory_checks.append(self._approvalCheck(directory_matches))
+            _, current = self._approvalCheck(directory_matches, self.getRules())
+            checks.append(current)
             directory_rule = evaluate(self.getRules(), directory)
             if directory_rule == "deny":
                 raise ToolRejected("权限规则禁止向该目录授予 Shell 写入权限。")
@@ -1047,13 +1016,13 @@ class PermissionRuntime:
                        "writeScope": scope, "executionLocation": "sandbox"}
             pending.append((root, {"id": request_id, "toolName": "SandboxWriteDirectory", "capability": "exec",
                                    "summary": redactSecrets(self._redact(summary)), "sensitive": True, "noPersist": True,
-                                   "onceOnly": True, "argsJson": json.dumps(details, ensure_ascii=False)}))
+                                   "onceOnly": True, "argsJson": textJson(details)}))
         if pending:
             if not self._interactive and (mode != "auto" or force_human):
                 raise ToolRejected("本次额外目录要求人工确认，无人值守会话已停止执行。")
             answers = await self.gate.requestBatch([request for _, request in pending], forceHuman=force_human)
             if (not task.active or task is not self._task or approvalChanged()
-                    or not command_current() or not all(check() for check in directory_checks)):
+                    or not all(check() for check in checks)):
                 raise ToolRejected("审批期间任务或权限模式已更换，命令未执行。")
             for root, request in pending:
                 key = request["id"]
@@ -1063,7 +1032,7 @@ class PermissionRuntime:
                         task.save()
                     reason = answers.reasons.get(key) or "本次额外目录请求未获批准。"
                     raise ToolRejected(redactSecrets(self._redact(reason)))
-        for requested, root in zip(requested_roots, roots):
+        for requested, root in zip(requested_roots, identities):
             info = Path(root).stat()
             if (_canonical(requested) != root or not task.active or task is not self._task
                     or task.directory_decision(root) is False or protected_root(root)
@@ -1073,34 +1042,30 @@ class PermissionRuntime:
         if scope == "task":
             task.shell_roots.update(identities)
         if policy is not None:
-            policy = replace(policy, writableRoots=(*policy.writableRoots, *roots))
-        return replace(plan, sandbox=policy, additionalWriteDirectories=tuple(roots))
+            policy = replace(policy, writableRoots=(*policy.writableRoots, *identities))
+        return replace(plan, sandbox=policy, additionalWriteDirectories=tuple(identities))
 
     async def command(self, text: str) -> str | None:
-        parts = text.strip().split()
+        parts = text.split()
         if not parts:
             return None
         name = parts[0]
-        if name == "/plan":
-            self.setMode("normal" if self.getMode() == "plan" else "plan")
-            return f"当前权限模式为 {self.getMode()}。"
-        if name in ("/bypass", "/yolo"):
-            self.setDeckMode("auto" if self.getMode() == "bypassPermissions" else "bypassPermissions")
-            return f"当前权限模式为 {self.getMode()}。"
-        if name == "/mode":
-            arg = parts[1] if len(parts) > 1 else ""
-            choices = "default（人工审批）、auto（自动审批）、全权放行、plan（只读规划）"
-            if not arg:
-                return f"当前权限模式为 {self.getMode()}。使用 /mode 选择 {choices}。"
-            if arg in {"yolo", "bypass", "bypassPermissions", "全权放行"}:
-                self.setDeckMode("bypassPermissions")
-            elif arg in {"default", "auto", "plan"}:
-                self.setDeckMode(cast(PermissionMode, arg))
-            else:
-                return f"未知模式 {arg}。可选 {choices}。"
-            return f"当前权限模式为 {self.getMode()}。"
         if name != "/permissions":
-            return None
+            if name == "/plan":
+                self.setMode("normal" if self.getMode() == "plan" else "plan")
+            elif name in ("/bypass", "/yolo"):
+                self.setDeckMode("auto" if self.getMode() == "bypassPermissions" else "bypassPermissions")
+            elif name == "/mode":
+                choices = "default（人工审批）、auto（自动审批）、全权放行、plan（只读规划）"
+                if len(parts) == 1:
+                    return f"当前权限模式为 {self.getMode()}。使用 /mode 选择 {choices}。"
+                mode = _MODE_ARGS.get(parts[1])
+                if mode is None:
+                    return f"未知模式 {parts[1]}。可选 {choices}。"
+                self.setDeckMode(mode)
+            else:
+                return None
+            return f"当前权限模式为 {self.getMode()}。"
         sub = parts[1] if len(parts) > 1 else "list"
         if sub in {"review", "approve"}:
             await self._reload()
@@ -1124,10 +1089,9 @@ class PermissionRuntime:
                 sections.append("项目有待认可变更，可用 /permissions review 查看。")
             return "权限规则:\n" + "\n".join(sections)
         if sub in ("add", "remove"):
-            kindText = parts[2] if len(parts) > 2 else ""
-            if kindText not in ("allow", "ask", "deny"):
+            kind = parts[2] if len(parts) > 2 else ""
+            if kind not in _KINDS:
                 return "用法:/permissions add <allow|ask|deny> <规则>  或  /permissions remove <allow|ask|deny> <规则>"
-            kind = cast(RuleKind, kindText)
             rule = " ".join(parts[3:])
             if not rule:
                 return "缺少规则。用法:/permissions add deny Bash(rm:*)"

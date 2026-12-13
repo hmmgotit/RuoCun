@@ -21,13 +21,9 @@ Entry = tuple[str, str, str]
 _RESTRICT = {"deny", "ask", "autoMode.deny", "bashClassifier"}
 
 
-def _restricts(entry: Entry) -> bool:
-    return entry[1] in _RESTRICT
-
-
 def _effective(approved: set[Entry], proposed: set[Entry], sources: list[str], base: PermissionMode) -> set[Entry]:
-    pending = {row[0] for row in proposed - approved if row[1] != "defaultMode" and not _restricts(row)}
-    result = {row for row in proposed if _restricts(row)}
+    pending = {row[0] for row in proposed - approved if row[1] != "defaultMode" and row[1] not in _RESTRICT}
+    result = {row for row in proposed if row[1] in _RESTRICT}
     # Removing a mode falls back to the previous tier. Only a reviewed change may broaden it.
     old_modes = {path: cast(PermissionMode, value) for path, key, value in approved if key == "defaultMode"}
     new_modes = {path: cast(PermissionMode, value) for path, key, value in proposed if key == "defaultMode"}
@@ -43,7 +39,7 @@ def _effective(approved: set[Entry], proposed: set[Entry], sources: list[str], b
             result.add((path, "defaultMode", chosen))
         base = chosen or base
     result.update(row for row in approved if row[1] != "defaultMode" and (
-        row in proposed or _restricts(row) or row[0] in pending))
+        row in proposed or row[1] in _RESTRICT or row[0] in pending))
     return result
 
 

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
 from typing import Literal, Mapping
 
@@ -47,6 +49,33 @@ def use_keychain_enabled(environ: Mapping[str, str]) -> bool:
     # 显式的 0 或 off 停用凭据库。后端是否可用由实际接口判定。
     value = resolve_env("USE_KEYCHAIN", environ)
     return value not in ("0", "off") if value is not None else True
+
+
+_PREFIXED_INTEGER = re.compile(r"0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+")
+_DECIMAL_NUMBER = re.compile(r"[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|Infinity)")
+
+
+def js_number(value: str) -> float:
+    """解析环境变量中的 JavaScript Number，支持空白、十进制、指数、无穷大和无符号进制前缀。"""
+    token = value.strip()
+    if not token:
+        return 0.0
+    if _PREFIXED_INTEGER.fullmatch(token):
+        try:
+            return float(int(token, 0))
+        except OverflowError:
+            return math.inf
+    if _DECIMAL_NUMBER.fullmatch(token):
+        return float(token)
+    return math.nan
+
+
+def js_number_or(value: str | None, fallback: float) -> float:
+    """沿用 Number(value) || fallback 的约定，区别于仅支持整数的选项。"""
+    if value is None:
+        return fallback
+    number = js_number(value)
+    return fallback if not number or math.isnan(number) else number
 
 
 def _number_or(value: str | None, default: int) -> int:

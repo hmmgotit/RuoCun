@@ -3,14 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import re
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from contextlib import suppress as _suppress
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal
 
 from ..config.compat import Compatibility
+from ..json_codec import sortedJson
 
 DefinitionSource = Literal["built-in", "userSettings", "projectSettings"]
 _DISK_SOURCE = Literal["userSettings", "projectSettings"]
@@ -43,30 +44,26 @@ class AgentDefinition:
 
     @property
     def version(self) -> str:
-        data = asdict(self)
-        data.pop("filename")
+        data = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "filename"}
         data["disallowed_tools"] = sorted(self.disallowed_tools)
-        canonical = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return hashlib.sha256(sortedJson(data).encode("utf-8")).hexdigest()
 
 
 def _comma_list(value: str) -> tuple[str, ...]:
-    return tuple(part.strip() for part in value.split(",") if part.strip())
+    return tuple(filter(None, map(str.strip, value.split(","))))
 
 
-def _section(text: str, key: str) -> str:
-    match = re.search(rf"^{re.escape(key)}:[ \t]*\n(.*?)(?=^\S|\Z)", text, re.MULTILINE | re.DOTALL)
+def _section(text: str, key: str, indent: str = "") -> str:
+    match = re.search(rf"^{indent}{re.escape(key)}:[ \t]*\n(.*?)(?=^{indent}\S|\Z)", text, re.MULTILINE | re.DOTALL)
     return match[1] if match is not None else ""
 
 
 def _command_hooks(text: str) -> dict[str, tuple[str, ...]]:
-    block = _section(text, "hooks")
+    if not (block := _section(text, "hooks")):
+        return {}
     hooks: dict[str, tuple[str, ...]] = {}
     for event in ("SubagentStart", "SubagentStop"):
-        event_block = re.search(rf"^  {event}:[ \t]*\n(.*?)(?=^  \S|\Z)", block, re.MULTILINE | re.DOTALL)
-        if event_block is None:
-            continue
-        commands = tuple(match[1] for line in event_block[1].splitlines()
+        commands = tuple(match[1] for line in _section(block, event, "  ").splitlines()
                          if (match := re.fullmatch(r'\s*-\s*command:\s*"?(.+?)"?\s*', line)))
         if commands:
             hooks[event] = commands
@@ -118,14 +115,11 @@ def _load_directory(directory: Path, source: _DISK_SOURCE) -> list[AgentDefiniti
         return []
     definitions = []
     for file in entries:
-        if file.suffix != ".md":
-            continue
-        try:
-            definition = parseAgentDefinition(file.stem, file.read_text(encoding="utf-8"), source)
-        except (OSError, UnicodeError):
-            continue
-        if definition is not None:
-            definitions.append(definition)
+        if file.suffix == ".md":
+            with _suppress(OSError, UnicodeError):
+                definition = parseAgentDefinition(file.stem, file.read_text(encoding="utf-8"), source)
+                if definition is not None:
+                    definitions.append(definition)
     return definitions
 
 

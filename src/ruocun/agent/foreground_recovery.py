@@ -51,11 +51,14 @@ def matchForegroundRecovery(view: RecoveryView, messages: Sequence[dict[str, Any
     return ForegroundRecovery(original, turns, latest, calls, epoch)
 
 
+def _unsettled(view: RecoveryView) -> bool:
+    return bool(view.pending_events or view.missing_attachments or any(run.status == "unknown" for run in view.runs))
+
+
 def recoverForegroundBatch(view: RecoveryView, messages: Sequence[dict[str, Any]], binding: str,
                            max_turns: float) -> tuple[AcceptedInput, int] | None:
     saved = matchForegroundRecovery(view, messages, binding)
-    if (saved is None or saved.turns >= max_turns or view.pending_events or view.missing_attachments
-            or any(run.status == "unknown" for run in view.runs)):
+    if saved is None or saved.turns >= max_turns or _unsettled(view):
         return None
     calls, latest = saved.calls, saved.latest
     assistant_calls = messages[latest].get("tool_calls", [])
@@ -86,7 +89,7 @@ def recoverForegroundBatch(view: RecoveryView, messages: Sequence[dict[str, Any]
         elif record.intent.side_effect:
             return None
     projected = {message.get("tool_call_id"): message for message in messages[latest + 1:]}
-    if not supported or set(projected) != set(calls) or len(messages) - latest - 1 != len(calls):
+    if not supported or projected.keys() != set(calls) or len(messages) - latest - 1 != len(calls):
         return None
     for call in calls:
         result = records[call].result
@@ -98,8 +101,7 @@ def recoverForegroundBatch(view: RecoveryView, messages: Sequence[dict[str, Any]
 def pendingEditForRecovery(saved: ForegroundRecovery, view: RecoveryView,
                            messages: Sequence[dict[str, Any]]) -> ToolRecord | None:
     pending = [record for record in view.tool_records if record.state != "result_committed"]
-    if (len(pending) != 1 or view.pending_events or view.missing_attachments
-            or any(run.status == "unknown" for run in view.runs)):
+    if len(pending) != 1 or _unsettled(view):
         return None
     record, = pending
     call_id = record.tool_ref.tool_call_id

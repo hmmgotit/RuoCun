@@ -4,11 +4,31 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from ..client.types import ChatMessage, StreamChatOptions, StreamDelta
 from ..tools.execute import Approval
 from ..tools.tool_batch import Authorize, BatchAuthorize, CallScope
+
+if TYPE_CHECKING:
+    from ..permissions.runtime import PermissionRuntime
+    from ..tools.types import ToolContext
+
+
+def bind_tool_permissions(ctx: ToolContext, permit: PermissionRuntime, *, plan_only: bool = False) -> None:
+    """主代理和子代理各自绑定自己的授权者。子代理不能继承父级的文件和 Shell 授权。"""
+    ctx.setMode = None if plan_only else permit.setMode
+    ctx.planExitMode = permit.planExitMode
+    ctx.approveExternalRead = permit.approveExternalRead
+    ctx.approveExternalWrite = permit.approveExternalWrite
+    ctx.onFileWritten = permit.recordFileWrite
+    ctx.getShellPlan = permit.getShellPlan
+    ctx.getLinuxShellPlan = permit.getLinuxShellPlan
+    ctx.protectedSettings = permit.protectedSettings
+    ctx.authorizeSandboxShell = permit.authorizeSandboxShell
+    ctx.shellTask = permit.shellTask
+    ctx.hostRetry = permit.hostRetry
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -20,6 +40,15 @@ class ToolAuthorization:
     authorize_batch: BatchAuthorize | None = None
     call_scope: CallScope | None = None
     permission_mode: Callable[[], str] | None = None
+
+    @classmethod
+    def for_run(cls, ctx: ToolContext, permit: PermissionRuntime, *, cwd: Path | None = None) -> ToolAuthorization:
+        # 工具可能在运行中切换工作树，每次审批时读取实际路径。
+        return cls(
+            authorize_batch=lambda calls: permit.authorizeBatch(
+                calls, executionCwd=Path(ctx.cwd or cwd or ctx.executionRoot), workspaceRoot=Path(ctx.executionRoot)),
+            call_scope=permit.callScope, permission_mode=permit.getMode,
+        )
 
     def __post_init__(self) -> None:
         if self.authorize_batch is not None:

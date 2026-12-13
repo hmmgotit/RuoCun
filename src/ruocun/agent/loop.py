@@ -7,10 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import json
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager, nullcontext
+from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from dataclasses import dataclass, field
 from importlib.resources import files
 from typing import Any, Protocol, cast
@@ -23,7 +22,8 @@ from ..client.resilient import (
     isRetryable,
     streamChatResilient,
 )
-from ..client.types import StreamChatOptions, StreamDelta, Usage
+from ..client.types import StreamChatOptions, StreamDelta, ToolCall, Usage
+from ..json_codec import compactJson, jsonReader, textJson
 from ..obs.backend import getObsMeta
 from ..session.cache_audit import cachePrefixFingerprint
 from ..session.messages import flushReadImages
@@ -62,7 +62,7 @@ class TurnResult:
     wait: WaitHandle | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class _RequestStream:
     text: list[str] = field(default_factory=list)
     exposed: bool = False
@@ -79,8 +79,7 @@ def _request(opts: StreamChatOptions, context: ResilientContext) -> ResilientRes
     return streamChatResilient(opts, context=context)
 
 
-def _reject_json_constant(value: str) -> None:
-    raise ValueError("JSON不允许NaN或Infinity常量")
+_readJson = jsonReader("JSON不允许NaN或Infinity常量")
 
 
 def sanitizeHistoryForResume(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -94,18 +93,18 @@ def sanitizeHistoryForResume(messages: list[dict[str, Any]]) -> list[dict[str, A
         for call in updated["tool_calls"]:
             function = call.get("function", {})
             try:
-                json.loads(function.get("arguments") or "{}", parse_constant=_reject_json_constant)
+                _readJson(function.get("arguments") or "{}")
             except (ValueError, TypeError):
                 function["arguments"] = "{}"
         cleaned.append(updated)
     return cleaned
 
 
-def _safe_calls(raw: Any) -> tuple[list[dict[str, Any]], list[tuple[str, str, str]]]:
+def _safe_calls(raw: Any) -> tuple[list[ToolCall], list[tuple[str, str, str]], dict[str, str]]:
     """保存历史时把损坏的 JSON 参数归一为空对象，工具执行仍按原始参数校验。"""
-    saved: list[dict[str, Any]] = []
+    saved: list[ToolCall] = []
     calls: list[tuple[str, str, str]] = []
-    seen: set[str] = set()
+    names: dict[str, str] = {}
     if not isinstance(raw, list):
         raise ValueError("模型tool_calls必须为列表")
     for call in raw:
@@ -116,19 +115,26 @@ def _safe_calls(raw: Any) -> tuple[list[dict[str, Any]], list[tuple[str, str, st
         if (not isinstance(call_id, str) or not call_id or not isinstance(name, str)
                 or not name or not isinstance(args, str)):
             raise ValueError("模型工具调用缺少id、名称或JSON字符串参数")
-        if call_id in seen:
+        if call_id in names:
             raise ValueError("同一模型回答出现重复工具调用id")
-        seen.add(call_id)
+        names[call_id] = name
         normalized = args
         try:
-            json.loads(args, parse_constant=_reject_json_constant)
+            _readJson(args)
         except ValueError:
             normalized = "{}"
         saved.append({"id": call_id, "type": "function", "function": {
             "name": name, "arguments": normalized,
         }})
         calls.append((call_id, name, args))
-    return saved, calls
+    return saved, calls, names
+
+
+def attachHistoryRefs(ctx: ToolContext, message: dict[str, Any], refs: list[list[str]]) -> None:
+    """消息保留全部版本引用，后续工具只使用历史原文来源。"""
+    ctx.historySourceRefs = tuple(ref for ref, _ in refs if ref.startswith("hr-")) if refs else ()
+    if refs:
+        message["ruocun_history_refs"] = list(refs)
 
 
 async def run_turn(
@@ -180,16 +186,17 @@ async def run_turn(
         if events.on_assistant_saved is not None:
             events.on_assistant_saved(assistant)
 
+    def is_cancelled() -> bool:
+        return ctx.signal.is_set()
+
     model_recovery = ModelRecovery(
         recovery_env,
-        cancelled=lambda: ctx.signal.is_set(),
+        cancelled=is_cancelled,
         ask_choice=lambda: ctx.askChoice,
         save=save,
         save_assistant_notice=save_assistant_notice,
         notice=notice,
-        list_other_accounts=recovery.list_other_accounts,
-        switch_account_and_wait=recovery.switch_account_and_wait,
-        on_model_unavailable=recovery.on_model_unavailable,
+        hooks=recovery,
     )
 
     async def append_feedback(text: str) -> None:
@@ -201,14 +208,10 @@ async def run_turn(
 
     tool_feedback = ToolBatchFeedback(
         recovery_env,
-        cancelled=lambda: ctx.signal.is_set(),
+        cancelled=is_cancelled,
         append_feedback=append_feedback,
         notice=notice,
-        reflect=feedback.reflect,
-        self_challenge=feedback.self_challenge,
-        long_task=feedback.long_task,
-        interactive=feedback.interactive,
-        progress_advice=feedback.progress_advice,
+        options=feedback,
         productive_tools=_FORCED_TOOLS,
     )
     foreground = ctx.subagentDepth == 0 and not options.get("background")
@@ -216,6 +219,11 @@ async def run_turn(
     ctx.forkToolSnapshot = None
     event_loop = asyncio.get_running_loop()
     active_request: _RequestStream | None = None
+
+    def deliver(current: _RequestStream, value: StreamDelta) -> None:
+        if (active_request is current and on_delta is not None and not ctx.signal.is_set()
+                and (events.accepts_delta is None or events.accepts_delta())):
+            on_delta(value)
 
     async def compress() -> TurnResult | None:
         assert compact is not None
@@ -286,29 +294,23 @@ async def run_turn(
         opts["onEmptyTruncation"] = on_empty_truncation
         session.lastSentLength = len(session.messages)
         system = opts["messages"][0].get("content") if opts["messages"] else ""
-        tools_raw = json.dumps(opts["tools"], ensure_ascii=False, separators=(",", ":"))
+        tools_raw = compactJson(opts["tools"])
         session.notePrefix(cachePrefixFingerprint(opts["model"], system if isinstance(system, str) else "", tools_raw))
         active_request = stream
 
         def receive_delta(value: StreamDelta, current: _RequestStream = stream) -> None:
             if active_request is not current:
                 return
-            if value.get("kind") in {"content", "reasoning", "tool_call"}:
+            kind = value.get("kind")
+            if kind in {"content", "reasoning", "tool_call"}:
                 current.exposed = True
-            if value.get("kind") == "content" and isinstance(value.get("text"), str):
+            if kind == "content" and isinstance(value.get("text"), str):
                 current.text.append(value["text"])
             if on_delta is None:
                 return
-
-            def deliver() -> None:
-                if (active_request is current and not ctx.signal.is_set()
-                        and (events.accepts_delta is None or events.accepts_delta())):
-                    on_delta(value)
-            try:
-                event_loop.call_soon_threadsafe(deliver)
-            except RuntimeError:
-                # 业务循环关闭后丢弃迟到的展示事件，可信结果由完成路径接收。
-                pass
+            # 业务循环关闭后丢弃迟到的展示事件，可信结果由完成路径接收。
+            with suppress(RuntimeError):
+                event_loop.call_soon_threadsafe(deliver, current, value)
 
         request_error: Exception | None = None
         try:
@@ -333,28 +335,26 @@ async def run_turn(
                 if ctx.subagentDepth:
                     record["subId"] = identity.get("runId", "")
                 else:
-                    record["msgs"] = redact(json.dumps(opts["messages"], ensure_ascii=False))
-                try:
+                    record["msgs"] = redact(textJson(opts["messages"]))
+                with suppress(Exception):  # 观测失败时，模型结果和工具派发照常完成。
                     ctx.cacheAudit.record(cast(Any, record))
-                except Exception:
-                    pass  # 观测失败时，模型结果和工具派发照常完成。
         message = copy.deepcopy(response.message) if response is not None else {}
         content = message.get("content") or "".join(stream.text)
-        if ctx.signal.is_set() or response is not None and response.cancelled:
-            if content:
-                # 取消时保留已展示的部分文字，收集到的工具调用不再派发。
-                session.messages.append({"role": "assistant", "content": content})
-            await save()
-            return TurnResult("cancelled", "本轮已取消。")
-        if response is None or response.status != "complete":
-            failure = (response.error or "模型回答未完成，工具未执行。" if response is not None
-                       else f"模型请求失败：{type(request_error).__name__}")
-            if (stream.exposed or content or message.get("tool_calls") or
+        cancelled = ctx.signal.is_set() or (response is not None and response.cancelled)
+        if cancelled or response is None or response.status != "complete":
+            if cancelled:
+                failure = "本轮已取消。"
+            elif response is None:
+                failure = f"模型请求失败：{type(request_error).__name__}"
+            else:
+                failure = response.error or "模型回答未完成，工具未执行。"
+            if (cancelled or stream.exposed or content or message.get("tool_calls") or
                     response is not None and (response.status == "partial" or response.deltas)):
+                # 已显示的部分文字可以保存，未完成的工具调用不得派发。
                 if content:
                     session.messages.append({"role": "assistant", "content": content})
                 await save()
-                return TurnResult("failed", failure)
+                return TurnResult("cancelled" if cancelled else "failed", failure)
             error = request_error or (response.error_exception if response is not None else None) or RuntimeError(failure)
             status = response.error_status if response is not None else getattr(error, "status", None)
             if isContextLengthError(error) or isContextLengthError(RuntimeError(failure)):
@@ -366,14 +366,15 @@ async def run_turn(
                         return stopped
                     continue
                 return TurnResult("context_limit", "上下文仍达模型上限，记录已保留；请调整窗口或启动新会话。")
-            if foreground and (status == 429 or isRateLimitError(error)):
-                recovery_stopped = await model_recovery.recover_rate_limit()
-                if recovery_stopped is not None:
-                    return TurnResult(*recovery_stopped)
-                continue
-            if foreground and (isRetryable(error) or _TRANSIENT_MODEL_FAILURE.search(f"{type(error).__name__} {error}")
-                               or isinstance(status, int) and 500 <= status <= 599):
-                recovery_stopped = await model_recovery.recover_unavailable()
+            recover = None
+            if foreground:
+                if status == 429 or isRateLimitError(error):
+                    recover = model_recovery.recover_rate_limit
+                elif (isRetryable(error) or _TRANSIENT_MODEL_FAILURE.search(f"{type(error).__name__} {error}")
+                      or isinstance(status, int) and 500 <= status <= 599):
+                    recover = model_recovery.recover_unavailable
+            if recover is not None:
+                recovery_stopped = await recover()
                 if recovery_stopped is not None:
                     return TurnResult(*recovery_stopped)
                 continue
@@ -386,7 +387,7 @@ async def run_turn(
             return TurnResult("failed", failure)
         model_recovery.reset()
         try:
-            saved_calls, calls = _safe_calls(message.get("tool_calls", []))
+            saved_calls, calls, names = _safe_calls(message.get("tool_calls", []))
         except ValueError as exc:
             await save()
             return TurnResult("failed", str(exc))
@@ -410,22 +411,21 @@ async def run_turn(
         context_retries = 0
         # 保留助手消息中的 Chat reasoningContent 与 Responses 加密推理项。
         # 后续请求需要这些历史，按角色和正文重建会丢失它们。
-        assistant: dict[str, Any] = message
-        assistant["role"] = "assistant"
-        assistant["content"] = content
+        message["role"] = "assistant"
+        message["content"] = content
         if saved_calls:
-            assistant["tool_calls"] = saved_calls
+            message["tool_calls"] = saved_calls
         if events.prepare_assistant is not None:
-            events.prepare_assistant(assistant)
-        session.messages.append(assistant)
+            events.prepare_assistant(message)
+        session.messages.append(message)
         await save()
         if events.on_assistant_saved is not None:
-            events.on_assistant_saved(assistant)
+            events.on_assistant_saved(message)
         if not calls:
             return TurnResult("complete")
 
         if events.on_tool_batch_saved is not None and not ctx.signal.is_set():
-            await events.on_tool_batch_saved(turns + 1, [call_id for call_id, _, _ in calls])
+            await events.on_tool_batch_saved(turns + 1, list(names))
 
         try:
             async with tool_batch_scope if tool_batch_scope is not None else nullcontext():
@@ -449,7 +449,6 @@ async def run_turn(
             for tool_message in batch.messages:
                 events.on_tool_message(saved_by_id[tool_message["tool_call_id"]], tool_message)
         if events.on_tool_result is not None:
-            names = {call_id: name for call_id, name, raw in calls}
             for tool_message in batch.messages:
                 events.on_tool_result(names[tool_message["tool_call_id"]], tool_message["content"])
         if batch.approval_incomplete:
@@ -470,11 +469,9 @@ async def run_turn(
         if on_tool_boundary is not None and not ctx.signal.is_set():
             # 助手和工具结果配对、图片投影也已提交后，才发布工具批产生的会话状态。
             await on_tool_boundary()
-        batch_names = [name for _, name, _ in calls]
-        running_background = (
-            feedback.has_running_background() if feedback.has_running_background is not None else False
-        )
-        await tool_feedback.after_tool_batch(batch_names, batch.failure_messages(), running_background=running_background)
+        check_background = feedback.has_running_background
+        running = check_background() if check_background is not None else False
+        await tool_feedback.after_tool_batch(list(names.values()), batch.failure_messages(), running_background=running)
         if turns == policy.max_turns - 5 and notice:
             notice(f"[轮数提醒：接近最大轮数 {turns + 1}/{policy.max_turns:g}]")
         turns += 1

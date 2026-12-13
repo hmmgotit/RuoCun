@@ -152,3 +152,20 @@ class Tool:
     shouldDefer: bool = False
     persistentEffect: bool = False  # 需要独占执行并持久记录意图，原有能力标签仍用于权限判断。
     approvalScope: str | None = None  # 由本地只读适配器绑定的服务身份和操作。
+
+
+ToolArgs = dict[str, Any]
+
+
+def builtinTool(
+    name: str, capability: Literal["read", "write", "exec", "plan", "network"],
+    handler: Callable[[ToolArgs, ToolContext], Awaitable[str]],
+    description: str, descriptionEn: str, fields: dict[str, dict[str, Any]], required: list[str] | None = None, *,
+    shouldDefer: bool = False, persistentEffect: bool = False, apiParameters: dict[str, Any] | None = None,
+) -> Tool:
+    """声明使用标准对象参数的内置工具。每项声明有自己的必填字段表。"""
+    from .schema import objectSchema
+
+    schema = objectSchema(fields, [] if required is None else required)
+    return Tool(name, description, schema, capability, handler, descriptionEn,
+                apiParameters=apiParameters, shouldDefer=shouldDefer, persistentEffect=persistentEffect)

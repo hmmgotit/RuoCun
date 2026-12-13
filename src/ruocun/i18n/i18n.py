@@ -42,6 +42,8 @@ def getLang() -> Lang:
 
 def t(key: str, *args: str | int | float) -> str:
     raw = (zh if _current == "zh" else en).get(key, key)
+    if "{" not in raw:
+        return raw
     return re.sub(r"\{(\d+)\}", lambda match: str(args[int(match[1])]) if int(match[1]) < len(args) else match[0], raw)
 
 

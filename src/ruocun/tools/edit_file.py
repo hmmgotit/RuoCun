@@ -5,23 +5,19 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
-from typing import Any
 
-from .file_recovery import ExactEditMerge, PreparedFileWrite, runRecoverableFileWrite
-from .paths import approvedPath, checkReadBaseline
-from .schema import objectSchema
-from .types import Tool, ToolContext, ToolRejected
+from ..utf16 import utf16_length
+from .file_recovery import ExactEditMerge, PreparedFileWrite, runPreparedFileWrite
+from .paths import checkReadBaseline
+from .schema import parameter
+from .types import ToolArgs, ToolContext, ToolRejected, builtinTool
 
 _GROUPS = ["-－—–−", '\"“”', "'‘’", ",，、", ".。", ":：", ";；", "(（", ")）", " \u00a0　"]
 _LOOKALIKE = {char: f"[{re.escape(group)}]" for group in _GROUPS for char in group}
 
 
-def _utf16_length(text: str) -> int:
-    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
-
-
 def _lookalike_match(raw: str, old: str) -> str | None:
-    if not old or _utf16_length(old) > 5000:
+    if not old or utf16_length(old) > 5000:
         return None
     pattern = "".join(_LOOKALIKE.get(char, re.escape(char)) for char in old)
     match = re.search(pattern, raw)
@@ -38,35 +34,28 @@ def buildEditHunk(raw: str, old: str, new: str, ctx: int = 3) -> list[str]:
     index = raw.find(old)
     if index < 0:
         return []
-    next_text = raw[:index] + new + raw[index + len(old):]
-    before = raw.split("\n")
-    after = next_text.split("\n")
-    start = raw[:index].count("\n") + 1
-    end_before = raw[:index + len(old)].count("\n") + 1
-    end_after = next_text[:index + len(new)].count("\n") + 1
+    start = raw.count("\n", 0, index) + 1
+    # 仅切出相邻的上下文行，避免为修改前后的整篇文件都分配行列表。
+    width = max(0, ctx) + 1
+    head = raw[:index].rsplit("\n", width)[-width:]
+    tail = raw[index + len(old):].split("\n", width)[:width]
+    prefix, suffix = head.pop(), tail.pop(0)
+    before = (prefix + old + suffix).split("\n")
+    after = (prefix + new + suffix).split("\n")
     rows: list[str] = []
-    for number in range(max(1, start - ctx), start):
-        rows.append(f" {number:4} {before[number - 1]}")
-    for number in range(start, end_before + 1):
-        rows.append(f"-{number:4} {before[number - 1]}")
-    for number in range(start, end_after + 1):
-        rows.append(f"+{number:4} {after[number - 1]}")
-    for number in range(end_after + 1, min(len(after), end_after + ctx) + 1):
-        rows.append(f" {number:4} {after[number - 1]}")
+    sections = ((" ", head, start - len(head)), ("-", before, start),
+                ("+", after, start), (" ", tail, start + len(after)))
+    for marker, lines, number in sections:
+        for i, line in enumerate(lines, number):
+            rows.append(f"{marker}{i:4} {line}")
     return rows
 
 
-async def _edit(args: dict[str, Any], ctx: ToolContext) -> str:
-    absolute = await approvedPath(ctx, args["path"], write=True)
-    result = await runRecoverableFileWrite(absolute, ctx, lambda: _prepare_edit(absolute, args, ctx))
-    if ctx.onFileWritten is not None:
-        ctx.onFileWritten(absolute)
-    if ctx.onFileAccessed is not None:
-        ctx.onFileAccessed(absolute)
-    return result
+async def _edit(args: ToolArgs, ctx: ToolContext) -> str:
+    return await runPreparedFileWrite(args, ctx, _prepare_edit)
 
 
-def _prepare_edit(absolute: str, args: dict[str, Any], ctx: ToolContext) -> PreparedFileWrite:
+def _prepare_edit(absolute: str, args: ToolArgs, ctx: ToolContext) -> PreparedFileWrite:
     if absolute not in ctx.readFiles:
         raise ToolRejected(f"编辑前请先用 Read 读过它:{args['path']}")
     checkReadBaseline(absolute, args["path"], ctx)
@@ -90,7 +79,7 @@ def _prepare_edit(absolute: str, args: dict[str, Any], ctx: ToolContext) -> Prep
     replacement = args["new_string"]
     start = raw.index(old)
     next_text = raw.replace(old, replacement)
-    start_line = raw[:start].count("\n") + 1
+    start_line = raw.count("\n", 0, start) + 1
     diff = "\n```diff\n" + "\n".join(buildEditHunk(raw, old, replacement)) + "\n```"
     if ctx.lang == "en":
         result = f"Edited {args['path']} ({count} replacement(s), line {start_line}){diff}"
@@ -103,24 +92,20 @@ def _prepare_edit(absolute: str, args: dict[str, Any], ctx: ToolContext) -> Prep
     return PreparedFileWrite(next_text, result, source_sha256=source, edit_merge=merge)
 
 
-editFileTool = Tool(
-    name="Edit",
-    description=(
-        "精确替换工作区文件中的文本。先用 Read 查看目标，然后把不带行号的原文本（含缩进和换行）放入 "
-        "old_string。默认只允许匹配一处；有多处时补上下文，确实要全部修改才设 replace_all。new_string "
-        "为空可删除匹配片段。保留文件现有风格，修改后核对实际差异。"
-    ),
-    descriptionEn=(
-        "Change part of a workspace file by exact match. Read it first, then supply "
-        "old_string with its original spacing and newlines, leaving out the displayed line "
-        "numbers. A single match is required by default. Include surrounding text to "
-        "disambiguate or set replace_all for an intentional bulk edit. An empty new_string "
-        "removes the match. Review the resulting diff."
-    ),
-    schema=objectSchema({
-        "path": {"type": "string", "description": "相对工作区根目录的文件路径"},
-        "old_string": {"type": "string", "description": "要被替换的原文(需唯一)"},
-        "new_string": {"type": "string", "description": "替换成的新文本"},
-        "replace_all": {"type": "boolean", "description": "是否替换全部出现"},
-    }, ["path", "old_string", "new_string"]), capability="write", handler=_edit,
+editFileTool = builtinTool(
+    "Edit", "write", _edit,
+    "精确替换工作区文件中的文本。先用 Read 查看目标，然后把不带行号的原文本（含缩进和换行）放入 "
+    "old_string。默认只允许匹配一处；有多处时补上下文，确实要全部修改才设 replace_all。new_string "
+    "为空可删除匹配片段。保留文件现有风格，修改后核对实际差异。",
+    "Change part of a workspace file by exact match. Read it first, then supply "
+    "old_string with its original spacing and newlines, leaving out the displayed line "
+    "numbers. A single match is required by default. Include surrounding text to "
+    "disambiguate or set replace_all for an intentional bulk edit. An empty new_string "
+    "removes the match. Review the resulting diff.",
+    {
+        "path": parameter("string", "相对工作区根目录的文件路径"),
+        "old_string": parameter("string", "要被替换的原文(需唯一)"),
+        "new_string": parameter("string", "替换成的新文本"),
+        "replace_all": parameter("boolean", "是否替换全部出现"),
+    }, required=["path", "old_string", "new_string"],
 )

@@ -2,15 +2,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from dataclasses import dataclass
-from importlib.resources import files
 from typing import Any, Literal
 
-from .schema import objectSchema
-from .types import Tool, ToolContext
+from .schema import toolText
+from .types import ToolArgs, ToolContext, builtinTool
 
-_TEXT = json.loads(files("ruocun.tools").joinpath("resources/agent.json").read_text("utf-8"))
+_TEXT = toolText("agent")
 
 
 @dataclass(frozen=True)
@@ -32,7 +30,7 @@ def normalizeModel(model: str | None) -> str | None:
     return "inherit" if selected.lower() == "inherit" else selected or None
 
 
-async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
+async def _handler(args: ToolArgs, ctx: ToolContext) -> str:
     if ctx.subagentDepth >= 1:
         return "子代理内不能再派子代理(不支持嵌套)。请自己完成这件事,或把它拆小后在结论里回报需要继续的部分。"
     runner = ctx.runAgent
@@ -114,9 +112,7 @@ _PROPERTIES: dict[str, dict[str, Any]] = {
 for _name, _property in _PROPERTIES.items():
     _property["description"] = _TEXT["properties"][_name]
 
-agentTool = Tool(
-    name="Agent",
-    description=_TEXT["description"], descriptionEn=_TEXT["descriptionEn"],
-    schema=objectSchema(_PROPERTIES, []), capability="plan", persistentEffect=True,
-    handler=_handler,
+agentTool = builtinTool(
+    "Agent", "plan", _handler, _TEXT["description"], _TEXT["descriptionEn"],
+    _PROPERTIES, persistentEffect=True,
 )

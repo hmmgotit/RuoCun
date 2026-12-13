@@ -1,12 +1,12 @@
 """实现前台 /memory 的审计和管理命令。"""
 
 import asyncio
+import re
 import shlex
 from pathlib import Path
 
 from ..tools.types import ToolRejected
 from .audit import formatAudit, gatherAudit
-from .project_clues import CLUE_KINDS
 from .project_store import ProjectMemory
 from .store import MemoryStore, isMemoryName
 
@@ -15,11 +15,11 @@ _USAGE = "用法:/memory delete <名> [名…](名见 /memory 审核报告)"
 _HISTORY_MUTATIONS = {"enable", "backfill", "grant", "revoke", "forget", "cloud", "rebuild"}
 
 
-def _targets(text: str) -> list[str] | None:
-    parts = text.split()
-    if len(parts) >= 2 and parts[0] == "/memory" and parts[1] in _DELETE:
-        return parts[2:]
-    return None
+def _targets(parts: list[str]) -> list[str] | None:
+    if len(parts) < 2 or parts[0] != "/memory" or parts[1] not in _DELETE:
+        return None
+    names = parts[2:]
+    return names if all(isMemoryName(name) for name in names) else []
 
 
 def isMutatingMemoryCommand(text: str) -> bool:
@@ -28,42 +28,35 @@ def isMutatingMemoryCommand(text: str) -> bool:
         if parts[2] == "history":
             return len(parts) >= 4 and parts[3].strip("\"'") in _HISTORY_MUTATIONS
         return parts[2] not in {"status", "list", "show"}
-    targets = _targets(text)
-    return bool(targets and all(isMemoryName(target) for target in targets))
+    return bool(_targets(parts))
 
 
-def _project_command(raw: str, project: ProjectMemory) -> str:
+def projectArgs(text: str) -> list[str]:
+    # 与 shlex 的四种空白保持一致，包含引号或其它空白时走完整解析。
+    if not re.search(r"""['"]|[^\S \t\r\n]""", text):
+        return text.split()[2:]
+    return [w[1:-1] if w[:1] in {'"', "'"} and w[-1:] == w[:1] else w
+            for w in shlex.split(text, posix=False)[2:]]
+
+
+def _project_command(raw: str | list[str], project: ProjectMemory) -> str:
     from .project_search import formatProjectRecord
 
     try:
-        args = [word[1:-1] if word[:1] in {'"', "'"} and word[-1:] == word[:1] else word
-                for word in shlex.split(raw, posix=False)][2:]
+        args = projectArgs(raw) if isinstance(raw, str) else raw
         if args == ["enable"]:
             project.enable()
             return "已开启当前工作区的工程记忆。"
         if not project.enabled:
             return "当前工作区尚未开启工程记忆。"
-        if args == ["list"]:
-            entries = [formatProjectRecord(project, item)
-                       if item.kind in CLUE_KINDS or item.remote_source is not None or (project.remote_checks is not None and item.source_hash)
-                       else f"{item.id} v{item.version} [{item.kind}] {item.text}" for item in project.visible()]
-            return "\n".join(entries) or "暂无工程记忆。"
         match args:
+            case ["list"]:
+                return "\n".join(formatProjectRecord(project, item, view="list") for item in project.visible()) or "暂无工程记忆。"
             case [] | ["status"]:
                 return project.status()
             case ["quota", quantity]:
                 project.set_quota(int(quantity))
                 return "已设置项目工程记忆内容配额。\n" + project.status()
-            case ["show", identity]:
-                entry = project.get(identity)
-                if entry is None:
-                    return "未找到有效工程记忆。"
-                project.touch(entry.id, entry.version)
-                if entry.kind in CLUE_KINDS or entry.remote_source is not None or (project.remote_checks is not None and entry.source_hash):
-                    return formatProjectRecord(project, entry)
-                return (f"{entry.id} v{entry.version} [{entry.kind}]\n来源：{entry.workspace} · "
-                        f"{entry.source_description() or entry.source_id} · {entry.source_status()}\n"
-                        f"适用条件：{entry.condition or '按当前任务核对'}\n{entry.text}")
             case ["link", path]:
                 project.link(Path(path))
                 return f"已关联：{project.cwd} 读取 {path}。"
@@ -72,18 +65,18 @@ def _project_command(raw: str, project: ProjectMemory) -> str:
             case ["publish", identity, path]:
                 return (f"已发布 {identity}：{project.cwd} → {path}。" if project.publish(identity, Path(path))
                         else "未发布：仅能发布本项目经核实且来源有效的结论或规则。")
-            case ["forget", identity]:
-                entry = project.get(identity, for_management=True)
+            case ["show" | "forget", identity] | ["correct", identity, _, *_]:
+                entry = project.get(identity) if args[0] == "show" else project.get(identity, for_management=True)
                 if entry is None:
                     return "未找到有效工程记忆。"
-                if project.forget(identity, expected_version=entry.version):
-                    return f"已撤回 {identity} v{entry.version}，本项目和引用方的新检索均失效。"
-                return "受保护或版本已变。"
-            case ["correct", identity, *words] if words:
-                entry = project.get(identity, for_management=True)
-                if entry is None:
-                    return "未找到有效工程记忆。"
-                if project.correct(identity, " ".join(words), expected_version=entry.version):
+                if args[0] == "show":
+                    project.touch(entry.id, entry.version)
+                    return formatProjectRecord(project, entry, view="show")
+                if args[0] == "forget":
+                    if project.forget(identity, expected_version=entry.version):
+                        return f"已撤回 {identity} v{entry.version}，本项目和引用方的新检索均失效。"
+                    return "受保护或版本已变。"
+                if project.correct(identity, " ".join(args[2:]), expected_version=entry.version):
                     return "已更正工程记忆。"
                 return "未更正：条目受保护、版本已变、内容或配额不符合要求。"
         return ("用法：/memory project enable|status|list|quota <字节>|link <目录>|unlink <目录>|"
@@ -100,14 +93,14 @@ async def memoryCommand(text: str, store: MemoryStore, project: ProjectMemory | 
         return None
     if len(parts) >= 2 and parts[1] == "project" and project is not None:
         return await asyncio.to_thread(_project_command, text, project)
-    targets = _targets(text)
+    targets = _targets(parts)
     if targets is None:
         today = store.today()
         report = formatAudit(await gatherAudit(store, today), today)
         if parts == ["/memory"] and project is not None and project.enabled:
             return report + "\n" + await asyncio.to_thread(project.status) + "\n/memory project status 查看索引状态。"
         return report
-    if not targets or not all(isMemoryName(target) for target in targets):
+    if not targets:
         return _USAGE
     done, missing, readonly, locked = [], [], [], []
     refusals = []

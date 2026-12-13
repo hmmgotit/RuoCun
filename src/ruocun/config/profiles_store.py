@@ -48,10 +48,8 @@ def loadProfiles(file: str | Path) -> ProfilesConfig:
 def saveProfiles(file: str | Path, cfg: ProfilesConfig) -> None:
     """将账户配置保存为 v2，保留传入的扩展字段。"""
     path = Path(file).absolute()
-    if sys.platform == "win32":
-        path.parent.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
+    parent = path.parent.parent if sys.platform == "win32" else path.parent
+    parent.mkdir(parents=True, exist_ok=True)
     with PrivateDirectory(path.parent) if sys.platform == "win32" else nullcontext():
         _save_profiles(path, cfg)
 
@@ -70,14 +68,13 @@ def _save_profiles(path: Path, cfg: ProfilesConfig) -> None:
     merged["version"] = cfg.get("version", 2)
     merged["activeProfile"] = cfg.get("activeProfile", "default")
     merged["profiles"] = cfg.get("profiles", {})
-    if "onboardingComplete" in cfg:
-        merged["onboardingComplete"] = cfg["onboardingComplete"]
-    else:
+    if "onboardingComplete" not in cfg:
         merged.pop("onboardingComplete", None)
+    data = json.dumps(merged, ensure_ascii=False, indent=2)
     if sys.platform == "win32":
-        atomic_publish(path, json.dumps(merged, ensure_ascii=False, indent=2).encode("utf-8"))
+        atomic_publish(path, data.encode("utf-8"))
         return
-    path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    path.write_text(data, encoding="utf-8")
     try:
         path.chmod(0o600)
     except OSError:

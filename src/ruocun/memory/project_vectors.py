@@ -9,15 +9,18 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
+from itertools import islice
+from operator import mul
 from pathlib import Path
+from typing import TypeVar
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .project_encoder import encode_local, model_files, normalize
-from .project_store import ProjectMemory
+from .project_store import ProjectMemory, _has_table
 from .secrets import findSecrets
 
 _GUIDE = ("可手动从 intfloat/multilingual-e5-small 的 onnx 目录准备 model.onnx 和 tokenizer.json，"
@@ -36,6 +39,17 @@ class VectorSource:
     text: str
     source_status: Callable[[], str] | None = None
 
+    def embedding_text(self) -> str:
+        return self.text
+
+
+_Document = TypeVar("_Document")
+
+
+def _batches(pending: Iterator[_Document]) -> Iterator[list[_Document]]:
+    while batch := list(islice(pending, 12)):
+        yield batch
+
 
 @dataclass(frozen=True, slots=True)
 class _Profile:
@@ -51,11 +65,11 @@ def _default_local_profile(project: ProjectMemory) -> _Profile:
 
 
 def _profile(project: ProjectMemory, *, allow_history: bool = False) -> _Profile:
-    if not allow_history and not project.enabled:
-        return _default_local_profile(project)
     try:
-        with project.index_connection(allow_disabled=allow_history) as conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pm_vector_config'").fetchone():
+        if not project._database.exists():
+            return _default_local_profile(project)
+        with project._connection() as conn:
+            if (allow_history or project._enabled(conn)) and _has_table(conn, "pm_vector_config"):
                 row = conn.execute("SELECT mode,model,endpoint,key_env,generation FROM pm_vector_config WHERE owner=?",
                                    (project.workspace_key,)).fetchone()
                 if row:
@@ -106,9 +120,9 @@ def configureVectors(project: ProjectMemory, mode: str, *, model: str = "", endp
             path = Path(model)
             if not path.is_absolute() or str(path).startswith("\\\\"):
                 raise ValueError("请使用本机模型的绝对路径。")
+            model = str(path)
         else:
-            path = project.user_root / "models" / "multilingual-e5-small"
-        model = str(path)
+            model = _default_local_profile(project).model
     if mode == "off":
         model = ""
     with project.index_connection(write=True, allow_disabled=allow_history) as conn:
@@ -180,62 +194,63 @@ def _encode(profile: _Profile, signature: str, texts: list[str], query: bool = F
     return encode_local(profile.model, signature, texts, query=query)
 
 
-def _vectors(project: ProjectMemory, profile: _Profile, signature: str, sources: list[VectorSource],
+def _vectors(project: ProjectMemory, profile: _Profile, signature: str, sources: Sequence[VectorSource],
              query: str | None, live: Callable[[], set[tuple[str, str]]], deadline: float) -> dict[str, float]:
     owner = project.workspace_key
     with project.index_connection(write=True) as conn:
         conn.execute(_INDEX)
         rows = conn.execute("SELECT identity,version,embedding FROM pm_vector_index WHERE owner=? AND profile=?",
                             (owner, signature)).fetchall()
-    cache = {(row[0], row[1]): json.loads(row[2]) for row in rows}
+    cache = {(identity, version): json.loads(embedding) for identity, version, embedding in rows}
+    del rows
+    remote = profile.mode == "remote"
+
+    def current(items: list[VectorSource]) -> list[VectorSource]:
+        # 外部编码要发送正文；数据库仍有这一版本，不代表远端文件仍可核对。
+        if remote:
+            items = [s for s in items if s.source_status is None or s.source_status() == "来源一致"]
+        active = live()
+        return [s for s in items if (s.identity, s.version) in active]
+
     active = live()
     sources = [s for s in sources if (s.identity, s.version) in active and (
-        profile.mode != "remote" or ((s.identity.startswith("pm-") or s.identity.startswith("project/"))
-                                     and not findSecrets(s.text)))]
-    missing = [s for s in sources if (s.identity, s.version) not in cache]
-    for start in range(0, len(missing), 12):
-        batch = missing[start:start + 12]
-        if profile.mode == "remote":
-            # 外部编码要发送正文；数据库仍有这一版本，不代表远端文件仍可核对。
-            batch = [s for s in batch if s.source_status is None or s.source_status() == "来源一致"]
-            active = live()
-            batch = [s for s in batch if (s.identity, s.version) in active]
+        not remote or (s.identity.startswith(("pm-", "project/")) and not findSecrets(s.embedding_text())))]
+    missing = (s for s in sources if (s.identity, s.version) not in cache)
+    for batch in _batches(missing):
+        if remote:
+            batch = current(batch)
         if not batch:
             continue
         if _profile(project) != profile:
             return {}
-        embeddings = _encode(profile, signature, [s.text for s in batch])
+        embeddings = _encode(profile, signature, [s.embedding_text() for s in batch])
         with project.index_connection(write=True) as conn:
-            current = conn.execute("SELECT generation FROM pm_vector_config WHERE owner=?", (owner,)).fetchone() if (
-                conn.execute("SELECT 1 FROM sqlite_master WHERE name='pm_vector_config'").fetchone()) else None
-            if (current[0] if current else "") != profile.generation:
+            config = conn.execute("SELECT generation FROM pm_vector_config WHERE owner=?", (owner,)).fetchone() if (
+                _has_table(conn, "pm_vector_config", table_only=False)) else None
+            if (config[0] if config else "") != profile.generation:
                 return {}
             active = live()
             valid = [(s, v) for s, v in zip(batch, embeddings, strict=True) if (s.identity, s.version) in active]
             conn.executemany("INSERT OR REPLACE INTO pm_vector_index VALUES(?,?,?,?,?)",
                              ((owner, signature, s.identity, s.version, json.dumps(v)) for s, v in valid))
-        cache.update({(s.identity, s.version): v for s, v in valid})
-    if query is None or (profile.mode == "remote" and (time.monotonic() >= deadline or findSecrets(query))):
+        cache.update(((s.identity, s.version), v) for s, v in valid)
+    if query is None or (remote and (time.monotonic() >= deadline or findSecrets(query))):
         return {}
-    sources = [s for s in sources if (s.identity, s.version) in cache]
-    if profile.mode == "remote":
-        sources = [s for s in sources if s.source_status is None or s.source_status() == "来源一致"]
-    active = live()
-    sources = [s for s in sources if (s.identity, s.version) in active]
-    if not sources or _profile(project) != profile or (profile.mode == "remote" and time.monotonic() >= deadline):
+    sources = current([s for s in sources if (s.identity, s.version) in cache])
+    if not sources or _profile(project) != profile or (remote and time.monotonic() >= deadline):
         return {}
     q = _encode(profile, signature, [query], query=True)[0]
     result = {}
     for s in sources:
         v = cache.get((s.identity, s.version))
         if v and len(v) == len(q):
-            similarity = math.fsum(a*b for a, b in zip(q, v))
+            similarity = math.fsum(map(mul, q, v))
             if similarity >= 0.84:
                 result[s.identity] = similarity
     return result
 
 
-async def semanticScores(project: ProjectMemory, sources: list[VectorSource], query: str | None,
+async def semanticScores(project: ProjectMemory, sources: Sequence[VectorSource], query: str | None,
                          live: Callable[[], set[tuple[str, str]]], *, timeout: float = 0.40,
                          allow_remote: bool = True) -> dict[str, float]:
     try:

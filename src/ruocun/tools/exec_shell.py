@@ -28,6 +28,7 @@ from ..platform.shell_plan import buildShellPlan
 from .execute import ShellToolOutput
 from .paths import classifyPath
 from .sandbox import directoryLease, prepareShellExecutionPlan
+from .schema import parameter
 from .test_action import (
     TEST_ACTION_SCHEMA,
     TestReceipt,
@@ -116,11 +117,6 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
     elif "command" not in args:
         raise ToolRejected("Bash 需要 command 或 test 参数。")
     lease = directoryLease(args, ctx, background=bool(args.get("background")))
-    if "stdoutFile" in args and ctx.shellTask is not None and lease is None:
-        try:
-            lease = ctx.shellTask().acquire(ctx.signal)
-        except ValueError as error:
-            raise ToolRejected(str(error)) from error
     parent_id = None
     try:
         if "stdoutFile" in args:
@@ -216,11 +212,7 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
         if "stdoutFile" in args:
             target = outputTarget(args)
             plan = replace(plan, stdoutFile=str(target), stdoutParentIdentity=parent_id)
-        execution_plan = await prepareShellExecutionPlan(replace(plan, timeoutMs=args.get("timeout_ms")),
-                                                        ctx, args.get("additionalWriteDirectories"),
-                                                        scope=args.get("writeScope", "once"),
-                                                        privateLoopback=args.get("privateLoopback", False),
-                                                        description=args.get("description", ""))
+        execution_plan = await prepareShellExecutionPlan(replace(plan, timeoutMs=args.get("timeout_ms")), ctx, options=args)
     if background and ctx.managedShell is None:
         return "首版不支持 background=true；命令未执行。请使用前台执行。"
     if background and os.name != "nt":
@@ -232,20 +224,6 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
     source = relative_name(recording["source"]) if recording and "source" in recording else ""
     pytest_addopts = dict(execution_plan.environment).get("PYTEST_ADDOPTS", "")
     before, check_before = test_fingerprints(root, recording, ctx.projectSourceReadable, pytest_addopts=pytest_addopts)
-    if plan.wslDistribution is None and ctx.managedShell is not None and (os.name == "nt" or background):
-        try:
-            managed = await ctx.managedShell.execute(execution_plan, execution_signal, background=background,
-                                                     onOutput=output_callback, sandbox_enabled=sandbox_enabled,
-                                                     lease=lease, prepared=True)
-        except ShellOutputDenied as error:
-            if backup_notice:
-                raise ToolRejected(f"{backup_notice}\n{error} 已生成备份，本次停止。") from error
-            raise
-        if isinstance(managed, str):
-            return (backup_notice + "\n" if backup_notice else "") + managed
-        result = managed
-    else:
-        result = None
     loop = asyncio.get_running_loop()
     observer_error: str | None = None
 
@@ -260,24 +238,34 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
     def enqueue(stream: Literal["stdout", "stderr"], text: str) -> None:
         loop.call_soon_threadsafe(deliver, stream, text)
 
-    if result is None:
-        execution = asyncio.create_task(asyncio.to_thread(
-            run_foreground_plan, execution_plan, execution_signal, onOutput=enqueue if output_callback is not None else None,
-        ))
-        try:
-            result = await asyncio.shield(execution)
-        except asyncio.CancelledError:
-            execution_signal.set()
-            await execution  # 等待真正的进程树退出后，再结束本地等待。
-            raise
-        except ShellOutputDenied as error:
-            if backup_notice:
-                raise ToolRejected(f"{backup_notice}\n{error} 已生成备份，本次停止。") from error
-            raise
-        except ShellLaunchRejected as error:
-            raise ToolRejected(str(error)) from error
-        except FileNotFoundError as error:
-            raise ToolRejected("Shell 启动文件或工作目录不可用，命令未执行。") from error
+    try:
+        if plan.wslDistribution is None and ctx.managedShell is not None and (os.name == "nt" or background):
+            result = await ctx.managedShell.execute(
+                execution_plan, execution_signal, background=background, onOutput=output_callback,
+                sandbox_enabled=sandbox_enabled, lease=lease, prepared=True,
+            )
+            if isinstance(result, str):
+                return (backup_notice + "\n" if backup_notice else "") + result
+        else:
+            execution = asyncio.create_task(asyncio.to_thread(
+                run_foreground_plan, execution_plan, execution_signal, onOutput=enqueue if output_callback is not None else None,
+            ))
+            try:
+                result = await asyncio.shield(execution)
+            except asyncio.CancelledError:
+                execution_signal.set()
+                await execution  # 等待真正的进程树退出后，再结束本地等待。
+                raise
+            except ShellOutputDenied:
+                raise
+            except ShellLaunchRejected as error:
+                raise ToolRejected(str(error)) from error
+            except FileNotFoundError as error:
+                raise ToolRejected("Shell 启动文件或工作目录不可用，命令未执行。") from error
+    except ShellOutputDenied as error:
+        if backup_notice:
+            raise ToolRejected(f"{backup_notice}\n{error} 已生成备份，本次停止。") from error
+        raise
     ctx.pendingUnverifiedWrites.clear()
     if (recording and ctx.toolCallId and ctx.projectTestReceipts is not None and not result.aborted
             and not result.timedOut and isinstance(result.code, int) and result.code not in {125, 126, 127, 9009}):
@@ -344,19 +332,18 @@ execShellTool = Tool(
         "type": "object",
         "properties": {
             "test": TEST_ACTION_SCHEMA,
-            "command": {"type": "string", "description": "要执行的Shell命令；Windows默认cmd，其他解释器显式调用"},
+            "command": parameter("string", "要执行的Shell命令；Windows默认cmd，其他解释器显式调用"),
             "shell": {"type": "string", "enum": ["native", "linux"],
                       "description": "Windows 下需要任务内 TCP 服务的前台测试选 linux，使用 WSL2 /bin/sh 和独立回环。服务及客户端须在同次调用中启动。native 使用原生 Shell。"},
-            "description": {"type": "string", "description": "命令的语义描述（用于审计日志）"},
-            "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "可选的本次命令及其子进程时限，单位毫秒。"},
-            "stdoutFile": {"type": "string", "minLength": 1,
-                           "description": "原生前台命令的标准输出写入此绝对路径的新文件。适合生成报告，不覆盖已有文件。"},
+            "description": parameter("string", "命令的语义描述（用于审计日志）"),
+            "timeout_ms": parameter("integer", "可选的本次命令及其子进程时限，单位毫秒。", minimum=1, maximum=2147483647),
+            "stdoutFile": parameter("string", "原生前台命令的标准输出写入此绝对路径的新文件。适合生成报告，不覆盖已有文件。", minLength=1),
             "hostRetry": {"type": "string", "minLength": 32, "maxLength": 32,
                           "description": "在支持宿主重试的后端，以同一命令和输出参数申请单次宿主执行。填写原拒绝返回的凭据。"},
-            "background": {"type": "boolean", "description": "true启动为可重连后台Shell，默认false"},
+            "background": parameter("boolean", "true启动为可重连后台Shell，默认false"),
             "writeScope": {"type": "string", "enum": ["once", "task", "background"],
                            "description": "额外目录默认仅限本次，task 在当前任务内复用，background 明确授权本次后台进程树。"},
-            "privateLoopback": {"type": "boolean", "description": "请求仅本次沙箱运行内的 TCP 回环。"},
+            "privateLoopback": parameter("boolean", "请求仅本次沙箱运行内的 TCP 回环。"),
             "additionalWriteDirectories": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 8,
                                            "description": "请求额外可写的绝对目录；按权限模式及 writeScope 审批。WSL2 中按顺序映射到 /grants/1、/grants/2 等。"},
         },

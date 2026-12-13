@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 import os
 import re
@@ -19,6 +18,8 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from ..config.compat import resolve_env
+from ..json_codec import json_bytes as _json_bytes
+from ..json_codec import readJson
 from ..permissions.engine import matchesIfClause
 from ..permissions.secrets import redactSecrets
 from ..platform.file_contract import AtomicFileError
@@ -73,15 +74,6 @@ def _string(value: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _invalid_constant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant: {value}")
-
-
-def _json_bytes(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
-        "utf-8", errors="backslashreplace")
-
-
 def parseHookOutput(stdout: str, stderr: str, code: int) -> HookOutcome:
     if code == 2:
         return HookOutcome(block=True, reason=(stderr or stdout).strip())
@@ -89,7 +81,7 @@ def parseHookOutput(stdout: str, stderr: str, code: int) -> HookOutcome:
     if code != 0 or not text:
         return HookOutcome()
     try:
-        raw = json.loads(text, parse_constant=_invalid_constant)
+        raw = readJson(text)
     except ValueError:
         return HookOutcome(additional_context=text)
     if raw is None:
@@ -115,7 +107,7 @@ def loadHooks(refs: Sequence[HookFileRef]) -> list[HookSpec]:
     specs: list[HookSpec] = []
     for ref in refs:
         try:
-            raw = json.loads(ref.path.read_text("utf-8"), parse_constant=_invalid_constant)
+            raw = readJson(ref.path.read_text("utf-8"))
         except (OSError, ValueError):
             continue
         if not isinstance(raw, dict):
@@ -157,8 +149,10 @@ def selectHooks(
             if not target:
                 continue
             # 把 JavaScript 正则的命名分组转换为 Python 写法，并沿用 ASCII 字符类。
-            pattern = re.sub(r"\(\?<([A-Za-z_]\w*)>", r"(?P<\1>", spec.matcher)
-            pattern = re.sub(r"\\k<([A-Za-z_]\w*)>", r"(?P=\1)", pattern)
+            pattern = spec.matcher
+            if "(?<" in pattern or "\\k<" in pattern:
+                pattern = re.sub(r"\(\?<([A-Za-z_]\w*)>", r"(?P<\1>", pattern)
+                pattern = re.sub(r"\\k<([A-Za-z_]\w*)>", r"(?P=\1)", pattern)
             try:
                 if re.search(pattern, target, re.ASCII) is None:
                     continue
@@ -237,17 +231,13 @@ class HookRuntime:
 
     async def _command(self, spec: HookSpec, event: str, ctx: RunCtx, signal: threading.Event) -> ForegroundResult:
         assert spec.command is not None
-        env = dict(self.env)
-        env.update(RUOCUN_HOOK_EVENT=event, CLAUDE_PROJECT_DIR=ctx.cwd)
-        if ctx.tool_name:
-            env["RUOCUN_TOOL_NAME"] = ctx.tool_name
-        else:
-            env.pop("RUOCUN_TOOL_NAME", None)
-        if spec.plugin_root:
-            env.update(CLAUDE_PLUGIN_ROOT=spec.plugin_root, RUOCUN_PLUGIN_ROOT=spec.plugin_root)
-        else:
-            for name in ("CLAUDE_PLUGIN_ROOT", "RUOCUN_PLUGIN_ROOT"):
-                env.pop(name, None)
+        env = {**self.env, "RUOCUN_HOOK_EVENT": event, "CLAUDE_PROJECT_DIR": ctx.cwd}
+        for key, value in (("RUOCUN_TOOL_NAME", ctx.tool_name), ("CLAUDE_PLUGIN_ROOT", spec.plugin_root),
+                           ("RUOCUN_PLUGIN_ROOT", spec.plugin_root)):
+            if value:
+                env[key] = value
+            else:
+                env.pop(key, None)
         process_signal = _HookSignal(signal, spec.timeout)
         plan = buildShellPlan(spec.command, ctx.cwd, analyze=False, environ=env)
         task = asyncio.create_task(asyncio.to_thread(

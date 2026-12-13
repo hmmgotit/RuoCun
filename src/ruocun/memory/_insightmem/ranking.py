@@ -6,16 +6,19 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from operator import itemgetter
 
 from .config import CodingConfig, stable_id
 from .content import typed_factor
 from .evidence import candidate_order, prepare_sources
 from .filter import low_information
-from .lexical import LexicalFeatureCache
+from .lexical import bm25
 from .numeric import cosine
 from .parse import code_tokens
 from .selection import select
 from .types import Chunk, MemoryHit, Span
+
+_START, _END = itemgetter("start_char"), itemgetter("end_char")
 
 
 def message_behavior(role: str, kind: str, text: str) -> tuple[bool, float]:
@@ -60,74 +63,47 @@ def rank_sources(
                 if len(seen) >= scan_limit or len(unique) >= depth:
                     return
 
+    views = sorted(chunks, key=lambda chunk: stable_id("source-view", chunk["chunk_id"]))
+
+    raw = bm25((chunk["raw_content"] for chunk in chunks), query)
+    by_raw = {c["chunk_id"]: score for c, score in zip(chunks, raw, strict=True)}
+
+    # Stable order preserves input index for raw ties and source-view ID for
+    # code ties. Yield candidates only as far as the fusion limits require.
+    def positive(values: list[float]) -> list[int]:
+        return sorted((i for i, score in enumerate(values) if score > 0), key=values.__getitem__, reverse=True)
+
+    fuse((chunks[i]["chunk_id"],) for i in positive(raw))
+    expanded = bm25((" ".join(code_tokens(c["raw_content"])) for c in views),
+                    " ".join(code_tokens(query)))
     by_message: defaultdict[str, list[Chunk]] = defaultdict(list)
     for chunk in chunks:
         by_message[chunk["message_id"]].append(chunk)
-    view_ids = {
-        chunk["chunk_id"]: stable_id("source-view", chunk["chunk_id"])
-        for chunk in chunks
-    }
-    views = sorted(chunks, key=lambda chunk: view_ids[chunk["chunk_id"]])
+    # 只在候选参与融合时取同一消息的重叠区间，避免为每片原文常驻一份邻居列表。
+    for group in by_message.values():
+        group.sort(key=_START)
 
-    # Reuse corpus-wide BM25 statistics within the snapshot. Original text from
-    # this snapshot is released when rank_sources returns.
-    lexical_cache = LexicalFeatureCache(max_entries=0)
-    raw = lexical_cache.score("raw", [chunk["raw_content"] for chunk in chunks], query)
-    by_raw = {
-        chunk["chunk_id"]: value for chunk, value in zip(chunks, raw, strict=True)
-    }
-
-    fuse(
-        [
-            [chunks[i]["chunk_id"]]
-            for i in sorted(range(len(chunks)), key=lambda i: (-raw[i], i))
-            if raw[i] > 0
-        ]
-    )
-    expanded = lexical_cache.score(
-        "views",
-        [" ".join(code_tokens(view["raw_content"])) for view in views],
-        " ".join(code_tokens(query)),
-    )
-    view_chunks: dict[str, list[Chunk]] = {}
-    for message_chunks in by_message.values():
-        ordered = sorted(message_chunks, key=lambda item: item["start_char"])
-        starts = [item["start_char"] for item in ordered]
-        ends = [item["end_char"] for item in ordered]
-        for view in ordered:
-            left = bisect_right(ends, view["start_char"])
-            right = bisect_left(starts, view["end_char"])
-            view_chunks[view["chunk_id"]] = ordered[left:right]
+    def neighbors(view: Chunk) -> list[Chunk]:
+        group = by_message[view["message_id"]]
+        left = bisect_right(group, view["start_char"], key=_END)
+        right = bisect_left(group, view["end_char"], key=_START)
+        return group[left:right]
 
     def code_order(c: Chunk) -> tuple[float, int, int]:
         return -by_raw[c["chunk_id"]], c["message_index"], c["ordinal"]
 
-    fuse(
-        [
-            [
-                c["chunk_id"]
-                for c in sorted(view_chunks[views[i]["chunk_id"]], key=code_order)
-            ]
-            for i in sorted(
-                range(len(views)),
-                key=lambda i: (-expanded[i], view_ids[views[i]["chunk_id"]]),
-            )
-            if expanded[i] > 0
-        ]
-    )
+    fuse([c["chunk_id"] for c in sorted(neighbors(views[i]), key=code_order)]
+         for i in positive(expanded))
     if query_vector:
+        view_order = {chunk["chunk_id"]: i for i, chunk in enumerate(views)}
         dense = {
             identity: cosine(vector, query_vector)
             for identity, vector in vectors.items()
-            if len(vector) == len(query_vector) and identity in view_chunks
+            if len(vector) == len(query_vector) and identity in chunk_by_id
         }
-        fuse(
-            [
-                sorted(chunk["chunk_id"] for chunk in view_chunks[identity])
-                for identity in sorted(dense, key=lambda i: (-dense[i], view_ids[i]))
-                if dense[identity] >= dense_threshold
-            ]
-        )
+        fuse(sorted(chunk["chunk_id"] for chunk in neighbors(chunk_by_id[identity]))
+             for identity in sorted(dense, key=lambda i: (-dense[i], view_order[i]))
+             if dense[identity] >= dense_threshold)
 
     def order(identity: str) -> tuple[float, int, int, int, int, str]:
         chunk = chunk_by_id[identity]
@@ -146,12 +122,7 @@ def rank_sources(
         for identity in ranked
         if not text_behavior[chunk_by_id[identity]["message_id"]][0]
     ]
-    pool, provenance, bundles = prepare_sources(ranked[:depth], chunks, scores, config)
-    type_factors = {
-        hit.id: max(text_behavior[span[0]][1] for span in provenance[hit.id])
-        for hit in pool
-    }
-    return [
-        (hit, provenance[hit.id][0])
-        for hit in select(query, pool, top_k, provenance, bundles, type_factors)
-    ]
+    pool, provenance, bundles = prepare_sources(ranked[:depth], chunk_by_id, scores, config)
+    type_factors = {key: text_behavior[span[0]][1] for key, span in provenance.items()}
+    selected = select(query, pool, top_k, provenance, bundles, type_factors)
+    return [(hit, provenance[hit.id]) for hit in selected]

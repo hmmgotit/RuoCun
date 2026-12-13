@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 import asyncio
-import shlex
 from collections.abc import Callable
 
-from ..memory.command import memoryCommand
+from ..memory.command import _project_command, projectArgs
 from ..memory.project_search import rebuildProjectIndex
 from ..memory.project_store import ProjectMemory
 from ..memory.project_vectors import configureVectors, vectorStatus
@@ -21,23 +20,21 @@ async def projectCommand(
     if text.split()[:2] != ["/memory", "project"]:
         return None
     try:
-        words = shlex.split(text, posix=False)
-        args = [w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in (chr(34), "'") else w for w in words[2:]]
+        args = projectArgs(text)
         if args[:1] == ["history"]:
             from .project_history_command import project_history_command
 
             return await project_history_command(args[1:], project, runtime, redact_query=redact_query)
+        history_enabled = False
         if not args or args[0] in {"status", "enable", "vectors"}:
             from ..memory.history_store import HistoryStore
 
             history_enabled = await asyncio.to_thread(lambda: HistoryStore(project).enabled)
-        else:
-            history_enabled = False
         if args in ([], ["status"], ["enable"]):
-            status = await memoryCommand(text, store, project=project)
-            return ((status or "") + "\n" + await asyncio.to_thread(vectorStatus, project, allow_history=history_enabled)
+            status = await asyncio.to_thread(_project_command, args, project)
+            return (status + "\n" + await asyncio.to_thread(vectorStatus, project, allow_history=history_enabled)
                     + "\n/memory project history status 查看历史原文检索。")
-        if not args or args[0] not in ("backfill", "vectors"):
+        if args[0] not in ("backfill", "vectors"):
             return None
         if not project.enabled and (args[0] != "vectors" or not history_enabled):
             return "当前工作区尚未开启工程记忆。"

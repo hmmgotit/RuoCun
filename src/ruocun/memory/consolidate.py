@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from collections.abc import Callable, Sequence
@@ -11,12 +10,13 @@ from threading import Event
 from typing import Literal, NotRequired, TypedDict, cast
 
 from ..client.types import StreamChatOptions
+from ..json_codec import jsonReader
 from ..tools.types import ToolRejected
 from .distill import ModelCall
 from .memory_audit import ConsolidationAudit
 from .secrets import findSecrets
-from .store import MemoryEntry, MemoryStore, dedupKey, slug
-from .types import Memory, MemoryType, Scope, newMemory
+from .store import MemoryEntry, MemoryStore, findMemory, slug
+from .types import MEMORY_TYPES, Memory, MemoryType, Scope, newMemory, revisedMemory
 
 
 class CanonicalMemory(TypedDict):
@@ -38,8 +38,7 @@ class ConsolidationPlan(TypedDict):
     groups: list[ConsolidationGroup]
 
 
-def _rejectConstant(value: str) -> None:
-    raise ValueError("无效 JSON 数字")
+_readJson = jsonReader("无效 JSON 数字")
 
 
 def _parseGroup(raw: object) -> ConsolidationGroup | None:
@@ -72,7 +71,7 @@ def parseConsolidationPlan(raw: str) -> ConsolidationPlan:
     body = re.search(r"\{[\s\S]*\}", fence[1] if fence else raw)
     if body:
         try:
-            data = json.loads(body[0], parse_constant=_rejectConstant)
+            data = _readJson(body[0])
         except ValueError:
             return {"groups": []}
         if isinstance(data, dict) and isinstance(data.get("groups"), list):
@@ -149,19 +148,17 @@ def _origin(memory: Memory) -> tuple[str | None, str | None, str | None]:
     return memory.source, memory.sourceHash, memory.origin
 
 
-def _canonical(
-    proposal: CanonicalMemory, name: str, base: Memory, today: str, *, existing: bool,
-) -> Memory:
+def _canonical(proposal: CanonicalMemory, name: str, base: Memory, today: str, *, existing: bool) -> Memory:
     importance = proposal.get("importance", 5)
     if isinstance(importance, float) and not math.isfinite(importance):
         importance = 5
-    confidence = proposal.get("confidence", base.confidence) if not existing else base.confidence
+    if existing:
+        return revisedMemory(base, proposal["title"], proposal["text"], today, importance)
+    confidence = proposal.get("confidence", base.confidence)
     if confidence is not None and not 0 <= confidence <= 1:
         confidence = base.confidence
     return replace(base, name=name, title=proposal["title"] or base.title, text=proposal["text"],
-                   created=base.created if existing else today, lastUsed=today,
-                   importance=max(base.importance, importance) if existing else importance,
-                   confidence=confidence, uses=base.uses + 1 if existing else 0)
+                   created=today, lastUsed=today, uses=0, importance=importance, confidence=confidence)
 
 
 def _cancelled(signal: Event | None) -> bool:
@@ -190,20 +187,17 @@ async def applyConsolidationPlan(
         targets = [original[name] for name in names if name in original]
         proposal = group["canonical"]
         name = slug(proposal["title"] or proposal["text"])
-        expected = next((entry for entry in original.values()
-                         if entry.memory.name == name or dedupKey(entry.memory) == name), None)
+        expected = findMemory(original.values(), name)
         if targets:
             if len(targets) != len(names):
                 continue
             base = expected.memory if expected is not None else targets[0].memory
         else:
             # 计划中的旧记录均未解析到时，仍可按计划独立新增一条。
-            if expected is not None or name in used or any(
-                entry.memory.name == name or dedupKey(entry.memory) == name for entry in current.values()
-            ):
+            if expected is not None or name in used or findMemory(current.values(), name) is not None:
                 continue
             kind = proposal.get("type", "user")
-            if kind not in ("user", "feedback", "semantic", "procedural", "episodic"):
+            if kind not in MEMORY_TYPES:
                 kind = "user"
             base = newMemory(name=name, text=proposal["text"], type=cast(MemoryType, kind), today=today)
         anchors = targets + ([expected] if expected is not None else [])
@@ -211,8 +205,7 @@ async def applyConsolidationPlan(
         if any(entry.memory.locked or _origin(entry.memory) != identity or entry.memory.name in used
                or current.get(entry.memory.name) != entry for entry in anchors):
             continue
-        canonical = _canonical(proposal, expected.memory.name if expected is not None else name, base, today,
-                               existing=expected is not None)
+        canonical = _canonical(proposal, name, base, today, existing=expected is not None)
         fields = (canonical.title, canonical.text, *identity)
         if any(value and findSecrets(value) for value in fields):
             continue

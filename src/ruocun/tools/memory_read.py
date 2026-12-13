@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
-from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -25,15 +23,10 @@ from ..memory.store import (
 )
 from ..memory.types import Memory
 from ..memory.validate import validateMemory
-from .schema import objectSchema
-from .types import Tool, ToolContext
+from .schema import parameter, toolText
+from .types import Tool, ToolArgs, ToolContext, builtinTool
 
-_TEXT: dict[str, Any] = json.loads(files("ruocun.tools").joinpath("resources/memory-read.json").read_text("utf-8"))
-
-
-def _full(memory: Memory) -> str:
-    source = f"·来源 {memory.source}" if memory.source else ""
-    return f"[{memory.type}·重{memory.importance}·命中{memory.uses}{source}]\n{memory.text}"
+_TEXT = toolText("memory-read")
 
 
 async def _source_notice(entry: MemoryEntry, store: MemoryStore) -> str:
@@ -63,7 +56,7 @@ async def _allow_remote_query(project: ProjectMemory, ctx: ToolContext) -> bool:
 
 
 def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None, *, allow_history: bool = True) -> Tool:
-    async def read(args: dict[str, Any], ctx: ToolContext) -> str:
+    async def read(args: ToolArgs, ctx: ToolContext) -> str:
         cwd = Path(ctx.cwd or ctx.workspaceRoot).resolve()
         original_query: str = args["query"].strip()
         mode = args.get("mode")
@@ -104,28 +97,35 @@ def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None,
         entries = await store.load()
         tracked = project is not None and project.enabled
         if tracked or ctx.subagentDepth:
-            entries = [e for e in entries if e.scope != "knowledge" or keepKnowledgeForProject(e.memory, projectIdOf(store.cwd))]
-        memories = [entry.memory for entry in entries]
+            project_id = projectIdOf(store.cwd)
+            entries = [e for e in entries if e.scope != "knowledge" or keepKnowledgeForProject(e.memory, project_id)]
+
         async def render(memory: Memory, *, short: bool = False) -> str:
+            # 同一对象对应多个来源时，仍使用首条记录的范围和版本。
             entry = next(e for e in entries if e.memory is memory)
-            text = f"- [{memory.type}·重{memory.importance}] {memory.title or memory.text}" if short else _full(memory)
+            if short:
+                text = f"- [{memory.type}·重{memory.importance}] {memory.title or memory.text}"
+            else:
+                source = f"·来源 {memory.source}" if memory.source else ""
+                text = f"[{memory.type}·重{memory.importance}·命中{memory.uses}{source}]\n{memory.text}"
             notice = await _source_notice(entry, store)
             if notice:
                 text = f"{text}（{notice}）" if short else f"{notice}\n\n{text}"
             if tracked:
                 return mark_memory(f"{entry.scope}/{memory.name}", entry.contentDigest, text)
             return text
+
         exact = next((e.memory for e in entries if query in (e.memory.name, e.memory.title)
                       or (tracked and query == f"{e.scope}/{e.memory.name}")), None)
-        if exact is not None and args.get("mode") != "project":
+        if exact is not None and mode != "project":
             return await render(exact)
-        shortcut = tracked and args.get("mode") != "markdown" and query.lower().startswith("project:")
-        explicit = args.get("mode") == "project" or shortcut
+        shortcut = tracked and mode != "markdown" and query.lower().startswith("project:")
+        explicit = mode == "project" or shortcut
         if shortcut:
             query = query.partition(":")[2].strip()
         if explicit and (not tracked or project is None):
             return "当前工作区尚未开启工程记忆。"
-        if project is not None and tracked and args.get("mode") != "markdown" and re.fullmatch(r"pm-[0-9a-f]{32}", query):
+        if project is not None and tracked and mode != "markdown" and re.fullmatch(r"pm-[0-9a-f]{32}", query):
             from ..memory.project_search import renderProjectRecord
             record = await asyncio.to_thread(project.get, query)
             if record is None:
@@ -140,11 +140,12 @@ def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None,
             result = await buildProjectRecall(store, project, query, maxItems=args.get("limit", 6), maxChars=6000,
                                               allow_remote=await _allow_remote_query(project, ctx))
             return result.text or "(未找到有效工程记忆)"
-        if not memories:
+        if not entries:
             return "(暂无记忆)"
         terms = query.lower().split()
         hits = []
-        for memory in memories:
+        for entry in entries:
+            memory = entry.memory
             haystack = f"{memory.name} {memory.title or ''} {memory.text}".lower()
             if all(term in haystack for term in terms):
                 hits.append(memory)
@@ -152,14 +153,12 @@ def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None,
                     break
         if not hits:
             return f"(未找到记忆:{query})"
-        if len(hits) == 1:
-            return await render(hits[0])
-        return "\n".join([await render(memory, short=True) for memory in hits])
+        return "\n".join([await render(hit, short=len(hits) > 1) for hit in hits])
 
     descriptions = _TEXT["parameters"]
-    parameters: dict[str, Any] = {
-        "query": {"type": "string", "minLength": 1, "description": descriptions["query"]},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": descriptions["limit"]},
+    parameters: dict[str, dict[str, Any]] = {
+        "query": parameter("string", descriptions["query"], minLength=1),
+        "limit": parameter("integer", descriptions["limit"], minimum=1, maximum=20),
     }
     description = str(_TEXT["description"])
     description_en = str(_TEXT["descriptionEn"])
@@ -178,14 +177,8 @@ def makeMemoryReadTool(store: MemoryStore, project: ProjectMemory | None = None,
             mode_descriptions.append(_TEXT["history"]["mode"])
             description += " " + _TEXT["history"]["description"]
             description_en += " " + _TEXT["history"]["descriptionEn"]
-            parameters["workspace"] = {"type": "string", "minLength": 1, "description": _TEXT["history"]["workspace"]}
-            parameters["context"] = {"type": "integer", "minimum": 0, "maximum": 4096,
-                                     "description": _TEXT["history"]["context"]}
+            parameters["workspace"] = parameter("string", _TEXT["history"]["workspace"], minLength=1)
+            parameters["context"] = parameter("integer", _TEXT["history"]["context"], minimum=0, maximum=4096)
     if len(modes) > 1:
-        parameters["mode"] = {"type": "string", "enum": modes,
-                              "description": "默认查 Markdown。" + "".join(mode_descriptions)}
-    return Tool(
-        name="MemoryRead", description=description, descriptionEn=description_en,
-        capability="read", handler=read,
-        schema=objectSchema(parameters, ["query"]),
-    )
+        parameters["mode"] = parameter("string", "默认查 Markdown。" + "".join(mode_descriptions), enum=modes)
+    return builtinTool("MemoryRead", "read", read, description, description_en, parameters, required=["query"])

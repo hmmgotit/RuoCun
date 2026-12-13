@@ -12,6 +12,7 @@ from .capabilities import Capabilities
 from .mascot_frames import renderStaticMascot
 from .notifier import cleanNotificationText
 from .theme import paint
+from .width import clip_columns as _truncate
 from .width import displayWidth
 
 
@@ -46,16 +47,6 @@ def getWelcomeLayout(columns: float, mascot: WelcomeMascotLayout | None = None, 
     return {"cardWidth": card, "cardLeft": left, "imageColumns": image_columns if beside else 0,
             "imageLeft": left + 3, "imageTop": 2, "cardHeight": rows + 4 if beside else 0,
             "imageRows": rows, "sideBySide": beside}
-
-
-def _truncate(text: str, columns: int) -> str:
-    out, size = "", 0
-    for char in text:
-        size += displayWidth(char)
-        if size > columns:
-            break
-        out += char
-    return out
 
 
 def Welcome(info: Mapping[str, str], caps: Capabilities, bg: str = "dark", *,

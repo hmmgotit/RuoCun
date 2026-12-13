@@ -21,6 +21,7 @@ _CHECK_REQUEST = re.compile(
     r"\b(?:how (?:do (?:i|we)|to)|which command (?:will|can)|command to)\s+(?:re)?run\s+(?:the\s+)?tests?\b"
     r"|(?:如何|怎样|怎么)(?:运行|执行|启动)(?:项目)?测试|(?:运行|执行)测试的命令", re.I)
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+_SYMBOL = re.compile(r"[A-Za-z_]\w{1,79}")
 _REPOSITORY = re.compile(r"(?im)^\s*repository:\s*(?:[\w.-]+/)?([\w.-]+)\s*$")
 _CODE_TASK = re.compile(
     r"\b(?:debug|fix|repair|implement|refactor|modify|support|raises?|fails?)\b"
@@ -69,12 +70,8 @@ def test_entry_request(query: str) -> tuple[bool, bool]:
 
 
 def test_entry(row: ProjectRecord) -> tuple[str, ...]:
-    if row.kind != "command_clue":
-        return ()
-    parts = command_parts(row.text)
-    if not parts:
-        return ()
-    return pytest_launcher(parts[1])
+    parts = command_parts(row.text) if row.kind == "command_clue" else None
+    return pytest_launcher(parts[1]) if parts else ()
 
 
 def root_test_entry(row: ProjectRecord) -> bool:
@@ -94,7 +91,7 @@ def _command_terms(row: ProjectRecord) -> frozenset[str]:
 
 
 def _symbols(row: ProjectRecord) -> list[str]:
-    return [name for name in row.condition.split() if re.fullmatch(r"[A-Za-z_]\w{1,79}", name)]
+    return [name for name in row.condition.split() if _SYMBOL.fullmatch(name)]
 
 
 def matching_symbols(row: ProjectRecord, query: str) -> list[str]:
@@ -103,7 +100,7 @@ def matching_symbols(row: ProjectRecord, query: str) -> list[str]:
     exact = [name for name in names if name.casefold() in terms]
     if exact:
         return exact[:4]
-    hits = [(len(_words(name) & terms), name) for name in names]
+    hits = [(len(_terms(name) & terms), name) for name in names]
     best = max((size for size, _ in hits), default=0)
     return [name for size, name in hits if best and size == best][:3]
 
@@ -140,24 +137,27 @@ def rank_navigation(rows: list[ProjectRecord], query: str, workspace: str) -> li
     # A package name alone identifies a directory, not a particular file inside it.
     package_terms = {word for _, directory in layouts for word in _words(PurePosixPath(directory).name)}
     terms = _words(query) - package_terms
-    workspace_terms = _words(workspace)
+    path_terms = terms - _terms(workspace)
     features = []
     by_target: dict[str, set[str]] = defaultdict(set)
     normalized = query.replace("\\", "/").casefold()
     for row in rows:
         if row.kind == "command_clue":
-            focus = terms & (_command_terms(row) - workspace_terms)
+            focus = path_terms & _command_terms(row)
             symbols = []
             directory: frozenset[str] = frozenset()
             exact = bool(_CHECK_REQUEST.search(query))
         else:
             path = PurePosixPath(row.source)
-            focus = terms & (_words(path.stem) - workspace_terms)
-            symbols = [(name.casefold() in terms, terms & _words(name)) for name in _symbols(row)]
-            directory = terms & (_words(str(path.parent)) - workspace_terms)
+            # terms 已排除通用词和数字，候选只需取交集。空交集不影响符号最高分。
+            focus = path_terms & _terms(path.stem)
+            symbols = [(name.casefold() in terms, shared) for name in _symbols(row) if (shared := terms & _terms(name))]
+            directory = path_terms & _terms(str(path.parent))
             exact = bool(re.search(r"(?<![\w./-])" + re.escape(row.source.casefold()) + r"(?![\w/-])", normalized))
-        features.append((row, focus, symbols, directory, exact))
         target = by_target[row.navigation_key()]
+        if not (focus or symbols or directory or exact):
+            continue  # 未命中的目标也计入文档总数。
+        features.append((row, focus, symbols, directory, exact))
         target.update(focus, directory)
         for _, words in symbols:
             target.update(words)
@@ -173,18 +173,17 @@ def rank_navigation(rows: list[ProjectRecord], query: str, workspace: str) -> li
         symbol_score = max(((3 if full_name else 1) * math.fsum(weights[t] for t in words)
                             for full_name, words in symbols), default=0.0)
         score = 3 * math.fsum(weights[t] for t in focus) + symbol_score + math.fsum(weights[t] for t in directory)
-        if score or exact:
-            succeeded = row.kind == "command_clue" and row.condition == "[exit 0]"
-            # A phrase such as "export a result" alone is weak evidence that the user
-            # means a particular historic method named export. Explicit syntax resolves it.
-            symbol_named = any(name.casefold() in terms and (name.casefold() not in _COMMON_METHODS
-                               or re.search(r"`" + re.escape(name) + r"`|\b" + re.escape(name) + r"\s*\(", query))
-                               for name in _symbols(row))
-            specific = bool(exact or focus or symbol_named)
-            scored.append((exact, score, succeeded, row, specific))
-    ordered = sorted(scored, key=lambda item: item[:3], reverse=True)
+        succeeded = row.kind == "command_clue" and row.condition == "[exit 0]"
+        # A phrase such as "export a result" alone is weak evidence that the user
+        # means a particular historic method named export. Explicit syntax resolves it.
+        specific = exact or bool(focus) or use_layout and any(
+            name.casefold() in terms and (name.casefold() not in _COMMON_METHODS
+            or re.search(r"`" + re.escape(name) + r"`|\b" + re.escape(name) + r"\s*\(", query))
+            for name in _symbols(row))
+        scored.append((exact, score, succeeded, row, specific))
+    scored.sort(key=lambda item: item[:3], reverse=True)
     if not use_layout:
-        return [(row, "") for _, _, _, row, _ in ordered]
-    return ([(row, "") for _, _, _, row, specific in ordered if specific]
+        return [(row, "") for _, _, _, row, _ in scored]
+    return ([(row, "") for _, _, _, row, specific in scored if specific]
             + sorted(layouts, key=lambda item: len(PurePosixPath(item[1]).parts))
-            + [(row, "") for _, _, _, row, specific in ordered if not specific])
+            + [(row, "") for _, _, _, row, specific in scored if not specific])

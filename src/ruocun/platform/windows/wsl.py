@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import ctypes
 import json
 import subprocess
 import uuid
@@ -12,6 +11,7 @@ from pathlib import Path
 
 from ..sandbox_policy import linuxPrivateInputs, sandboxDirectories
 from ..shell_plan import ShellExecutionPlan
+from . import systemDirectory
 
 _BWRAP_HASH = "e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71"
 
@@ -69,11 +69,7 @@ def distribution() -> tuple[str, str]:
 
 
 def _launcher() -> Path:
-    buffer = ctypes.create_unicode_buffer(32768)
-    length = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
-    if not 0 < length < len(buffer):
-        raise OSError("无法定位 Windows 系统目录。")
-    return (Path(buffer.value) / "wsl.exe").resolve(strict=True)
+    return (systemDirectory() / "wsl.exe").resolve(strict=True)
 
 
 def hostWslPlan(plan: ShellExecutionPlan) -> ShellExecutionPlan:

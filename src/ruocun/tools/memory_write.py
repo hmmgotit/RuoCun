@@ -4,22 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import re
 from collections.abc import Callable
-from importlib.resources import files
 from pathlib import Path
 from typing import Any, cast
 
+from ..json_codec import textJson
 from ..memory.project_store import ProjectMemory, ProjectRecord
 from ..memory.secrets import findSecrets
 from ..memory.store import MemoryStore, projectIdOf, routeScope, slug
 from ..memory.types import MemoryType, Scope, newMemory
 from ..memory.validate import hashMemorySource
-from .schema import objectSchema
-from .types import Tool, ToolContext
+from .schema import toolText
+from .types import Tool, ToolArgs, ToolContext, builtinTool
 
-_TEXT: dict[str, Any] = json.loads(files("ruocun.tools").joinpath("resources/memory-write.json").read_text("utf-8"))
+_TEXT = toolText("memory-write")
 _LABELS = {"project": "项目级", "user": "用户级", "knowledge": "知识库"}
 
 _PROJECT_ID = re.compile(r"pm-[a-f0-9]{32}\b")
@@ -59,7 +58,7 @@ def makeMemoryWriteTool(
     allow_project_write: Callable[[], bool] | bool = False,
     project_user_request: Callable[[], tuple[str, str]] | None = None,
 ) -> Tool:
-    async def change_project(args: dict[str, Any], ctx: ToolContext) -> str:
+    async def change_project(args: ToolArgs, ctx: ToolContext) -> str:
         if ctx.subagentDepth:
             return "工程条目只能由主会话按用户要求更正或撤回。"
         allowed = allow_project_write() if callable(allow_project_write) else allow_project_write
@@ -77,8 +76,7 @@ def makeMemoryWriteTool(
         new_text = args.get("text", "")
         if not isinstance(new_text, str):
             return "新约定必须是文本。"
-        operation = hashlib.sha256(json.dumps([token, request, identity, version, delete, new_text],
-                                              ensure_ascii=False).encode()).hexdigest()
+        operation = hashlib.sha256(textJson([token, request, identity, version, delete, new_text]).encode()).hexdigest()
         action = "已撤回" if delete else "已更正"
         receipt = f"{action}工程记忆 {identity} v{version}（当前项目及获准读取方）。"
         if await asyncio.to_thread(project.completed_mutation, operation, identity):
@@ -111,7 +109,7 @@ def makeMemoryWriteTool(
             return "工程条目未变更，请核对条目版本、内容及配额。"
         return receipt
 
-    async def write(args: dict[str, Any], ctx: ToolContext) -> str:
+    async def write(args: ToolArgs, ctx: ToolContext) -> str:
         if "project_id" in args or "expected_version" in args:
             return await change_project(args, ctx)
         if (ctx.subagentDepth or ctx.headless) and project is not None and await asyncio.to_thread(lambda: project.enabled):
@@ -138,10 +136,7 @@ def makeMemoryWriteTool(
         if not text.strip():
             return "写入失败:text 必填(删除请用 delete: true)。"
         source: str | None = args.get("source")
-        secrets: dict[str, None] = {}
-        for value in (text, title, source):
-            if value:
-                secrets.update(dict.fromkeys(findSecrets(value)))
+        secrets = dict.fromkeys(label for value in (text, title, source) if value for label in findSecrets(value))
         if secrets:
             return f"拒绝写入记忆:疑似含密钥({'、'.join(secrets)})。请勿把凭据写进记忆;如需记录,改写成不含密钥的描述。"
         kind = cast(MemoryType, args.get("type", "semantic"))
@@ -174,8 +169,6 @@ def makeMemoryWriteTool(
                       expected_version={"type": "integer", "minimum": 1})
     extra = _TEXT["project_description"] if project is not None else ""
     extra_en = _TEXT["project_description_en"] if project is not None else ""
-    return Tool(
-        name="MemoryWrite", description=_TEXT["description"] + extra, descriptionEn=_TEXT["descriptionEn"] + extra_en,
-        capability="plan", persistentEffect=True, handler=write,
-        schema=objectSchema({name: {**field, "description": descriptions[name]} for name, field in fields.items()}, []),
-    )
+    parameters = {name: {**field, "description": descriptions[name]} for name, field in fields.items()}
+    return builtinTool("MemoryWrite", "plan", write, _TEXT["description"] + extra,
+                       _TEXT["descriptionEn"] + extra_en, parameters, persistentEffect=True)

@@ -1,14 +1,14 @@
 """受控提炼只增强一条已有的原始记录，发送和应用时均重新检查有效版本。"""
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from pathlib import Path
 from threading import Event
 from typing import Any
 
 from ..client.types import StreamChatOptions
-from ..memory.distill import ModelCall
+from ..json_codec import textJson
+from ..memory.distill import ModelCall, evidenceItems, evidenceRequest
 from ..memory.project_store import ProjectMemory, ProjectRecord
 from ..memory.secrets import findSecrets
 from ..session.archive import digest
@@ -71,26 +71,11 @@ async def reflect_project_evidence(
                              "text": row.text, "condition": row.condition})
     if not evidence:
         return result
-    request = options.copy()
-    request.pop("tools", None)
-    request.pop("parallelToolCalls", None)
-    request.update({"messages": [{"role": "system", "content": _PROMPT},
-                                 {"role": "user", "content": json.dumps({"evidence": evidence}, ensure_ascii=False)}],
-                    "maxTokens": 1024, "maxRetries": 0, "idleTimeoutMs": 20000,
-                    "extra": {"thinking": {"type": "disabled"}, "temperature": 0}})
+    request = evidenceRequest(options, _PROMPT, textJson({"evidence": evidence}), 1024)
     _cancelled(signal)
     raw = await call(request)
     _cancelled(signal)
-    if not isinstance(raw, str) or len(raw) > 32768 or findSecrets(raw):
-        return result
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        return result
-    notes = parsed.get("refinements") if isinstance(parsed, dict) else None
-    if not isinstance(notes, list):
-        return result
-    for note in notes[:2]:
+    for note in evidenceItems(raw, "refinements")[:2]:
         if not isinstance(note, dict) or not isinstance(note.get("name"), str) or note["name"] not in current:
             continue
         target, row = current[note["name"]]

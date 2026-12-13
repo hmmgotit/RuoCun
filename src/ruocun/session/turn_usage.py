@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
-from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from decimal import Decimal
 from enum import IntFlag
 from pathlib import Path
+from threading import local
 from time import time
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 from uuid import uuid4
 
-from .cost import Prices, pricesFor
+from .cost import Prices, _prices, pricesFor
 from .official_pricing import is_official, model_family, official_prices
 from .sqlite_port import connect_database
 
@@ -38,10 +38,10 @@ class _Conflict(IntFlag):
     OUTPUT = 2
     CACHE = 4
     TOTAL = 8
+    CACHE_DEPENDENCIES = PROMPT | CACHE
 
 
-@dataclass(frozen=True)
-class _Usage:
+class _Usage(NamedTuple):
     prompt: int | None = None
     output: int | None = None
     hit: int | None = None
@@ -62,48 +62,49 @@ def _counts(raw: Mapping[str, object], prior: _Usage = _Usage()) -> _Usage:
     total, bad_total = _counter(prior.total, raw.get("total_tokens"))
     if prompt is None and not bad_prompt and hit is not None and miss is not None:
         prompt, bad_prompt = _counter(hit + miss)
-    if prompt is not None and miss is not None:
-        hit, disagreement = _counter(hit, prompt - miss)
-        bad_hit |= disagreement
-    if prompt is not None and output is not None and total is not None:
-        bad_total |= prompt + output != total
+    elif prompt is not None and miss is not None and not bad_hit:
+        hit, bad_hit = _counter(hit, prompt - miss)
     if bad_prompt:
         issues |= _Conflict.PROMPT
     if bad_output:
         issues |= _Conflict.OUTPUT
     if bad_hit or bad_miss or (hit is not None and prompt is not None and hit > prompt):
         issues |= _Conflict.CACHE
-    if bad_total:
+    if bad_total or (total is not None and prompt is not None and output is not None and prompt + output != total):
         issues |= _Conflict.TOTAL
-    if issues & _Conflict.PROMPT:
-        prompt = None
-    if issues & _Conflict.OUTPUT:
-        output = None
-    if issues & (_Conflict.PROMPT | _Conflict.CACHE):
+    if not issues:
+        return _Usage(prompt, output, hit, miss, total, issues)
+    if issues & _Conflict.CACHE_DEPENDENCIES:
         hit = miss = None
-    if issues & _Conflict.TOTAL:
-        total = None
-    return _Usage(prompt, output, hit, miss, total, issues)
+    return _Usage(None if issues & _Conflict.PROMPT else prompt,
+                  None if issues & _Conflict.OUTPUT else output, hit, miss,
+                  None if issues & _Conflict.TOTAL else total, issues)
 
 
 def cache_counts(usage: Mapping[str, object]) -> tuple[int, int] | None:
     """返回可信的（命中、完整输入）token 数，供账本以外的缓存诊断共用。"""
     counts = _counts(usage)
-    if counts.hit is None or counts.prompt is None:
-        return None
-    return counts.hit, counts.prompt
+    return None if counts.hit is None or counts.prompt is None else (counts.hit, counts.prompt)
 
 
 def _amount(usage: _Usage, prices: Prices | None) -> str | None:
-    if prices is None or usage.conflict or usage.prompt is None or usage.output is None:
-        return None
-    if usage.hit is None and usage.prompt:
+    if (prices is None or usage.conflict or usage.prompt is None or usage.output is None
+            or usage.hit is None and usage.prompt):
         return None
     hit = usage.hit or 0
     cost = (hit * Decimal(str(prices["inputHit"])) +
             (usage.prompt - hit) * Decimal(str(prices["inputMiss"])) +
             usage.output * Decimal(str(prices["output"]))) / 1_000_000
     return str(cost)
+
+
+_SHARED_REQUEST = "EXISTS(SELECT 1 FROM attempt_sources WHERE attempt=attempts.id)"
+_SUMMARY_FILTERS = {
+    "session": "",
+    "turn": "WHERE turn=?",
+    "shared": "WHERE " + _SHARED_REQUEST,
+    "maintenance": "WHERE turn IS NULL AND NOT " + _SHARED_REQUEST,
+}
 
 
 class UsageLedger:
@@ -115,6 +116,7 @@ class UsageLedger:
             from ..platform.windows.durable_file import local_path
             path = local_path(path)
         self.path = path
+        self._reports = local()
         self._owner = uuid4().hex
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection(write=True) as db:
@@ -138,32 +140,61 @@ class UsageLedger:
             db.execute("PRAGMA user_version=1")
 
     @contextmanager
+    def report_reads(self) -> Iterator[None]:
+        """仅在一份同步报告内复用当前线程已提交的空闲读连接。"""
+        previous = getattr(self._reports, "idle", None)
+        idle: list[sqlite3.Connection] = []
+        self._reports.idle = idle
+        try:
+            yield
+        finally:
+            self._reports.idle = previous
+            for reader in idle:
+                reader.close()
+
+    @contextmanager
     def _connection(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         # Windows 启动器须先验证并绑定发行版 DLL；只有实际打开账本时才能加载 sqlite3。
         import sqlite3
 
-        with closing(connect_database(self.path)) as db:
+        idle: list[sqlite3.Connection] | None = None if write else getattr(self._reports, "idle", None)
+        # 汇总 SQL 只读一次或少量几次，不让连接留存这些长语句。
+        db = idle.pop() if idle else connect_database(self.path, cache_statements=write)
+        try:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
             db.commit()
+        except BaseException:
+            # 关闭未提交连接释放事务。不要再发回滚语句，以免遮蔽取消或最初的错误。
+            db.close()
+            raise
+        if idle is None:
+            db.close()
+        else:
+            idle.append(db)
 
     @staticmethod
-    def _remember(db: sqlite3.Connection, turn: str) -> str:
-        db.execute("INSERT OR IGNORE INTO turns (turn, group_id) VALUES (?, ?)", (turn, turn))
-        return str(db.execute("SELECT group_id FROM turns WHERE turn=?", (turn,)).fetchone()[0])
+    def _groups(db: sqlite3.Connection, turns: Iterable[str]) -> list[str]:
+        """按接纳顺序登记所有来源，同一轮组只计一次。"""
+        groups: dict[str, None] = {}
+        for turn in turns:
+            db.execute("INSERT OR IGNORE INTO turns (turn, group_id) VALUES (?, ?)", (turn, turn))
+            group = db.execute("SELECT group_id FROM turns WHERE turn=?", (turn,)).fetchone()[0]
+            groups[str(group)] = None
+        return list(groups)
 
     def remember_turn(self, turn: str) -> None:
         """turn 由会话入口生成，只传标识符。接纳时间由插入顺序确定。"""
         with self._connection(write=True) as db:
-            self._remember(db, turn)
+            self._groups(db, (turn,))
 
     def combine_turns(self, turns: list[str]) -> None:
         """同一边界接纳的消息共享一次用量；已发请求的历史轮次不能再归并。"""
         if len(turns) < 2:
             return
         with self._connection(write=True) as db:
-            groups = list(dict.fromkeys(self._remember(db, turn) for turn in turns))
+            groups = self._groups(db, turns)
             if len(groups) == 1:
                 return
             final = turns[-1]
@@ -194,7 +225,7 @@ class UsageLedger:
         attempt = uuid4().hex
         with self._connection(write=True) as db:
             owners = (() if turn is None else (turn,)) + shared_turns
-            groups = list(dict.fromkeys(self._remember(db, owner) for owner in owners))
+            groups = self._groups(db, owners)
             group = groups[0] if len(groups) == 1 else None
             db.execute("""INSERT INTO attempts
                 (id, turn, owner, started, official, family, hit_rate, miss_rate, output_rate)
@@ -233,12 +264,10 @@ class UsageLedger:
                     source, prices = "unknown-time", None
             else:
                 source = "compatibility"
-                prices = {"inputHit": row["hit_rate"], "inputMiss": row["miss_rate"], "output": row["output_rate"]}
+                prices = _prices(row["hit_rate"], row["miss_rate"], row["output_rate"])
             db.execute("""UPDATE attempts SET state='reported', finished=?, served_family=?, server_time=?, bad_time=?,
                 prompt=?, output=?, hit=?, miss=?, total=?, conflict=?, price_source=?, amount=? WHERE id=?""",
-                (ended, served_family, stamp, int(bad_stamp), counts.prompt, counts.output, counts.hit, counts.miss,
-                 counts.total, int(counts.conflict), source,
-                 _amount(counts, prices), attempt_id))
+                (ended, served_family, stamp, int(bad_stamp), *counts, source, _amount(counts, prices), attempt_id))
 
     def summary(self, turn: str | None) -> dict[str, object]:
         """None 包含整个会话；指定任何一个合并前的轮次也能查回同一条共享记录。"""
@@ -253,14 +282,14 @@ class UsageLedger:
 
     def _summary(self, turn: str | None, scope: Literal["turn", "session", "maintenance", "shared"]) -> dict[str, object]:
         with self._connection() as db:
-            group = None if turn is None else db.execute("SELECT group_id FROM turns WHERE turn=?", (turn,)).fetchone()
+            cursor = db.cursor()
+            group = None if turn is None else cursor.execute("SELECT group_id FROM turns WHERE turn=?", (turn,)).fetchone()
             group_id = group[0] if group else turn
-            shared = db.execute("SELECT COUNT(*) FROM turns WHERE group_id=?", (group_id,)).fetchone()[0] if turn else 0
-            shared_request = "EXISTS(SELECT 1 FROM attempt_sources WHERE attempt=attempts.id)"
-            clauses = {"session": "", "turn": "WHERE turn=?", "shared": "WHERE " + shared_request,
-                       "maintenance": "WHERE turn IS NULL AND NOT " + shared_request}
+            shared = cursor.execute("SELECT COUNT(*) FROM turns WHERE group_id=?", (group_id,)).fetchone()[0] if turn else 0
             args = (group_id,) if scope == "turn" else ()
-            row = db.execute("""SELECT COUNT(*) AS attempts, COUNT(*) FILTER(WHERE state='rejected') AS rejected,
+            # 会话按请求计数，与用量一起聚合，避免重复扫描所有请求。
+            joint = ", COUNT(*) FILTER(WHERE state<>'rejected' AND id IN (SELECT attempt FROM attempt_sources)) AS joint"
+            row = cursor.execute(f"""SELECT COUNT(*) AS attempts, COUNT(*) FILTER(WHERE state='rejected') AS rejected,
                 COUNT(*) FILTER(WHERE state='pending') AS pending, COUNT(*) FILTER(WHERE state='unknown') AS unknown,
                 COUNT(*) FILTER(WHERE state IN ('unknown','reported') AND amount IS NULL) AS missing,
                 COUNT(amount) AS priced, SUM(CAST(amount AS REAL)) AS amount,
@@ -271,16 +300,12 @@ class UsageLedger:
                 COUNT(amount) FILTER(WHERE price_source='official-peak') AS peak,
                 COUNT(amount) FILTER(WHERE price_source='official-offpeak') AS offpeak,
                 COUNT(amount) FILTER(WHERE price_source='compatibility') AS compat
-                FROM attempts """ + clauses[scope], args).fetchone()
+                {joint if scope == 'session' else ''} FROM attempts {_SUMMARY_FILTERS[scope]}""", args).fetchone()
+            jointly_owned = row["joint"] if scope == "session" else 0
             if scope == "turn":
-                jointly_owned = db.execute("""SELECT COUNT(*) FROM attempt_sources
+                jointly_owned = cursor.execute("""SELECT COUNT(*) FROM attempt_sources
                     JOIN attempts ON attempts.id = attempt_sources.attempt
-                    WHERE attempt_sources.turn=? AND attempts.state<>'rejected'""", (group_id,)).fetchone()[0]
-            elif scope == "session":
-                jointly_owned = db.execute("SELECT COUNT(*) FROM attempts WHERE state<>'rejected' AND " +
-                                           shared_request).fetchone()[0]
-            else:
-                jointly_owned = row["attempts"] - row["rejected"] if scope == "shared" else 0
+                    WHERE attempt_sources.turn=? AND attempts.state<>'rejected'""", args).fetchone()[0]
         legacy = self._legacy and (scope == "session" or (scope == "turn" and group is None))
         count = row["attempts"] - row["rejected"]
         amount = row["amount"] if row["priced"] else None if count or legacy or jointly_owned else 0.0
@@ -292,5 +317,5 @@ class UsageLedger:
             "inputTokens": row["inputs"], "outputTokens": row["outputs"], "legacyPartial": legacy,
             "officialCostRequests": row["peak"] + row["offpeak"], "peakCostRequests": row["peak"],
             "offPeakCostRequests": row["offpeak"], "compatibilityCostRequests": row["compat"], "sharedInputs": shared,
-            "sharedCostRequests": jointly_owned,
+            "sharedCostRequests": count if scope == "shared" else jointly_owned,
         }

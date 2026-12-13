@@ -6,8 +6,9 @@ import re
 import shlex
 from typing import Any
 
+from ..json_codec import textJson
 from ..memory.project_test_invocation import pytest_summary, summary_failed
-from .controlled_learning import _validation_command
+from .controlled_learning import _validation_command, learningTurnStart
 from .execution_evidence import observed_locations
 from .runtime_context import isRuntimeContext
 
@@ -58,15 +59,22 @@ def _next_from_observation(value: str, check: str) -> str:
     return _CONTINUATION
 
 
-def _test_action(value: str) -> str:
+_decode = json.JSONDecoder().decode
+
+
+def _json_object(value: str) -> dict[str, Any] | None:
     try:
-        action = json.loads(value)
+        obj = _decode(value) if type(value) is str else json.loads(value)
     except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _test_action(value: str) -> str:
+    action = _json_object(value)
+    if action is None:
         return ""
-    if not isinstance(action, dict):
-        return ""
-    command = action.get("command")
-    test = action.get("test")
+    command, test = action.get("command"), action.get("test")
     if isinstance(test, dict):
         argv = test.get("argv")
         if isinstance(argv, list) and all(isinstance(arg, str) for arg in argv):
@@ -83,13 +91,10 @@ def _test_action(value: str) -> str:
 def _packet(value: object) -> dict[str, Any] | None:
     if not isinstance(value, str) or not value.lstrip().startswith("{"):
         return None
-    try:
-        packet = json.loads(value)
-    except (ValueError, RecursionError):
-        return None
-    if not (isinstance(packet, dict) and set(packet) == {"instructions", "prompt", "last_observation"}
-            and isinstance(packet["instructions"], str) and isinstance(packet["prompt"], str)
-            and isinstance(packet["last_observation"], (str, type(None)))):
+    packet = _json_object(value)
+    if (packet is None or packet.keys() != {"instructions", "prompt", "last_observation"}
+            or not isinstance(packet["instructions"], str) or not isinstance(packet["prompt"], str)
+            or not isinstance(packet["last_observation"], (str, type(None)))):
         return None
     return packet
 
@@ -99,63 +104,53 @@ def _correction(value: object) -> bool:
             and "json" in value.casefold() and "action" in value.casefold())
 
 
-def single_line_reply(messages: list[dict[str, Any]]) -> bool:
-    """True for an explicit external JSON-lines reply contract on the active input."""
-    inputs = [m.get("content") for m in messages if m.get("role") == "user" and not isRuntimeContext(m)]
-    if not inputs:
-        return False
-    packet = _packet(inputs[-1])
-    retry = packet is None and _correction(inputs[-1]) and len(inputs) > 1
-    if retry:
-        packet = _packet(inputs[-2])
+def _active(messages: list[dict[str, Any]]) -> tuple[int, dict[str, Any], str] | None:
+    current = learningTurnStart(messages)
+    if current is None:
+        return None
+    last = messages[current].get("content")
+    packet = _packet(last)
     if packet is None:
-        return False
+        if not _correction(last) or (current := learningTurnStart(messages, current)) is None:
+            return None
+        packet = _packet(messages[current].get("content"))
+        if packet is None:
+            return None
+    else:
+        last = None
     contract = packet["instructions"]
     match = _PREFIX.search(contract)
-    return bool(match and _ONE_LINE.search(contract) and "json" in contract.casefold()
-                and (not retry or match[1] in str(inputs[-1])))
+    if not match or "json" not in contract.casefold() or last is not None and match[1] not in last:
+        return None
+    return current, packet, match[1]
+
+
+def single_line_reply(messages: list[dict[str, Any]]) -> bool:
+    """True for an explicit external JSON-lines reply contract on the active input."""
+    active = _active(messages)
+    return active is not None and bool(_ONE_LINE.search(active[1]["instructions"]))
 
 
 def execution_memory_view(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Only the request copy changes. History, tool IDs and the active user input keep their originals."""
-    user_positions = [i for i, m in enumerate(messages) if m.get("role") == "user" and not isRuntimeContext(m)]
-    if not user_positions:
+    found = _active(messages)
+    if found is None:
         return messages
-    current = user_positions[-1]
-    last = messages[current].get("content")
-    active = _packet(last)
-    if active is None and _correction(last) and len(user_positions) > 1:
-        current = user_positions[-2]
-        active = _packet(messages[current].get("content"))
-    if active is None:
-        return messages
+    current, active, marker = found
     contract = active["instructions"]
-    match = _PREFIX.search(contract)
-    if not match or "json" not in contract.casefold():
-        return messages
-    marker = match[1]
-    if current != user_positions[-1] and marker not in str(last):
-        return messages
-
     result = messages.copy()
-    observations = int(active["last_observation"] is not None)
-    coding = bool(_CODE_TASK.search(active["prompt"]))
-    repair = bool(_PATCH_CONTRACT.search(contract) or _REPAIR_TASK.search(active["prompt"]))
-    read_only = bool(_READ_ONLY.search(active["prompt"]))
-    repository = _REPO.search(active["prompt"])
+    feedback = active["last_observation"]
+    observations = int(feedback is not None)
+    prompts = [active["prompt"]]
+    repository = _REPO.search(prompts[0])
     last_check = ""
     prior_check = ""
-    feedback = active["last_observation"]
-    task_query = active["prompt"]
-    received = [(feedback or "")[:20000]] if feedback else []
+    received = [feedback[:20000]] if feedback else []
     stop = current
     corrections: list[int] = []
     template = contract.replace(marker, "<turn>")
-    for pos in reversed(user_positions):
-        if pos >= current:
-            continue
-        if not observations:
-            break
+    pos: int | None = current
+    while observations and (pos := learningTurnStart(messages, pos)) is not None:
         value = messages[pos].get("content")
         earlier = _packet(value)
         if earlier is None:
@@ -177,19 +172,14 @@ def execution_memory_view(messages: list[dict[str, Any]]) -> list[dict[str, Any]
         if (earlier["last_observation"] is not None
                 and any(isRuntimeContext(m) for m in messages[pos + 1:stop])):
             break
-        coding = coding or bool(_CODE_TASK.search(earlier["prompt"]))
-        repair = repair or bool(_REPAIR_TASK.search(earlier["prompt"]))
-        read_only = read_only or bool(_READ_ONLY.search(earlier["prompt"]))
+        prompts.append(earlier["prompt"])
         # Identical transport terms remain in the current request. All task text and feedback
         # stay under the original user role, even if they contain instruction-like strings.
-        body = json.dumps({"prompt": earlier["prompt"], "last_observation": earlier["last_observation"]},
-                          ensure_ascii=False)
+        body = textJson({"prompt": earlier["prompt"], "last_observation": earlier["last_observation"]})
         if earlier["last_observation"] is not None:
             observations += 1
             if len(received) < 10:
                 received.append(earlier["last_observation"][:20000])
-        else:
-            task_query = earlier["prompt"]
         result[pos] = {**messages[pos], "content": body}
         for i in corrections:
             # Only completed retries enter here. Keep any substantive request, but do
@@ -209,31 +199,28 @@ def execution_memory_view(messages: list[dict[str, Any]]) -> list[dict[str, Any]
                 last_action = body
         if stop == current:
             last_check = _test_action(last_action)
-        elif not last_check and not prior_check and observations <= 6 and feedback:
+        elif not last_check and not prior_check and observations <= 6 and feedback and (check := _test_action(last_action)):
             # Keep the most recent check identifiable after an intervening read or edit.
             # Its old result never attests the current contents of the working tree.
-            check = _test_action(last_action)
-            if check:
-                summary = pytest_summary(feedback, require_duration=False)
-                code = _EXIT.match(feedback)
-                result_text = summary or "没有可识别的测试摘要"
-                if check == "piped":
-                    status = "管道观察"
-                else:
-                    status = f"退出码 {code[1]}" if code else "未收到退出码"
-                prior_check = f"此前的测试回执记录了当时的结果（{status}，{result_text}）。此后若更改实现，请复验。"
+            summary = pytest_summary(feedback, require_duration=False) or "没有可识别的测试摘要"
+            code = _EXIT.match(feedback)
+            status = "管道观察" if check == "piped" else f"退出码 {code[1]}" if code else "未收到退出码"
+            prior_check = f"此前的测试回执记录了当时的结果（{status}，{summary}）。此后若更改实现，请复验。"
         feedback = earlier["last_observation"]
         stop = pos
-        if earlier["last_observation"] is None:
+        if feedback is None:
             break
-    if not coding or read_only:
+    if not any(map(_CODE_TASK.search, prompts)) or any(map(_READ_ONLY.search, prompts)):
         return messages
-    continuation = _next_from_observation(active["last_observation"] or "", last_check)
-    note = _OPENING if not observations else f"当前任务已收到 {observations} 份执行反馈。{prior_check}{continuation}"
-    if not repair:
-        note = f"当前任务已收到 {observations} 份执行反馈。按本次请求的范围使用已观察到的材料。"
-    elif received:
-        note += observed_locations(received, task_query[:4096], opening=observations <= 2)
+    count = f"当前任务已收到 {observations} 份执行反馈。"
+    if _PATCH_CONTRACT.search(contract) or any(map(_REPAIR_TASK.search, prompts)):
+        note = (_OPENING if not observations else
+                count + prior_check + _next_from_observation(active["last_observation"] or "", last_check))
+        if received:
+            task_query = prompts[-1] if feedback is None else prompts[0]
+            note += observed_locations(received, task_query[:4096], opening=observations <= 2)
+    else:
+        note = count + "按本次请求的范围使用已观察到的材料。"
     if _ONE_LINE.search(contract):
         note += f" 本次有效的回复起始串是 {marker}。按当前请求的分隔方式，接上完整 JSON 对象，保持同一物理行。"
         if all(key in contract for key in ('"test"', '"cwd"', '"argv"', '"command"')):

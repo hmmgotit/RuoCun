@@ -2,24 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Any
-
-from .schema import objectSchema
-from .types import Tool, ToolContext
+from .schema import objectSchema, parameter
+from .types import ToolArgs, ToolContext, builtinTool
 
 DISCUSS_ZH = "我想先讨论一下,先别急着定方向。"
 DISCUSS_EN = "I'd like to discuss first; let's not lock in a direction yet."
 
 _OPTION = objectSchema({
-    "label": {"type": "string", "description": "选项显示文本(1-5 个词)"},
-    "description": {"type": "string", "description": "选项说明(选了会发生什么)"},
+    "label": parameter("string", "选项显示文本(1-5 个词)"),
+    "description": parameter("string", "选项说明(选了会发生什么)"),
 }, ["label"])
 _QUESTION = objectSchema({
-    "question": {"type": "string", "description": "要问用户的问题"},
-    "header": {"type": "string", "description": "简短标签(最多 12 字符,如 'Auth method')"},
+    "question": parameter("string", "要问用户的问题"),
+    "header": parameter("string", "简短标签(最多 12 字符,如 'Auth method')"),
     "options": {"type": "array", "items": _OPTION, "minItems": 2,
                 "description": "结构化选项(无需写'其他'/'先讨论',会自动加)"},
-    "multiSelect": {"type": "boolean", "description": "是否允许多选(checkbox);默认单选"},
+    "multiSelect": parameter("boolean", "是否允许多选(checkbox);默认单选"),
 }, ["question"])
 
 
@@ -35,7 +33,7 @@ async def _ask_one(ctx: ToolContext, question: str, options: list[str] | None, m
     return "[用户中断]" if ctx.signal.is_set() else answer.strip() or "(用户未回答)"
 
 
-async def _handle(args: dict[str, Any], ctx: ToolContext) -> str:
+async def _handle(args: ToolArgs, ctx: ToolContext) -> str:
     if ctx.ask is None:
         raise ValueError("当前环境不支持向用户提问(ask 未配置)")
     if args.get("question") and args.get("questions"):
@@ -74,15 +72,14 @@ DESCRIPTION_EN = (
 )
 
 
-askUserTool = Tool(
-    name="AskUserQuestion", description=DESCRIPTION, descriptionEn=DESCRIPTION_EN,
-    capability="read", handler=_handle,
-    schema=objectSchema({
-        "question": {"type": "string", "description": "要问用户的问题(简写模式,与 questions 二选一)"},
+askUserTool = builtinTool(
+    "AskUserQuestion", "read", _handle, DESCRIPTION, DESCRIPTION_EN,
+    {
+        "question": parameter("string", "要问用户的问题(简写模式,与 questions 二选一)"),
         "options": {"type": "array", "items": {"type": "string"}, "minItems": 2,
                     "description": "正常可选项(简写模式,纯字符串;无需写'其他'/'先讨论',会自动加)"},
-        "multiSelect": {"type": "boolean", "description": "是否允许多选(checkbox);默认单选"},
+        "multiSelect": parameter("boolean", "是否允许多选(checkbox);默认单选"),
         "questions": {"type": "array", "items": _QUESTION, "minItems": 1, "maxItems": 4,
                       "description": "多问题数组(完整模式,与 question 二选一)"},
-    }, []),
+    },
 )

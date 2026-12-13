@@ -47,6 +47,10 @@ class WindowsSandboxError(RuntimeError):
     """Windows 沙箱无法在指定边界内准备，原命令尚未启动。"""
 
 
+class MXCExecutableError(WindowsSandboxError):
+    """执行器缺失或与固定版本不符。"""
+
+
 def _absolute(value: str) -> Path:
     if value.startswith("\\\\?\\"):
         value = value[4:]
@@ -57,41 +61,35 @@ def _absolute(value: str) -> Path:
     return path.resolve()
 
 
-def _within(path: Path, root: Path) -> bool:
-    return path.is_relative_to(root)
-
-
-def _setenv(values: dict[str, str], name: str, value: str) -> None:
-    for key in tuple(values):
-        if key.casefold() == name.casefold():
-            del values[key]
-    values[name] = value
+def windowsLaunchValues(
+    environ: Mapping[str, str], stateRoot: str, tempRoot: str, cacheRoot: str,
+) -> tuple[dict[str, str], tuple[Path, Path, Path]]:
+    """仅计算启动计划中的环境值。应用前仍须独立核验环境与目录。"""
+    state, temporary, cache = map(_absolute, (stateRoot, tempRoot, cacheRoot))
+    values = {key: value for key, value in environ.items() if key.casefold() in _LAUNCH_ENV}
+    lowered = {key.casefold(): value for key, value in values.items()}
+    system = _absolute(lowered.get("systemroot", r"C:\Windows"))
+    values = {name: value for name, value in values.items()
+              if name.casefold() != "systemroot" and (name.casefold() != "localappdata" or lowered["localappdata"])}
+    values.update(SystemRoot=str(system), SystemDrive=system.drive)
+    if not lowered.get("localappdata"):
+        values["LOCALAPPDATA"] = str(state)
+    values.update(TEMP=str(temporary), TMP=str(temporary), TMPDIR=str(temporary),
+                  PIP_CACHE_DIR=str(cache / "pip"), npm_config_cache=str(cache / "npm"),
+                  GRADLE_USER_HOME=str(cache / "gradle"), MAVEN_OPTS=f'-Dmaven.repo.local="{cache / "maven"}"')
+    return values, (state, temporary, cache)
 
 
 def windowsSandboxEnvironment(
     environ: Mapping[str, str], *, stateRoot: str, tempRoot: str, cacheRoot: str,
 ) -> dict[str, str]:
-    """审批前准备沙箱子进程的环境，沿用 HOME 和 PATH。"""
-    state, temporary, cache = map(_absolute, (stateRoot, tempRoot, cacheRoot))
-    values = {key: value for key, value in environ.items() if key.casefold() in _LAUNCH_ENV}
-    lowered = {key.casefold(): value for key, value in values.items()}
-    system = _absolute(lowered.get("systemroot", r"C:\Windows"))
-    _setenv(values, "SystemRoot", str(system))
-    _setenv(values, "SystemDrive", system.drive)
-    if not lowered.get("localappdata"):
-        _setenv(values, "LOCALAPPDATA", str(state))
-    for name, value in (
-        ("TEMP", temporary), ("TMP", temporary), ("TMPDIR", temporary),
-        ("PIP_CACHE_DIR", cache / "pip"), ("npm_config_cache", cache / "npm"),
-        ("GRADLE_USER_HOME", cache / "gradle"),
-    ):
-        _setenv(values, name, str(value))
-    _setenv(values, "MAVEN_OPTS", f'-Dmaven.repo.local="{cache / "maven"}"')
+    """审批前和启动前分别应用私有目录要求。"""
+    values, directories = windowsLaunchValues(environ, stateRoot, tempRoot, cacheRoot)
     # 先创建带私有权限的目录，再把 TEMP 指向它。
     # 进程身份查询等启动组件也会尝试创建 TEMP，
     # 如果在它们运行前目录不存在，就可能继承普通 ACL。
     try:
-        for directory in (state, temporary, cache):
+        for directory in directories:
             _private_tree(directory)
     except (AtomicFileError, OSError) as error:
         raise WindowsSandboxError("Windows沙箱受控目录无法在启动前安全准备。") from error
@@ -102,11 +100,13 @@ def _private_tree(path: Path) -> None:
     missing: list[Path] = []
     ancestor = path
     while not ancestor.exists():
+        if ancestor.parent == ancestor:
+            raise WindowsSandboxError("沙箱控制目录所在卷不可用。")
         missing.append(ancestor)
         ancestor = ancestor.parent
-    for item in reversed(missing):
+    # ensure_private_dir 在创建后也会固定目录并核验 ACL。已有目录仍逐次核验。
+    for item in reversed(missing or (path,)):
         ensure_private_dir(item)
-    ensure_private_dir(path)
 
 
 def _immutable(path: Path, content: bytes) -> None:
@@ -121,13 +121,11 @@ def _immutable(path: Path, content: bytes) -> None:
 def _executable(value: str) -> Path:
     executable = _absolute(value)
     if executable.name.casefold() != "wxc-exec.exe" or not executable.is_file():
-        raise WindowsSandboxError(f"缺少固定 Microsoft MXC {MXC_VERSION} 执行器，请配置官方 wxc-exec.exe 的绝对路径。")
-    digest = hashlib.sha256()
+        raise MXCExecutableError(f"缺少固定 Microsoft MXC {MXC_VERSION} 执行器，请配置官方 wxc-exec.exe 的绝对路径。")
     with executable.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
+        digest = hashlib.file_digest(stream, "sha256")
     if digest.hexdigest() != MXC_SHA256:
-        raise WindowsSandboxError(f"MXC 执行器不是已核验的官方 {MXC_VERSION} x64 构建或文件已改变，拒绝执行。")
+        raise MXCExecutableError(f"MXC 执行器不是已核验的官方 {MXC_VERSION} x64 构建或文件已改变，拒绝执行。")
     return executable
 
 
@@ -165,18 +163,22 @@ def _toolchain_paths(environment: Mapping[str, str]) -> set[Path]:
 
 def _profile(command: str, cwd: str, environment: Mapping[str, str], writable: set[Path],
              readonly: set[Path], denied: set[Path]) -> bytes:
-    child_env = dict(environment)
-    for name in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
-        _setenv(child_env, name, environment["TEMP"])
+    home_keys = ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA")
+    replaced = {name.casefold() for name in home_keys} | {"ruocun_mxc_exec", "ruocun_bwrap_exec"}
+    child_env = {k: v for k, v in environment.items() if k.casefold() not in replaced}
+    child_env.update(dict.fromkeys(home_keys, environment["TEMP"]))
     child_env.update(GIT_CONFIG_GLOBAL="NUL", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
     config = {
         "version": "1.0.0", "containment": "processcontainer",
         "process": {"commandLine": command, "cwd": cwd, "inheritDefaultEnv": False,
-                    "env": [f"{name}={value}" for name, value in child_env.items()
-                            if name.casefold() not in {"ruocun_mxc_exec", "ruocun_bwrap_exec"}]},
+                    "env": [f"{name}={value}" for name, value in child_env.items()]},
         "filesystem": {"readwritePaths": sorted(map(str, writable)), "readonlyPaths": sorted(map(str, readonly)),
                        "deniedPaths": sorted(map(str, denied))},
-        "network": {"egress": {"default": "deny"}, "ingress": {"default": "deny", "hostLoopback": "deny"}},
+        # MXC 的默认出站拒绝可能放行容器内自连，显式覆盖 IPv4 和 IPv6。
+        "network": {
+            "egress": {"default": "deny", "deny": [{"to": [{"cidr": "0.0.0.0/0"}, {"cidr": "::/0"}]}]},
+            "ingress": {"default": "deny", "hostLoopback": "deny"},
+        },
         # 开发工具仍需载入 Windows 用户界面系统库。文件与网络策略独立生效。
         "ui": {"disable": False},
     }
@@ -322,9 +324,16 @@ def windowsSandboxExecutionPlan(
                 setting = setting.parent
             if not any(setting.is_relative_to(path) for path in private):
                 private.add(setting)
-        denied = _readable_volumes() | (protected - readonly) | private
+        denied = _readable_volumes() | private
+        user_root = state.parent.parent
+        for path in protected - readonly:
+            # 首启时用户数据区的子目录可能还未创建。MXC 探测能通过，
+            # 但创建隔离环境时可能拒绝这些路径。改为保护已存在的整个数据区。
+            if path.parent == user_root and user_root.name.casefold() == ".ruocun" and not path.exists():
+                path = user_root
+            denied.add(path)
         writable = project_roots | {temporary, cache}
-        if not writableRoots or any(_within(root, blocked) for root in writable for blocked in protected):
+        if not writableRoots or any(root.is_relative_to(blocked) for root in writable for blocked in protected):
             raise WindowsSandboxError("沙箱写目录与受保护控制文件或运行库冲突，命令未执行。")
         command = plan.commandLine
         expected = f'"{plan.argv[0]}" /d /s /c "{plan.command}"' if plan.argv else None

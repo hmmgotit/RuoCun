@@ -25,6 +25,11 @@ _SOURCE_LOCATION = re.compile(
     r"(?::[1-9]\d{0,7})?(?![\w./])", re.I)
 _SUMMARY = re.compile(r"\b\d{1,6} (?:passed|failed|skipped|errors?)"
                       r"(?:, \d{1,6} (?:passed|failed|skipped|errors?)){0,6}\b", re.I)
+_SYMBOL_SUFFIX = re.compile(r": ([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)")
+
+
+def _span(row: HistoryRow, first: int, last: int) -> HistoryRow:
+    return replace(row, text=row.text[first:last], start=row.start + first, end=row.start + last)
 
 
 def _observation_locations(row: HistoryRow, query: str) -> list[HistoryRow]:
@@ -34,17 +39,15 @@ def _observation_locations(row: HistoryRow, query: str) -> list[HistoryRow]:
     locations = []
     for match in _SOURCE_LOCATION.finditer(plain):
         end = match.end()
-        contextual = re.match(r": ([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)", plain[end:])
-        if contextual and contextual[1] in query:
-            end += contextual.end()
+        if (contextual := _SYMBOL_SUFFIX.match(plain, end)) and contextual[1] in query:
+            end = contextual.end()
         locations.append((match.start(), end))
         if len(locations) == 8:
             break
     status = _SUMMARY.search(plain)
     if status:
         locations.append(status.span())
-    return [replace(row, text=row.text[first:last], start=row.start + first, end=row.start + last)
-            for first, last in locations]
+    return [_span(row, first, last) for first, last in locations]
 
 
 def _turn(text: str) -> dict[str, object] | None:
@@ -76,8 +79,7 @@ def _observation(row: HistoryRow, value: object) -> HistoryRow | None:
         first = field.end()
         observed, end = _DECODER.raw_decode(row.text, first)
         if observed == value:
-            return replace(row, start=row.start + first + 1, end=row.start + end - 1,
-                           text=row.text[first + 1:end - 1])
+            return _span(row, first + 1, end - 1)
     return None
 
 
@@ -101,9 +103,8 @@ def _focused_receipts(rows: list[HistoryRow], query: str) -> list[HistoryRow]:
         if match:
             # The rest of a long command's stdout may concern entirely different files.
             first, last = max(0, match.start() - 240), min(len(row.text), match.end() + 360)
-            excerpt = row.text[first:last]
-            if len(informative) < 5 or informative & _terms(excerpt):
-                result.append(replace(row, text=excerpt, start=row.start + first, end=row.start + last))
+            if len(informative) < 5 or informative & _terms(row.text[first:last]):
+                result.append(_span(row, first, last))
     return result
 
 
@@ -111,34 +112,34 @@ def task_history_sources(
     rows: tuple[HistoryRow, ...], query: str, session: str,
 ) -> tuple[tuple[HistoryRow, ...], str]:
     """Project prior controller sessions to observations; normal conversations stay searchable."""
-    previous = [row for row in rows if row.session_id != session and row.superseded_by is None]
-    controller_sessions: set[str] = set()
-    ordinary_sessions: set[str] = set()
+    # 未见到起始请求、控制器驱动、普通会话三种状态互斥。部分导入时必须保留第一种。
+    controlled: dict[str, bool] = {}
     ordinary: list[HistoryRow] = []
     observations: list[HistoryRow] = []
     prompts: dict[str, str] = {}
-    for row in previous:
+    for row in rows:
+        sid = row.session_id
+        if sid == session or row.superseded_by is not None:
+            continue
         turn = _turn(row.text) if row.role == "user" else None
         if turn is not None:
-            ordinary_sessions.discard(row.session_id)
-            controller_sessions.add(row.session_id)
+            controlled[sid] = True
             if turn["last_observation"] is None:
-                prompts.setdefault(row.session_id, str(turn["prompt"]))
+                prompts.setdefault(sid, str(turn["prompt"]))
             elif (observed := _observation(row, turn["last_observation"])) is not None:
                 observations.append(observed)
-        elif row.session_id in controller_sessions:
+        elif controlled.get(sid):
             if row.role == "tool":
                 observations.append(row)
             elif row.role == "user" and not row.start and not row.text.lstrip().startswith("{") and task_history_query(row.text):
                 # A normal user turn hands this conversation back to ordinary chat.
-                controller_sessions.remove(row.session_id)
-                ordinary_sessions.add(row.session_id)
+                controlled[sid] = False
                 ordinary.append(row)
-        elif not (row.role == "assistant" and row.session_id not in ordinary_sessions and _ACTION.match(row.text)
+        elif not (row.role == "assistant" and sid not in controlled and _ACTION.match(row.text)
                   or row.role == "user" and _RETRY.match(row.text)):
             # The originating request can be absent after partial import or forgetting.
             if row.role == "user" and not row.start and not row.text.lstrip().startswith("{"):
-                ordinary_sessions.add(row.session_id)
+                controlled[sid] = False
             ordinary.append(row)
     # Shared prompt templates contain workflow examples that would outrank the actual issue.
     # Drop repeated lines only if some task-specific query remains.
@@ -156,9 +157,8 @@ def task_history_sources(
         for sid, old in prompts.items():
             terms = _terms(without_template(old)) - STOP
             shared = len(terms & wanted)
-            if shared >= 4 and 3 * shared >= len(terms | wanted):
+            if shared >= 4 and 3 * shared >= len(terms) + len(wanted) - shared:
                 related.add(sid)
-        neighbors = [row for row in observations if row.session_id in related]
-        observations = neighbors or observations
+        observations = [row for row in observations if row.session_id in related] or observations
     receipts = _focused_receipts(observations, query)
     return tuple([*ordinary, *(span for row in receipts for span in _observation_locations(row, query))]), query

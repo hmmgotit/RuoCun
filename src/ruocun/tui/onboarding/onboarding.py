@@ -43,13 +43,12 @@ async def Onboarding(ui: OnboardingUI, *, welcome: Mapping[str, str], detectedLa
                      workspaceRoot: str) -> OnboardingResult | None:
     await ui.show_welcome(welcome, skip_footer=True)
     lang = await ui.select(language_prompt(), LANGUAGES, initial_index=int(detectedLang == "en"), wrap=True)
-    if lang is None or lang not in {"zh", "en"}:
+    if lang not in {"zh", "en"}:
         return None
     ui.set_language(lang)
-    picked = await ui.select(provider_prompt(), provider_options(), wrap=True)
-    if picked not in PROVIDERS:
+    provider = await ui.select(provider_prompt(), provider_options(), wrap=True)
+    if provider not in PROVIDERS:
         return None
-    provider = picked
     meta = dict(DEFAULTS[provider])
     resolved: ResolvedCredential | None = None
 

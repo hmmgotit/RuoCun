@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import json
-import os
 import time
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict
 
-from ..config.compat import resolve_env
+from ..trace import append_trace, audit_file
+from ..utf16 import utf16_length
 
 
 class SkillTraceEvent(TypedDict):
@@ -29,50 +29,35 @@ class SkillAuditSink(Protocol):
     def loaded(self, input_id: str, name: str) -> None: ...
 
 
-class _Noop:
-    def loaded(self, input_id: str, name: str) -> None:
-        pass
-
-
 class _Sink:
-    def __init__(self, directory: Path) -> None:
-        self.file = directory / "skill-trace.jsonl"
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
+    def __init__(self, file: Path | None) -> None:
+        self.file = file
 
     def loaded(self, input_id: str, name: str) -> None:
+        if self.file is None:
+            return
         event: SkillTraceEvent = {
             "kind": "loaded", "inputId": input_id, "ts": time.time_ns() // 1_000_000, "name": name,
         }
-        try:
-            with self.file.open("a", encoding="utf-8", errors="backslashreplace", newline="\n") as trace:
-                trace.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
-        except OSError:
-            pass
+        append_trace(self.file, event)
 
 
 def createSkillAuditSink(sessionDir: str | Path, env: Mapping[str, str] | None = None) -> SkillAuditSink:
-    values = os.environ if env is None else env
-    specific = resolve_env("SKILL_AUDIT", values)
-    if specific == "0" or (specific != "1" and resolve_env("AUDIT", values) == "0"):
-        return _Noop()
-    return _Sink(Path(sessionDir))
+    return _Sink(audit_file(sessionDir, env, "skill"))
 
 
 def summarizeSkillTrace(events: Iterable[Mapping[str, object]]) -> list[SkillStat]:
-    groups: dict[str, tuple[set[str], int]] = {}
+    groups: defaultdict[str, tuple[set[str], int]] = defaultdict(lambda: (set(), 0))
     for event in events:
         if event.get("kind") != "loaded" or type(event.get("ts")) is not int:
             continue
         name, input_id = event.get("name"), event.get("inputId")
         if not isinstance(name, str) or not (isinstance(input_id, str) or type(event.get("round")) is int):
             continue
-        rounds, total = groups.setdefault(name, (set(), 0))
+        rounds, total = groups[name]
         if isinstance(input_id, str) and input_id:
             rounds.add(input_id)
-        groups[name] = (rounds, total + 1)
+        groups[name] = rounds, total + 1
     stats: list[SkillStat] = [{"name": name, "loaded": len(rounds), "total": total}
                              for name, (rounds, total) in groups.items()]
     return sorted(stats, key=lambda stat: (-stat["loaded"], -stat["total"]))
@@ -82,7 +67,7 @@ def formatSkillReport(stats: Iterable[SkillStat]) -> str:
     rows = []
     for stat in stats:
         name = stat["name"]
-        padding = " " * max(0, 20 - len(name.encode("utf-16-le", errors="surrogatepass")) // 2)
+        padding = " " * max(0, 20 - utf16_length(name))
         rows.append(f"  {name}{padding} 加载轮数 {stat['loaded']} · 总次数 {stat['total']}")
     if not rows:
         return "暂无技能加载记录(跑几轮带技能的任务后再看;RUOCUN_SKILL_AUDIT=0 会关闭记录)。"

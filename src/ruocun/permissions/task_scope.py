@@ -41,8 +41,8 @@ def canonical(path: str | Path) -> str:
     return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
 
-def acceptedText(content: Content) -> str:
-    return content if isinstance(content, str) else "\n".join(
+def acceptedText(content: Content, separator: str = "\n") -> str:
+    return content if isinstance(content, str) else separator.join(
         str(part.get("text", "")) for part in content if part.get("type") == "text")
 
 
@@ -156,10 +156,8 @@ class TaskScope:
     @classmethod
     def from_input(cls, input_id: str, original: str) -> TaskScope:
         scope = cls(input_id, original)
-        match = _DIRECT_FILE.fullmatch(original.strip())
-        delivery = _REPORT_DELIVERY.fullmatch(original.strip()) if match is None else None
-        if delivery is not None:
-            match = delivery
+        text = original.strip()
+        match = _DIRECT_FILE.fullmatch(text) or _REPORT_DELIVERY.fullmatch(text)
         if match is None:
             return scope
         value = match["target"].strip()
@@ -175,13 +173,13 @@ class TaskScope:
         target = canonical(value)
         if Path(target).parent == Path(target):
             return scope
-        if delivery is not None:
-            count_text = delivery["count"] or "一"
+        if match.re is _REPORT_DELIVERY:
+            count_text = match["count"] or "一"
             count = int(count_text) if count_text.isdecimal() else _COUNTS[count_text]
             directory = directory or count > 1 or Path(target).is_dir()
             if directory and not Path(target).is_dir():
                 return scope
-            if directory or delivery["action"] in {"创建到", "新建到"}:
+            if directory or match["action"] in {"创建到", "新建到"}:
                 scope.new_output = target
                 scope.output_limit = count if directory else 0
         scope.allows.add(FileEffect(target, write, directory))

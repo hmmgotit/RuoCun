@@ -4,7 +4,7 @@
 
 **Coding Agent 工程参考实现**
 
-[![发布 v2.6.0](https://img.shields.io/badge/Release-v2.6.0-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.6.0)
+[![发布 v2.6.1](https://img.shields.io/badge/Release-v2.6.1-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.6.1)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](docs/install-and-recovery.md)
 [![Windows x64 安装包](https://img.shields.io/badge/Windows-x64-2563A8)](docs/install-and-recovery.md)
 [![MIT 许可证](https://img.shields.io/badge/License-MIT-596575)](LICENSE)
@@ -111,11 +111,11 @@ Terminal-Bench 2.1 是第三方基准，通过 Harbor 在独立容器中评测 A
 
 ## 快速开始
 
-当前 wheel 面向 **Windows x64 / CPython 3.11**。下载 wheel，在文件所在目录打开 PowerShell，安装到独立环境。[v2.6.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.6.0) · [v2.5.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.5.0) · [v2.4.3 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.3) · [v2.4.2 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.2) · [v2.4.1 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.1) · [v2.4.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.0) · [v2.3.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0) · [v2.2.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.2.0) · [v2.1.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.1.0) · [v2.0.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
+当前 wheel 面向 **Windows x64 / CPython 3.11**。下载 wheel，在文件所在目录打开 PowerShell，安装到独立环境。[v2.6.1 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.6.1) · [v2.6.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.6.0) · [v2.5.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.5.0) · [v2.4.3 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.3) · [v2.4.2 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.2) · [v2.4.1 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.1) · [v2.4.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.0) · [v2.3.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0) · [v2.2.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.2.0) · [v2.1.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.1.0) · [v2.0.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
 
 ```powershell
 py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .\ruocun-2.6.0-py311-none-win_amd64.whl
+.\.venv\Scripts\python.exe -m pip install .\ruocun-2.6.1-py311-none-win_amd64.whl
 .\.venv\Scripts\python.exe -m ruocun --cwd "C:\path\to\project"
 ```
 
@@ -123,7 +123,7 @@ py -3.11 -m venv .venv
 
 三个原生后端都支持前台报告导出。例如用 `stdoutFile` 指定报告的新文件路径后，若系统沙箱在生成器启动前拒绝创建该文件，可以为原命令单独申请一次宿主执行。Default 询问用户，Auto 按宿主权限重新审批，全权放行遵守硬性限制，Plan 阻止执行。下一条命令继续使用原沙箱设置。[报告导出与审批条件](docs/windows-sandbox.md#将报告直接写入新文件)
 
-需要在测试中连接自己启动的 TCP 服务时，Linux 和显式 WSL2 支持请求私有回环。Windows 原生 MXC 和 macOS Seatbelt 会在启动前说明这项能力不可用。在 macOS 上，带额外目录授权、显式时限、输出文件的命令及 Monitor 还要接受进程组约束。依赖 `posix_spawn` 启动子程序的工具在这些调用里可能报权限错误。[原生能力与实测边界](.scratch/tool-permissions-and-sandbox-20261207/issues/04-backends.md)
+需要在测试中连接自己启动的 TCP 服务时，Linux 和显式 WSL2 支持请求私有回环。Windows 原生 MXC 和 macOS Seatbelt 会在启动前说明这项能力不可用。Windows 原生 MXC 默认禁止容器内自连，依赖本机连接的 Python `asyncio` 程序即使离线也可能超时。详见 [Windows 沙箱说明](docs/windows-sandbox.md)。在 macOS 上，带额外目录授权、显式时限、输出文件的命令及 Monitor 还要接受进程组约束。依赖 `posix_spawn` 启动子程序的工具在这些调用里可能报权限错误。[原生能力与实测边界](.scratch/tool-permissions-and-sandbox-20261207/issues/04-backends.md)
 
 第一次启动时，终端引导会设置模型服务、API 密钥和工作目录信任。想知道一条用户请求怎样经过模型、工具和结果回流，可以直接读[第 1 章的一次查价案例](https://hmmgotit.github.io/RuoCun/learning/revised/task-loop.html)。
 

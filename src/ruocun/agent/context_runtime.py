@@ -13,6 +13,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, MutableMapping
+from contextlib import suppress
 from dataclasses import dataclass
 from importlib.resources import files
 from typing import Protocol, cast
@@ -21,9 +22,10 @@ from ..client.client import buildRequestBody
 from ..client.resilient import ResilientContext, ResilientResult, streamChatResilient
 from ..client.responses import buildResponsesRequest, usesResponses
 from ..client.types import ChatMessage, StreamChatOptions, Usage
-from ..config.compat import resolve_env
+from ..config.compat import js_number, js_number_or, resolve_env
 from ..config.model_selection import getAgentModel
 from ..config.profiles import Provider, contextWindowFor
+from ..json_codec import compactJson, textJson
 from ..session.cache_audit import CacheAuditSink
 from ..session.context_window import parseContextWindow
 from ..session.contract import ArchiveDerivation, ArchiveRewrite
@@ -31,7 +33,8 @@ from ..session.cost import formatCNY
 from ..session.session import Session
 from ..tools.todo_store import formatTodos
 from ..tools.types import ToolContext
-from .compact import buildCompaction, estimateTokens
+from ..utf16 import utf16_length
+from .compact import CompactionCandidate, buildCompaction, estimateTokens
 from .compaction_policy import (
     CompactionBudget,
     estimateRequestTokens,
@@ -62,26 +65,8 @@ class PreparedModelContext:
     rewrite: ArchiveRewrite
 
 
-def _number(value: str | None) -> float:
-    """保留 MAX_TURNS 对 JavaScript Number(env) 的有限数值解析规则。"""
-    if value is None:
-        return math.nan
-    text = value.strip()
-    if not text:
-        return 0
-    if re.fullmatch(r"0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+", text):
-        try:
-            return float(int(text, 0))
-        except OverflowError:
-            return math.inf
-    if re.fullmatch(r"[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|Infinity)", text):
-        return float(text)
-    return math.nan
-
-
-def _numberOr(value: str | None, default: float) -> float:
-    number = _number(value)
-    return number if number != 0 and not math.isnan(number) else default
+def _output_limit(body: dict[str, object]) -> object:
+    return body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens")))
 
 
 def _numberText(number: float) -> str:
@@ -111,21 +96,22 @@ class ContextManager:
         self.usage_report = usage_report
         self.request = request if request is not None else self._request
         initial = resolve_env("CONTEXT_WINDOW", env)
-        self._manually_set = math.isfinite(_number(initial))
-        self._window = _numberOr(initial, self._modelWindow())
+        window = js_number(initial) if initial is not None else math.nan
+        self._manually_set = math.isfinite(window)
+        default_window = self._modelWindow()
+        self._window = window if window and not math.isnan(window) else default_window
         self._window_connection = (session.model, options.get("provider"), options.get("baseUrl"))
-        budget = _number(resolve_env("MAX_BUDGET", env))
+        budget = js_number_or(resolve_env("MAX_BUDGET", env), 0)
         if math.isfinite(budget) and budget > 0:
             session.budgetCNY = budget
-        self.max_turns = _numberOr(resolve_env("MAX_TURNS", env), math.inf)
-        self.empty_max_retries = _numberOr(resolve_env("EMPTY_MAX_RETRIES", env), 2)
-        self.empty_retry_max_tokens = _numberOr(resolve_env("EMPTY_RETRY_MAX_TOKENS", env), 256000)
+        self.max_turns = js_number_or(resolve_env("MAX_TURNS", env), math.inf)
+        self.empty_max_retries = js_number_or(resolve_env("EMPTY_MAX_RETRIES", env), 2)
+        self.empty_retry_max_tokens = js_number_or(resolve_env("EMPTY_RETRY_MAX_TOKENS", env), 256000)
         self.budget_hard = resolve_env("MAX_BUDGET_HARD", env) == "1"
-        self._cooldown_ms = _numberOr(resolve_env("COMPACT_COOLDOWN_MS", env), 5 * 60_000)
+        self._cooldown_ms = js_number_or(resolve_env("COMPACT_COOLDOWN_MS", env), 5 * 60_000)
         self._failures = 0
         self._breaker_opened_at = 0.0
         self._last_request: StreamChatOptions | None = None
-        self._summary_limit: int | None = None
 
     def _request(self, options: StreamChatOptions, context: ResilientContext) -> ResilientResult:
         return streamChatResilient(options, env=self.env, context=context)
@@ -151,20 +137,29 @@ class ContextManager:
 
     def prepare_request(self, options: StreamChatOptions, *, remember: bool = True) -> StreamChatOptions:
         """按目标窗口为实际外发请求补上默认的输出上限。"""
+        return self._plan_request(options, remember=remember)[0]
+
+    def _plan_request(
+        self, options: StreamChatOptions, *, remember: bool = True, measure: bool = False,
+    ) -> tuple[StreamChatOptions, CompactionBudget, int]:
+        # 窗口可能裁减默认上限。先按协议取得输出上限，再投影一次完整的输入。
         extra = options.get("extra", {})
         explicit = (options.get("maxTokens") is not None or bool(resolve_env("MAX_OUTPUT_TOKENS", self.env))
                     or any(key in extra for key in ("max_tokens", "max_completion_tokens", "max_output_tokens")))
-        body = self.request_body(options)
-        output = body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens")))
+        resolve_default = measure and not explicit
+        body = self.request_body({**options, "messages": []} if resolve_default else options)
+        output = _output_limit(body)
         if type(output) is not int:
             raise ValueError("output limit must be a positive integer")
         budget = resolveCompactionBudget(int(self.context_window), output,
                                          output_explicit=explicit, env=self.env)
-        prepared = cast(StreamChatOptions, dict(options))
-        prepared["maxTokens"] = budget.output_limit
+        prepared: StreamChatOptions = {**options, "maxTokens": budget.output_limit}
+        if resolve_default:
+            del body
+            body = self.request_body(prepared)
         if remember:
             self._last_request = prepared
-        return prepared
+        return prepared, budget, estimateRequestTokens(body) if measure else 0
 
     def request_body(self, options: StreamChatOptions) -> dict[str, object]:
         """沿用客户端的 Chat 或 Responses 请求体构造逻辑，估算常规流式请求的预算。"""
@@ -173,21 +168,8 @@ class ContextManager:
         return cast(dict[str, object], buildResponsesRequest(body) if routed else body)
 
     def needs_compaction(self, options: StreamChatOptions) -> bool:
-        prepared = self.prepare_request(options)
-        used, threshold = self._measure_request(prepared)
-        return used >= threshold
-
-    def request_budget(self, options: StreamChatOptions) -> CompactionBudget:
-        return self._budget_from_body(self.request_body(options))
-
-    def _budget_from_body(self, body: dict[str, object]) -> CompactionBudget:
-        output = body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens")))
-        return resolveCompactionBudget(int(self.context_window), cast(int, output), env=self.env)
-
-    def _measure_request(self, prepared: StreamChatOptions) -> tuple[int, int]:
-        body = self.request_body(prepared)
-        budget = self._budget_from_body(body)
-        return estimateRequestTokens(body), budget.threshold_tokens
+        _, budget, used = self._plan_request(options, measure=True)
+        return used >= budget.threshold_tokens
 
     async def before_request(self, options: StreamChatOptions, *, supplement: str = "") -> StreamChatOptions:
         """核对当前完整请求。需要压缩时，要求结果确实缩短上下文后再继续。"""
@@ -197,9 +179,9 @@ class ContextManager:
             if supplement:
                 current["messages"].append({"role": "system", "content": supplement})
             # 发请求的调用方会加流式回调，留给压缩的请求快照需保持独立。
-            prepared = self.prepare_request(current).copy()
-            before, threshold = self._measure_request(prepared)
-            if before < threshold:
+            prepared, budget, before = self._plan_request(current, measure=True)
+            prepared = prepared.copy()
+            if before < budget.threshold_tokens:
                 return prepared
             if attempt == 2:
                 break
@@ -244,10 +226,9 @@ class ContextManager:
             system = body.get("instructions", first.get("content", "") if isinstance(first, dict) else "")
             self.cache_sink.record({"agent": "summary", "depth": 0, "turn": 0, "model": model,
                 "usage": usage, "sys": redact(system if isinstance(system, str) else str(system)),
-                "tools": redact(json.dumps(body.get("tools", []), ensure_ascii=False,
-                                           separators=(",", ":"))) if options is not None else "",
+                "tools": redact(compactJson(body.get("tools", []))) if options is not None else "",
                 "tail": redact(COMPACT_INSTRUCTION) if options is not None else "",
-                "msgs": redact(json.dumps(messages, ensure_ascii=False))})
+                "msgs": redact(textJson(messages))})
 
     def _pinnedTodos(self) -> str | None:
         """恢复后可能只有待办置顶记录。按顺序读取已确认的更新，显式空列表也会清除旧记录。
@@ -269,23 +250,20 @@ class ContextManager:
                     calls[call["id"]] = function.get("arguments", "")
             if (message.get("role") == "tool" and message.get("tool_call_id") in calls
                     and isinstance(content, str) and not content.startswith("Error:")):
-                try:
+                with suppress(ValueError, TypeError, KeyError):
                     todos = json.loads(calls[message["tool_call_id"]])["todos"]
                     if isinstance(todos, list) and all(isinstance(todo, dict)
                             and todo.get("status") in {"pending", "in_progress", "completed"}
                             and isinstance(todo.get("content"), str) for todo in todos):
                         pinned = formatTodos(todos)
-                except (ValueError, TypeError, KeyError):
-                    pass
         return pinned
 
-    async def _summarize(self, messages: list[ChatMessage], *,
-                         request_options: StreamChatOptions | None = None) -> str:
+    async def _summarize(self, messages: list[ChatMessage], source: StreamChatOptions, limit: int) -> str:
         # 安全检查放在摘要回调内。只有系统消息和旧摘要时，压缩可直接返回。
         if self._failures >= 3 and time.monotonic() * 1000 - self._breaker_opened_at < self._cooldown_ms:
             raise CompactionFailed("压缩熔断冷却中：连续摘要失败，原上下文已保留；本轮已停止。")
         try:
-            summary = await self._requestSummary(messages, request_options=request_options)
+            summary = await self._requestSummary(messages, source, limit)
         except InterruptedError:
             raise
         except Exception:
@@ -297,9 +275,7 @@ class ContextManager:
         self._breaker_opened_at = 0
         return summary
 
-    async def _requestSummary(self, messages: list[ChatMessage], *,
-                              request_options: StreamChatOptions | None = None) -> str:
-        source = request_options if request_options is not None else self.options
+    async def _requestSummary(self, messages: list[ChatMessage], source: StreamChatOptions, limit: int) -> str:
         source_model = source.get("model", self.session.model)
         model = getAgentModel(resolve_env("SUMMARY_MODEL", self.env), source_model)
         received_usage: Usage | None = None
@@ -319,13 +295,11 @@ class ContextManager:
             raw_options.pop("tools", None)
             raw_options.pop("parallelToolCalls", None)
             extra = {"thinking": {"type": "disabled"}, "temperature": 0}
-        options = cast(StreamChatOptions, {**raw_options, "model": model,
-            "messages": [*copy.deepcopy(messages), {"role": "user", "content": COMPACT_INSTRUCTION}],
-            "extra": extra, "onUsage": on_usage})
-        if self._summary_limit is not None:
-            options["maxTokens"] = self._summary_limit
+        raw_options.update(model=model, extra=extra, onUsage=on_usage, maxTokens=limit,
+                           messages=[*copy.deepcopy(messages), {"role": "user", "content": COMPACT_INSTRUCTION}])
+        options = cast(StreamChatOptions, raw_options)
         body = self.request_body(options)
-        output_limit = body.get("max_output_tokens", body.get("max_completion_tokens", body.get("max_tokens")))
+        output_limit = _output_limit(body)
         window = self.context_window if model == self.session.model else contextWindowFor(
             model, cast(Provider | None, options.get("provider")), options.get("baseUrl"))
         if (type(output_limit) is not int or output_limit <= 0
@@ -374,6 +348,29 @@ class ContextManager:
     async def recover_overflow(self) -> str:
         return await self.compact(request_options=self._last_request, force=True)
 
+    async def _candidate(
+        self, original: list[ChatMessage], opts: StreamChatOptions, budget: CompactionBudget,
+        *, force: bool = False, preview: ContextManager | None = None,
+    ) -> CompactionCandidate:
+        target = preview or self
+        messages = preview.session.messages if preview else original
+        namespace = uuid.uuid4().hex
+
+        async def summarize(items: list[ChatMessage]) -> str:
+            # 切换模型时新系统头尚未提交，摘要只能读取已保存的旧系统头。
+            if preview and items:
+                items = [copy.deepcopy(original[0]), *items[1:]]
+            return await target._summarize(items, opts, budget.summary_max_tokens)
+
+        return await buildCompaction(messages, {
+            "summarize": summarize, "retainTokens": 0 if force else budget.retain_tokens,
+            "thresholdTokens": budget.threshold_tokens, "tools": opts.get("tools", []),
+            "measureMessages": lambda items: estimateRequestTokens(target.request_body(
+                cast(StreamChatOptions, {**opts, "messages": items}))),
+            "protectedIndices": self._protectedIndices(messages),
+            "archiveIdForRange": lambda indices, kind: f"{kind}-{namespace}-" + "-".join(map(str, indices[:2])),
+        }, self._pinnedTodos())
+
     async def compact(self, *, request_options: StreamChatOptions | None = None, force: bool = False) -> str:
         if self.ctx.signal.is_set():
             raise InterruptedError("上下文压缩已取消，原上下文已保留。")
@@ -383,26 +380,11 @@ class ContextManager:
         try:
             opts = cast(StreamChatOptions, {**(request_options if request_options is not None else self._last_request or self.options),
                                            "model": self.session.model, "messages": original})
-            opts = copy.deepcopy(self.prepare_request(opts))
-            budget = self.request_budget(opts)
-            self._summary_limit = budget.summary_max_tokens
-            namespace = uuid.uuid4().hex
-            async def summarize(messages: list[ChatMessage]) -> str:
-                return await self._summarize(messages, request_options=opts)
-            candidate = await buildCompaction(original, {
-                "summarize": summarize, "retainTokens": 0 if force else budget.retain_tokens,
-                "thresholdTokens": budget.threshold_tokens, "tools": opts.get("tools", []),
-                "measureMessages": lambda items: estimateRequestTokens(self.request_body(
-                    cast(StreamChatOptions, {**opts, "messages": items}))),
-                "protectedIndices": self._protectedIndices(original),
-                "archiveIdForRange": lambda indices, kind: f"{kind}-{namespace}-" + "-".join(map(str, indices[:2])),
-            }, self._pinnedTodos())
-        except InterruptedError:
-            await self._saveOriginal()
-            raise
+            opts, budget, _ = self._plan_request(opts)
+            candidate = await self._candidate(original, copy.deepcopy(opts), budget, force=force)
         except Exception as exc:
             await self._saveOriginal()
-            if isinstance(exc, CompactionFailed):
+            if isinstance(exc, (InterruptedError, CompactionFailed)):
                 raise
             raise CompactionFailed("上下文压缩失败，原上下文已保留；本轮已停止。") from exc
         if candidate.status != "unchanged":
@@ -440,28 +422,13 @@ class ContextManager:
         target_env["RUOCUN_CONTEXT_WINDOW"] = _numberText(window)
         preview = ContextManager(target, self.journal, self.ctx, options, target_env, self.notify,
                                  request=self.request, cache_sink=self.cache_sink, usage_session=self.usage_session)
-        opts = preview.prepare_request(cast(StreamChatOptions, {**options, "messages": target.messages}))
-        budget = preview.request_budget(opts)
+        opts, budget, used = preview._plan_request(cast(StreamChatOptions, {
+            **options, "messages": target.messages}), measure=True)
         messages = target.messages
         origins: tuple[int | None, ...] = tuple(range(len(messages)))
         derived: tuple[ArchiveDerivation, ...] = ()
-        if preview.needs_compaction(opts):
-            preview._summary_limit = budget.summary_max_tokens
-            namespace = uuid.uuid4().hex
-            async def summarize(messages: list[ChatMessage]) -> str:
-                # 此时新系统头尚未提交。摘要读取实际保存的旧转录，
-                # 原消息索引 0 因此仍指向读取过的系统头。
-                # 等最终改写提交时，再一并发布新系统头。
-                source_messages = [copy.deepcopy(original[0]), *messages[1:]] if messages else messages
-                return await preview._summarize(source_messages, request_options=opts)
-            candidate = await buildCompaction(messages, {
-                "summarize": summarize, "retainTokens": budget.retain_tokens,
-                "thresholdTokens": budget.threshold_tokens,
-                "measureMessages": lambda items: estimateRequestTokens(preview.request_body(
-                    cast(StreamChatOptions, {**opts, "messages": items}))),
-                "protectedIndices": self._protectedIndices(messages),
-                "archiveIdForRange": lambda indices, kind: f"{kind}-{namespace}-" + "-".join(map(str, indices[:2])),
-            }, self._pinnedTodos())
+        if used >= budget.threshold_tokens:
+            candidate = await self._candidate(original, opts, budget, preview=preview)
             messages, origins = candidate.messages, candidate.origins
             derived = tuple(ArchiveDerivation(item.archive_id, item.kind, item.new_index, item.old_indices,
                                              "target model pressure") for item in candidate.replacements)
@@ -504,16 +471,11 @@ class ContextManager:
         used = self.session.lastPromptTokens or 0
         window = self.context_window
         pct = math.floor(used / window * 100 + .5)
-        tool_tokens = sum(math.ceil(len(json.dumps(tool, ensure_ascii=False, separators=(",", ":"))
-                                        .encode("utf-16-le", errors="surrogatepass")) / 6)
-                          for tool in self.options.get("tools", []))
-        skill_tokens = sum(max(1, math.floor(len((skill.get("name", "") + skill.get("description", ""))
-                                               .encode("utf-16-le", errors="surrogatepass")) / 4 + .5))
+        tool_tokens = sum(math.ceil(utf16_length(compactJson(tool)) / 3) for tool in self.options.get("tools", []))
+        skill_tokens = sum(max(1, math.ceil(utf16_length(skill.get("name", "") + skill.get("description", "")) / 2))
                            for skill in self.ctx.skills)
-        options = self.prepare_request(cast(StreamChatOptions, {**self.options, "model": self.session.model,
-                                                               "messages": self.session.messages}), remember=False)
-        budget = self.request_budget(options)
-        estimated = estimateRequestTokens(self.request_body(options))
+        _, budget, estimated = self._plan_request(cast(StreamChatOptions, {
+            **self.options, "model": self.session.model, "messages": self.session.messages}), remember=False, measure=True)
         return (f"上下文用量  {used:,} / {_formatTokens(window)} tok ({pct}%)\n模型: {self.session.model}\n"
                 "用量采用上次主模型 API prompt_tokens（尚无统计时为 0）；以下分类为粗估。\n"
                 f"  系统提示      ~{estimateTokens(self.session.messages[:1]):,} tok\n"
@@ -526,7 +488,7 @@ class ContextManager:
                 f"自动压缩阈值 {budget.threshold_tokens:,} tok；按当前最终请求粗估触发，非精确 tokenizer。")
 
     async def command(self, line: str) -> str | None:
-        parts = line.strip().split()
+        parts = line.split(maxsplit=2)
         if not parts or not parts[0].startswith("/"):
             return None
         name = parts[0][1:]
@@ -555,8 +517,8 @@ class ContextManager:
             previous_window = self._window
             try:
                 self._window = parseContextWindow(arg)
-                budget = self.request_budget(self.prepare_request(cast(StreamChatOptions,
-                    {**self.options, "model": self.session.model, "messages": self.session.messages}), remember=False))
+                _, budget, _ = self._plan_request(cast(StreamChatOptions, {
+                    **self.options, "model": self.session.model, "messages": self.session.messages}), remember=False)
             except ValueError as exc:
                 self._window = previous_window
                 return self.journal.redact(str(exc))

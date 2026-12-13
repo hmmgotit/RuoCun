@@ -18,22 +18,17 @@ class BundledSkill(TypedDict, total=False):
 
 _RESOURCES = files("ruocun.skills").joinpath("resources")
 
-
-def _body(name: str) -> str:
-    return _RESOURCES.joinpath(f"{name}.md").read_bytes().decode("utf-8")
-
-
-SIMPLIFY_BODY = _body("simplify")
-DEBUGGING_BODY = _body("debug")
-FEWER_PERMS_BODY = _body("fewer-permission-prompts")
-PLANNING_BODY = _body("make-plan")
-CODE_REVIEW_BODY = _body("code-review")
-DEEP_RESEARCH_BODY = _body("deep-research")
-VERIFY_BODY = _body("verify")
-RUN_SKILL_GEN_BODY = _body("run-skill-generator")
-
 BUNDLED_SKILLS: list[BundledSkill] = [
     {"name": item["name"], "description": item["description"],
-     "body": _body(item["name"]), "core": item["core"]}
+     "body": _RESOURCES.joinpath(f"{item['name']}.md").read_bytes().decode("utf-8"), "core": item["core"]}
     for item in json.loads(_RESOURCES.joinpath("catalog.json").read_text(encoding="utf-8"))
 ]
+_BODIES = {skill["name"]: skill["body"] for skill in BUNDLED_SKILLS}
+SIMPLIFY_BODY = _BODIES["simplify"]
+DEBUGGING_BODY = _BODIES["debug"]
+FEWER_PERMS_BODY = _BODIES["fewer-permission-prompts"]
+PLANNING_BODY = _BODIES["make-plan"]
+CODE_REVIEW_BODY = _BODIES["code-review"]
+DEEP_RESEARCH_BODY = _BODIES["deep-research"]
+VERIFY_BODY = _BODIES["verify"]
+RUN_SKILL_GEN_BODY = _BODIES["run-skill-generator"]

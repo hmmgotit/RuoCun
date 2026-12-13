@@ -4,45 +4,21 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, TypeAlias, Union
 
 from .project_projection import mark_history
+
+if TYPE_CHECKING:
+    from .history_search import HistoryHit
+    from .history_store import HistoryExcerpt
+
+HistoryDisplay: TypeAlias = Union["HistoryHit", "HistoryExcerpt"]
 
 _REFERENCE = re.compile(r"hr-[0-9a-f]{64}\.[A-Za-z0-9_-]+\.[0-9a-f]{32}")
 
 
 def is_history_reference(value: str) -> bool:
     return _REFERENCE.fullmatch(value) is not None
-
-
-class HistoryDisplay(Protocol):
-    @property
-    def ref(self) -> str: ...
-
-    @property
-    def workspace(self) -> Path: ...
-
-    @property
-    def session_id(self) -> str: ...
-
-    @property
-    def message_id(self) -> str: ...
-
-    @property
-    def role(self) -> str: ...
-
-    @property
-    def start(self) -> int: ...
-
-    @property
-    def end(self) -> int: ...
-
-    @property
-    def text(self) -> str: ...
-
-    @property
-    def superseded_by(self) -> str | None: ...
 
 
 def _focus(text: str, query: str) -> int:
@@ -71,18 +47,18 @@ def render_history(hit: HistoryDisplay, *, max_chars: int = 6000, protected: boo
         body = f"{prefix}{label}\n{hit.text[offset:offset + count]}"
         return mark_history(hit.ref, body, superseded_by=hit.superseded_by) if protected else body
 
-    count = len(hit.text)
-    body = render(count)
-    if len(body) > max_chars:
-        count = max_chars - len(render(0))
-        focus = _focus(hit.text, query) if anchor is None else anchor - start
-        while count > 0:
-            body = render(count, focus)
-            if len(body) <= max_chars:
-                return body
-            count -= len(body) - max_chars
-        return ""
-    return body
+    if len(hit.text) + len(prefix) <= max_chars:
+        body = render(len(hit.text))
+        if len(body) <= max_chars:
+            return body
+    count = max_chars - len(render(0))
+    focus = _focus(hit.text, query) if anchor is None else anchor - start
+    while count > 0:
+        body = render(count, focus)
+        if len(body) <= max_chars:
+            return body
+        count -= len(body) - max_chars
+    return ""
 
 
 def render_history_hits(hits: Sequence[HistoryDisplay], *, max_chars: int = 6000, protected: bool = True,

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Literal, TypedDict
 
 
-@dataclass
+@dataclass(slots=True, weakref_slot=True)
 class Node:
     type: str
     text: str

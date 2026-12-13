@@ -11,7 +11,6 @@ from .project_clues import CLUE_KINDS
 from .remote_checks import RemoteSource, fingerprint_status
 
 if TYPE_CHECKING:
-    from .history_store import HistoryStore
     from .project_store import ProjectMemory
     from .store import MemoryStore
 
@@ -42,21 +41,21 @@ def _message_history_refs(message: dict[str, Any]) -> tuple[tuple[str, str], ...
 def memory_versions(messages: Iterable[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
     refs: dict[tuple[str, str], None] = {}
     for message in messages:
-        refs.update(dict.fromkeys(_message_history_refs(message)))
+        for ref in _message_history_refs(message):
+            refs[ref] = None
         value = message.get("content")
         if message.get("role") not in {"system", "tool"} or not isinstance(value, str) or "[[ruocun-" not in value:
             continue
-        for match in _BLOCK.finditer(value):
-            refs[unquote(match[1]), unquote(match[2])] = None
-        for match in _DERIVED.finditer(value):
-            refs.update(dict.fromkeys(_refs(match[1])))
-        # 工具结果可能裁掉结束标记。受保护的半段仍有来源，不能作为新原文入库。
-        for match in _OPEN_BLOCK.finditer(value):
-            identity = unquote(match[1])
-            if identity.startswith(("hr-", "pm-")):
-                refs[identity, unquote(match[2])] = None
-        for match in _OPEN_DERIVED.finditer(value):
-            refs.update(dict.fromkeys(ref for ref in _refs(match[1]) if ref[0].startswith(("hr-", "pm-"))))
+        # 开放标记涵盖被输出限额裁去末尾的工具结果。保留完整块在前的顺序。
+        for single, derived, truncated in ((_BLOCK, _DERIVED, False), (_OPEN_BLOCK, _OPEN_DERIVED, True)):
+            for match in single.finditer(value):
+                identity = unquote(match[1])
+                if not truncated or identity.startswith(("hr-", "pm-")):
+                    refs[identity, unquote(match[2])] = None
+            for match in derived.finditer(value):
+                for ref in _refs(match[1]):
+                    if not truncated or ref[0].startswith(("hr-", "pm-")):
+                        refs[ref] = None
     return tuple(refs)
 
 
@@ -68,28 +67,18 @@ def mark_history(ref: str, text: str, *, superseded_by: str | None = None) -> st
     return mark_memory(ref, history_version(superseded_by), text)
 
 
-def _history_permitted(history: HistoryStore, ref: str, version: str) -> bool:
-    import sqlite3
-
-    try:
-        row = history.read(ref, context=0)
-    except (OSError, ValueError, sqlite3.Error):
-        return False
-    return row is not None and version == history_version(row.superseded_by)
+def _mark(kind: str, refs: str, text: str) -> str:
+    body = text.replace("[[ruocun-", "［[ruocun-").replace("[[/ruocun-", "［[/ruocun-")
+    return f"[[ruocun-{kind} {refs}]]\n{body}\n[[/ruocun-{kind}]]"
 
 
 def mark_derived(text: str, versions: Iterable[tuple[str, str]]) -> str:
     refs = ",".join(f"{quote(i, safe='')}@{quote(v, safe='')}" for i, v in dict.fromkeys(versions))
-    if not refs:
-        return text
-    body = text.replace("[[ruocun-", "［[ruocun-").replace("[[/ruocun-", "［[/ruocun-")
-    return f"[[ruocun-derived {refs}]]\n{body}\n[[/ruocun-derived]]"
+    return _mark("derived", refs, text) if refs else text
 
 
 def mark_memory(identity: str, version: str, text: str) -> str:
-    opening = f"[[ruocun-memory {quote(identity, safe='')} {quote(str(version), safe='')}]]"
-    body = text.replace("[[ruocun-", "［[ruocun-").replace("[[/ruocun-", "［[/ruocun-")
-    return f"{opening}\n{body}\n[[/ruocun-memory]]"
+    return _mark("memory", f"{quote(identity, safe='')} {quote(str(version), safe='')}", text)
 
 
 def filter_projection(messages: list[dict[str, Any]], permitted: Callable[[str, str], bool | str], *,
@@ -187,13 +176,12 @@ def workspace_view(store: MemoryStore, project: ProjectMemory, messages: list[di
         row = project.get(identity)
         if row is None:
             continue
+        key = row.id, str(row.version)
         if row.kind in CLUE_KINDS:
-            key = row.id, str(row.version)
             if row.clue_available(project.cwd, clue_readable):
                 permissions[key] = True
                 navigation_versions.add(key)
             continue
-        current_sha = None
         origin = row.remote_source
         if origin is None:
             source_state, current_sha = row.local_source_revision()
@@ -202,12 +190,11 @@ def workspace_view(store: MemoryStore, project: ProjectMemory, messages: list[di
                 fingerprints[origin] = row.remote_checks.current_fingerprint(origin) if row.remote_checks else None
             current_sha = fingerprints[origin]
             source_state = fingerprint_status(row.source_hash, current_sha)
-        key = row.id, str(row.version)
         if source_state == "来源无法核实":
-            permissions[key] = UNAVAILABLE_REMOTE if row.remote_source is not None else _STALE_SOURCE
+            permissions[key] = UNAVAILABLE_REMOTE if origin is not None else _STALE_SOURCE
         else:
             permissions[key] = _CHANGED_SOURCE if source_state == "来源已变" else True
-            if row.remote_source is None and project.remote_checks is not None and row.source_hash:
+            if origin is None and project.remote_checks is not None and row.source_hash:
                 permissions[key] = (LOCAL_SOURCE if source_state == "来源一致" else _CHANGED_SOURCE + LOCAL_SOURCE)
             if origin is not None or row.source_hash:
                 # 源文件改版后的回复仅在本次投影实际核对的字节上有效。
@@ -220,9 +207,8 @@ def workspace_view(store: MemoryStore, project: ProjectMemory, messages: list[di
     if historical and allow_history:
         from .history_store import HistoryStore
 
-        history = HistoryStore(history_project or project)
-        permissions.update({ref: _history_permitted(history, *ref) for ref in historical})
-        observed.extend(list(ref) for ref in historical if permissions[ref] is True)
+        permissions.update(HistoryStore(history_project or project)._permitted_versions(historical))
+        observed.extend(list(ref) for ref in historical if permissions.get(ref) is True)
     shown: set[tuple[str, str]] | None = set() if observed_history is not None and (source_versions or navigation_versions) else None
     result = filter_projection(messages, lambda identity, version: permissions.get((identity, version), False), shown=shown)
     if shown:

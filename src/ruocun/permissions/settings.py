@@ -4,12 +4,13 @@
 """
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from ..config.settings_store import updateUserSettings
+from ..json_codec import prettyJson, readJson
+from .rules import RuleSets
 
 PermissionMode = Literal["default", "auto", "bypassPermissions", "plan"]
 _MODE_ORDER = ("plan", "default", "auto", "bypassPermissions")
@@ -20,11 +21,7 @@ def narrowMode(*modes: PermissionMode) -> PermissionMode:
 
 
 RuleKind = Literal["allow", "ask", "deny"]
-MODES = {"default", "auto", "bypassPermissions", "plan"}
-
-
-def _rejectConstant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant: {value}")
+MODES = set(_MODE_ORDER)
 
 
 class AutoModeRules(TypedDict, total=False):
@@ -33,10 +30,7 @@ class AutoModeRules(TypedDict, total=False):
     environment: list[str]
 
 
-class PermissionsConfig(TypedDict):
-    allow: list[str]
-    ask: list[str]
-    deny: list[str]
+class PermissionsConfig(RuleSets):
     additionalDirectories: list[str]
     defaultMode: NotRequired[PermissionMode]
     bashClassifier: NotRequired[list[str]]
@@ -56,10 +50,13 @@ def _arr(value: object) -> list[str]:
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
 
-def parseSettings(raw: str) -> PermissionsConfig:
+def parseSettings(raw: str, *, strict: bool = False) -> PermissionsConfig:
+    """默认容忍损坏配置。需要记录解析失败的来源使用严格模式。"""
     try:
-        obj = json.loads(raw, parse_constant=_rejectConstant)
+        obj = readJson(raw)
     except ValueError:
+        if strict:
+            raise
         return emptyPermissions()
     p = obj.get("permissions", {}) if isinstance(obj, dict) else {}
     if not isinstance(p, dict):
@@ -146,7 +143,7 @@ def _readForWrite(file: Path) -> dict[str, Any]:
         raw = file.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
-    obj = json.loads(raw, parse_constant=_rejectConstant)
+    obj = readJson(raw)
     if not isinstance(obj, dict):
         raise ValueError(f"{file}: 现有设置不是对象，保留原文件")
     return obj
@@ -154,7 +151,7 @@ def _readForWrite(file: Path) -> dict[str, Any]:
 
 def _write(file: Path, obj: dict[str, Any]) -> None:
     file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+    file.write_text(prettyJson(obj), encoding="utf-8", newline="\n")
 
 
 def appendRuleSync(file: str | Path, rule: str, kind: RuleKind = "allow") -> None:

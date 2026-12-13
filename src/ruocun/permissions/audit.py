@@ -1,12 +1,12 @@
 """把工作区权限判断追加到本地审计文件，记录失败时继续原审批流程。"""
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Mapping
 from pathlib import Path
 
 from ..config.compat import resolve_env
+from ..trace import append_trace
 from .secrets import redactSecrets
 
 
@@ -17,7 +17,6 @@ def auditDecision(workspaceRoot: str | Path, iso: str, entry: Mapping[str, str],
         directory = Path(workspaceRoot) / ".ruocun"
         directory.mkdir(parents=True, exist_ok=True)
         row = {"t": iso, **{key: redactSecrets(value) for key, value in entry.items()}}
-        with (directory / "audit.log").open("a", encoding="utf-8", errors="backslashreplace", newline="\n") as audit:
-            audit.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+        append_trace(directory / "audit.log", row)
     except OSError:
         pass

@@ -7,14 +7,15 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
-import json
 import threading
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..json_codec import prettyJson
 from ..platform.file_contract import AtomicFileError
 from ..platform.windows.versioned_edit import EditVersionChanged, replaceVersionedFile
 from ..tools.file_recovery import (
@@ -123,6 +124,8 @@ def _merge_verified(sha256: str) -> dict[str, str]:
 
 
 class RecoveryController:
+    prepare_dispatch: Callable[[AgentContinuation, AsyncExitStack], Awaitable[ContinueAgent]] | None = None
+
     def __init__(
         self, conversation: Conversation, session: Session, background: BackgroundRuntime,
         shell_manager: ManagedShellManager | None = None, *, continue_agent: ContinueAgent | None = None,
@@ -235,7 +238,8 @@ class RecoveryController:
         return tuple(lines)
 
     async def command(self, line: str, *, decision_id: str | None = None) -> str | None:
-        parts = line.strip().split()
+        line = line.strip()
+        parts = line.split(maxsplit=4)
         if not parts or parts[0] != '/recovery':
             return None
         view = await self.conversation.background_view()
@@ -261,60 +265,60 @@ class RecoveryController:
             if (attempt := view.recovery_attempt) is not None:
                 report['automaticContinuation'] = {'inputId': attempt.input_id, 'state': attempt.state,
                                                    'summary': attempt.summary}
-            return self.conversation.redact(json.dumps(report, ensure_ascii=False, indent=2)) + (
+            return self.conversation.redact(prettyJson(report)) + (
                 '\n核实未决工具：/recovery resolve <scope> <toolCallId> <说明>'
                 '\n核实执行：/recovery decide <taskId> <completed|failed|canceled> <证据>'
                 '\n继续已中断代理：/recovery continue <taskId> <继续指令>')
         action = parts[1]
-        if action == 'resolve' and len(parts) >= 5:
-            _, _, scope, call_id, explanation = line.strip().split(maxsplit=4)
-            target, status = scope + ':' + call_id, None
-        elif action == 'decide' and len(parts) >= 5:
-            _, _, target, status, explanation = line.strip().split(maxsplit=4)
-        elif action == 'continue' and len(parts) >= 4:
-            _, _, target, explanation = line.strip().split(maxsplit=3)
+        if action == 'continue' and len(parts) >= 4:
+            _, _, target, explanation = line.split(maxsplit=3)
             status = None
+        elif action in {'resolve', 'decide'} and len(parts) == 5:
+            _, _, target, status, explanation = parts
+            if action == 'resolve':
+                target, status = target + ':' + status, None
         else:
             raise ValueError('恢复命令格式无效；输入 /recovery 查看用法。')
         identifier = decision_id or 'recovery-v1:' + hashlib.sha256(
-            (self.conversation.session_id + '\0' + line.strip()).encode('utf-8')).hexdigest()
+            (self.conversation.session_id + '\0' + line).encode('utf-8')).hexdigest()
         next_ref = RunRef(target, str(uuid.uuid5(uuid.NAMESPACE_URL, identifier))) if action == 'continue' else None
-        decision = RecoveryDecision(identifier, action, target, explanation, line.strip(), status, next_ref)  # type: ignore[arg-type]
+        decision = RecoveryDecision(identifier, action, target, explanation, line, status, next_ref)  # type: ignore[arg-type]
         prior = next((entry for entry in view.decisions if entry.get('request', {}).get('decision_id') == identifier), None)
         continuation: AgentContinuation | None = None
         if action == 'continue' and prior is None:
-            if self.continue_agent is None:
+            if self.prepare_dispatch is None and self.continue_agent is None:
                 raise ValueError('普通代理继续的真实dispatcher尚未装配（38/39/41）；未授权、未启动新执行，原现场保留。')
             if self.conversation.blocked or view.missing_attachments:
                 raise ValueError('仍有未决操作或缺失附件，不能继续代理。')
-            candidates = [run for run in view.runs if run.run_ref.task_id == target]
-            if not candidates or candidates[-1].kind not in {'agent', 'fork'} or candidates[-1].status != 'interrupted':
+            run = next((r for r in reversed(view.runs) if r.run_ref.task_id == target), None)
+            if run is None or run.kind not in {'agent', 'fork'} or run.status != 'interrupted':
                 raise ValueError('只能继续已中断的普通代理；Shell/monitor/manual不会转换成代理。')
-            run = candidates[-1]
             material = self._validate_agent_material(run)
             assert next_ref is not None
             continuation = AgentContinuation(identifier, run, next_ref, explanation, material)
             if self.validate_continuation is not None:
                 await self.validate_continuation(continuation)
-        try:
-            if self.shell_manager is not None:
-                async with self.shell_manager.recovery_decision_scope():
+        # 准备资源只属于本次决定。重放、取消或提交失败在这里释放，首次确认才转给管理器。
+        async with AsyncExitStack() as pending:
+            dispatch = self.continue_agent
+            if continuation is not None and self.prepare_dispatch is not None:
+                dispatch = await self.prepare_dispatch(continuation, pending)
+            try:
+                async with self.shell_manager.recovery_decision_scope() if self.shell_manager is not None else nullcontext():
                     receipt = await self.conversation.commit_recovery(self.session, decision)
-            else:
-                receipt = await self.conversation.commit_recovery(self.session, decision)
-        except (CommitUnconfirmedError, RollbackError):
-            raise
-        except StoreError as error:
-            raise ValueError(str(error)) from error
-        if continuation is not None and not receipt.replayed:
-            # 继续执行的许可要先提交到数据库，再派发新的运行。
-            # 派发后即便取消或结果未知，也用原身份核查，避免同一许可启动两次。
-            self.conversation.blocked = True
-            assert self.continue_agent is not None
-            result = await self.continue_agent(continuation)
-            if result.run_ref != continuation.new_run or result.kind != continuation.previous.kind:
-                raise ValueError('继续执行器返回身份不符，保留已授权未知执行，禁止重试。')
-            await self.conversation.publish_background(result, None)
+            except (CommitUnconfirmedError, RollbackError):
+                raise
+            except StoreError as error:
+                raise ValueError(str(error)) from error
+            if continuation is not None and not receipt.replayed:
+                # 许可已提交，即使派发被取消也只能用同一身份核查。
+                self.conversation.blocked = True
+                assert dispatch is not None
+                pending.pop_all()
+                result = await dispatch(continuation)
+                if result.run_ref != continuation.new_run or result.kind != continuation.previous.kind:
+                    raise ValueError('继续执行器返回身份不符，保留已授权未知执行，禁止重试。')
+                await self.conversation.publish_background(result, None)
         await self.background.bind()
         await self.conversation.refresh_recovery(self.session)
         if continuation is not None and not receipt.replayed and self.activate_continuation is not None:
@@ -353,10 +357,11 @@ class RecoveryController:
         if not isinstance(raw, dict):
             raise ValueError('代理恢复材料不足，未启动新执行。')
         material = copy.deepcopy(raw)
-        required = ('model', 'agentType', 'definitionVersion', 'worktree', 'messages', 'permissions', 'budget')
+        names = ('model', 'agentType', 'definitionVersion', 'worktree')
+        required = (*names, 'messages', 'permissions', 'budget')
         if any(key not in material for key in required):
             raise ValueError('代理恢复材料不完整，禁止使用当前默认配置猜测恢复。')
-        if (not all(isinstance(material[key], str) and material[key] for key in ('model', 'agentType', 'definitionVersion', 'worktree'))
+        if (not all(isinstance(material[key], str) and material[key] for key in names)
                 or material['agentType'] in {'explore', 'plan'}
                 or not isinstance(material['messages'], list) or not material['messages']
                 or not all(isinstance(message, dict) for message in material['messages'])

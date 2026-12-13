@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ..json_codec import sortedJson, strictSortedJson
 from ..mcp.mcp import McpManager
 from ..tools.registry import ToolRegistry
 from ..tools.types import ToolContext
@@ -25,20 +25,19 @@ class AgentMcpRuntime:
         self.manager = McpManager(registry, self.config, Path(ctx.cwd or ctx.workspaceRoot), env, redact=redact)
         self._opened = False
         self._closed = False
-        self._expected: str | None = None
-        self._visible: list[str] = []
+        self._handoff: tuple[str, list[str]] | None = None
 
     @property
     def definition_digest(self) -> str:
-        material = json.dumps({"mcpServers": self.config.get("mcpServers", {}), "cwd": self.cwd},
-                              sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        material = strictSortedJson({"mcpServers": self.config.get("mcpServers", {}), "cwd": self.cwd})
         return hashlib.sha256(material.encode("utf-8", errors="backslashreplace")).hexdigest()
 
-    def _schemas(self) -> str:
+    def _schemas(self) -> tuple[str, list[str]]:
         prefixes = tuple(f"mcp__{name}__" for name in self.config.get("mcpServers", {}))
         tools = self.registry.toApiTools(lambda tool: tool.name.startswith(prefixes), self.lang)
-        return json.dumps(sorted(tools, key=lambda tool: tool["function"]["name"]),
-                          sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        visible = [name for item in tools if self.registry.isMcpVisible(name := item["function"]["name"])]
+        tools.sort(key=lambda tool: tool["function"]["name"])
+        return sortedJson(tools), visible
 
     async def open(self) -> None:
         if self._closed:
@@ -46,10 +45,11 @@ class AgentMcpRuntime:
         if not self._opened:
             try:
                 await self.manager.init()
-                if self._expected is not None:
-                    if self._schemas() != self._expected:
+                if self._handoff is not None:
+                    expected, visible = self._handoff
+                    if self._schemas()[0] != expected:
                         raise ValueError("原子代理 MCP 工具定义已变更，未交接执行。")
-                    self.registry.restoreMcpVisibility(self._visible)
+                    self.registry.restoreMcpVisibility(visible)
                 self._opened = True
             except BaseException:
                 await self.close()
@@ -61,14 +61,11 @@ class AgentMcpRuntime:
             self._closed = True
 
     def rebind(self, registry: ToolRegistry, ctx: ToolContext) -> AgentMcpRuntime:
-        expected = self._schemas()
-        prefixes = tuple(f"mcp__{name}__" for name in self.config.get("mcpServers", {}))
-        visible = [tool["function"]["name"] for tool in self.registry.toApiTools(
-            lambda tool: tool.name.startswith(prefixes) and self.registry.isMcpVisible(tool.name), self.lang)]
+        handoff = self._schemas()
         for name in self.config.get("mcpServers", {}):
             registry.unregisterByPrefix(f"mcp__{name}__")
         rebound = AgentMcpRuntime(registry, self.config, ctx, self.env, self.redact)
-        rebound._expected, rebound._visible = expected, visible
+        rebound._handoff = handoff
         return rebound
 
 

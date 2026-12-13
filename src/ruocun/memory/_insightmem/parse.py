@@ -27,9 +27,8 @@ def chunk_spans(
     """Cover every character, including Unicode and whitespace; precise offsets."""
     if not text:
         return []
-    matches = list(TOKEN_PATTERN.finditer(text))
     # Binary searches bound each window without rescanning a long log.
-    starts = [match.start() for match in matches]
+    starts = [match.start() for match in TOKEN_PATTERN.finditer(text)]
     ranges = []
     position = 0
     while position < len(text):
@@ -51,19 +50,17 @@ def chunk_spans(
     return ranges
 
 
+_WORD = re.compile(r"[\w]+(?:[./\\:-][\w.-]+)*")
+_PART = re.compile(r"[/\\.:_-]+")
+_IDENTIFIER = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|[0-9]+")
+
+
 def code_tokens(text: str) -> list[str]:
     """Split identifiers and paths so a lexical leg can match code vocabulary."""
-    words = re.findall(r"[\w]+(?:[./\\:-][\w.-]+)*", text, re.UNICODE)
     result = []
-    for word in words:
+    for word in _WORD.findall(text):
         result.append(word.replace("\\", "/").casefold())
-        parts = re.split(r"[/\\.:_-]+", word)
-        for part in parts:
+        for part in _PART.split(word):
             result.append(part.casefold())
-            result.extend(
-                x.casefold()
-                for x in re.findall(
-                    r"[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|[0-9]+", part
-                )
-            )
+            result.extend(map(str.casefold, _IDENTIFIER.findall(part)))
     return result

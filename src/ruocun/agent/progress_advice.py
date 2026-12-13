@@ -7,11 +7,10 @@ from __future__ import annotations
 
 import math
 import os
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from ..config.compat import resolve_env
+from ..config.compat import js_number, resolve_env
 
 PROGRESS_TOOLS = frozenset(("Write", "Edit", "NotebookEdit", "Bash"))
 POLL_TOOLS = frozenset(("BashOutput", "TaskOutput", "TaskGet", "TaskList"))
@@ -28,20 +27,6 @@ _TEMPLATES = (
     "核对问题本身有没有解决。用一个小脚本或一条调试输出检验还缺证据的具体值或状态。"
     "仍无法推进时，${stuckFallback}。",
 )
-
-
-def _number(text: str) -> float:
-    text = text.strip()
-    if not text:
-        return 0.
-    try:
-        if re.fullmatch(r"0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+", text):
-            return float(int(text, 0))
-        if re.fullmatch(r"[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|Infinity)", text):
-            return float(text)
-    except OverflowError:
-        return math.inf
-    return math.nan
 
 
 @dataclass
@@ -84,6 +69,6 @@ class ProgressAdviceState:
 def createProgressAdvice(environ: Mapping[str, str] | None = None) -> ProgressAdviceState:
     values = os.environ if environ is None else environ
     raw = resolve_env("ADVISE_GAPS", values)
-    parsed = (_number(part) for part in raw.split(",")) if raw else iter(())
+    parsed = (js_number(part) for part in raw.split(",")) if raw else iter(())
     gaps = tuple(number for number in parsed if math.isfinite(number) and number > 0) or (4., 3., 2.)
     return ProgressAdviceState(gaps=gaps, nextAdviceAt=gaps[0])

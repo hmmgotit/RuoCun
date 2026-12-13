@@ -7,10 +7,10 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Mapping, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Protocol
 
 from .compat import use_keychain_enabled
-from .profiles import ProfilesConfig, ResolvedCredential
+from .profiles import ProfilesConfig, ResolvedCredential, _resolve_profile
 from .profiles_store import addProfile
 
 if TYPE_CHECKING:
@@ -138,31 +138,14 @@ def resolveCredential(
     cfg: ProfilesConfig,
     kc: KeychainPort,
 ) -> ResolvedCredential | None:
-    name = cfg.get("activeProfile")
-    profiles = cfg.get("profiles")
-    if not isinstance(name, str) or not isinstance(profiles, dict):
-        return None
-    p = profiles.get(name)
-    if not isinstance(p, dict):
-        return None
-    key = p.get("key")
-    if isinstance(key, str) and key:
-        return cast(ResolvedCredential, {
-            "key": key, "provider": p.get("provider"),
-            "baseUrl": p.get("baseUrl"), "model": p.get("model"),
-            "source": f"profile:{name}",
-        })
-    account = _native_account(cfg, name, p.get("keyRef"))
-    if account is None:
-        return None
-    lookup = kc.get(NEW_KEYCHAIN_SERVICE, account)
-    if lookup.status != "found" or not lookup.secret:
-        return None
-    return cast(ResolvedCredential, {
-        "key": lookup.secret, "provider": p.get("provider"),
-        "baseUrl": p.get("baseUrl"), "model": p.get("model"),
-        "source": f"profile:{name}",
-    })
+    def lookup(name: str, reference: object) -> str | None:
+        account = _native_account(cfg, name, reference)
+        if account is None:
+            return None
+        result = kc.get(NEW_KEYCHAIN_SERVICE, account)
+        return result.secret if result.status == "found" else None
+
+    return _resolve_profile(cfg, lookup)
 
 
 def persistKey(
@@ -175,9 +158,9 @@ def persistKey(
     prefer_keychain: bool,
 ) -> tuple[ProfilesConfig, StoredKind]:
     """按系统凭据写入结果构造账户配置。"""
-    account = account_for(name)
-    key_ref = key_ref_for(name)
     if prefer_keychain:
+        account = account_for(name)
+        key_ref = key_ref_for(name)
         # 先验证名称可新增，再写入系统凭据，以免覆盖同名账户的密钥。
         new_cfg = addProfile(cfg, name, {**meta, "keyRef": key_ref})
         result = kc.set(NEW_KEYCHAIN_SERVICE, account, key)
@@ -186,17 +169,14 @@ def persistKey(
             raise CredentialWriteUnconfirmed(
                 f"系统凭据写入结果未知（{result.status}），请确认后再操作")
         if result.status == "stored" and result.stored == "system":
-            ruocun_meta = new_cfg.get("_ruocun")
-            origins: dict[str, Any] = (
-                dict(ruocun_meta.get("credentialOrigins", {}))
-                if isinstance(ruocun_meta, dict) and isinstance(
-                    ruocun_meta.get("credentialOrigins", {}), dict)
-                else {}
-            )
+            previous = new_cfg.get("_ruocun")
+            metadata = dict(previous) if isinstance(previous, dict) else {}
+            old_origins = metadata.get("credentialOrigins")
+            origins = dict(old_origins) if isinstance(old_origins, dict) else {}
             origins[name] = {"keyRef": key_ref, "service": NEW_KEYCHAIN_SERVICE}
-            rest = dict(ruocun_meta) if isinstance(ruocun_meta, dict) else {}
-            rest["credentialOrigins"] = origins
-            return {**new_cfg, "_ruocun": rest}, "system"
+            metadata["credentialOrigins"] = origins
+            new_cfg["_ruocun"] = metadata
+            return new_cfg, "system"
     return addProfile(cfg, name, {**meta, "key": key}), "file"
 
 

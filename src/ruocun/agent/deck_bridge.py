@@ -12,10 +12,11 @@ import socket
 import sys
 import tempfile
 import threading
-import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import CancelledError
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,16 +30,11 @@ from ..platform.file_contract import AtomicFileError
 from ..platform.windows.durable_file import atomic_publish
 from ..session.contract import AcceptedInput
 from ..session.session import Session
+from ..trace import timestamp_ms as _now
 from ..tui.render import TurnDisplay
+from ..utf16 import utf16_clip, utf16_length, utf16_slice, utf16_tail
 from .background_runtime import BackgroundRuntime
-from .deck_messages import (
-    contentText,
-    json_bytes,
-    messagePage,
-    utf16_length,
-    utf16_slice,
-    utf16_tail,
-)
+from .deck_messages import contentText, json_bytes, messagePage
 from .runtime_context import isRuntimeContext
 from .session_scheduler import SchedulerStatus, SessionScheduler
 
@@ -46,16 +42,9 @@ _PERMISSION_COMMAND = re.compile(r"^/(mode|bypass|yolo|permissions|plan)(?:\s|$)
 _DECIMAL_POSITION = re.compile(r"[+\-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+\-]?[0-9]+)?")
 _PERMISSION_MODES = ("default", "auto", "plan", "bypassPermissions")
 _INTERRUPTED = "[用户中断]"
+_TRUNCATED = "\n…（已截断）"
 _REQUEST_LIMIT = 65536
 _Response = tuple[int, dict[str, Any]]
-
-
-def _now() -> int:
-    return time.time_ns() // 1_000_000
-
-
-def _clip(text: str, limit: int) -> str:
-    return text if utf16_length(text) <= limit else utf16_slice(text, limit) + "\n…（已截断）"
 
 
 def _error(status: int, text: str) -> _Response:
@@ -122,10 +111,8 @@ class _DeckHttpServer(ThreadingHTTPServer):
         with self._socket_lock:
             active = tuple(self._sockets)
         for request in active:
-            try:
+            with suppress(OSError):
                 request.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
             request.close()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
@@ -207,10 +194,8 @@ class _DeckRequest(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         if self.command != "HEAD":
-            try:
+            with suppress(OSError):
                 self.wfile.write(payload)
-            except OSError:
-                pass
 
     do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _handle
 
@@ -220,6 +205,7 @@ class DeckBridge:
 
     def __init__(self, options: DeckOptions, env: Mapping[str, str], managed: bool) -> None:
         self._options = options
+        self._redact: Callable[[str], str] = options.redact if options.redact is not None else lambda text: text
         self._loop = asyncio.get_running_loop()
         self._managed = managed
         self._instance = str(uuid.uuid4())
@@ -233,7 +219,7 @@ class DeckBridge:
         self._receipts: dict[str, _Receipt] = {}
         self._commands: dict[str, tuple[bytes, _Response]] = {}
         self._unknown_commands: dict[str, tuple[bytes, _Response]] = {}
-        self._events: list[dict[str, Any]] = []
+        self._events: deque[dict[str, Any]] = deque(maxlen=120)
         self._command_lock = asyncio.Lock()
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
@@ -263,9 +249,6 @@ class DeckBridge:
             raise RuntimeError("Deck 托管模式无法发布私有连接记录。")
         return bridge
 
-    def _redact(self, value: str) -> str:
-        return self._options.redact(value) if self._options.redact is not None else value
-
     def _redact_payload(self, value: Any) -> Any:
         if isinstance(value, str):
             return self._redact(value)
@@ -275,13 +258,16 @@ class DeckBridge:
             return [self._redact_payload(item) for item in value]
         return value
 
+    def _identity(self) -> dict[str, Any]:
+        return {"protocol": 1, "instanceId": self._instance, "sessionId": self._session_id,
+                "pid": os.getpid(), "cwd": str(self._options.cwd), "version": self._options.version}
+
     def _publish(self) -> bool:
         if self._closed:
             return False
         self._sync_session()
         data = json_bytes({
-            "protocol": 1, "instanceId": self._instance, "sessionId": self._session_id, "pid": os.getpid(),
-            "cwd": str(self._options.cwd), "version": self._options.version, "port": self._server.server_port,
+            **self._identity(), "port": self._server.server_port,
             "token": self._token, "startedAt": self._started, "updatedAt": _now(),
         })
         parent = self._record_file.parent
@@ -313,11 +299,14 @@ class DeckBridge:
     def _status_changed(self, status: SchedulerStatus) -> None:
         if status.state == "paused":
             self.cancel_prompts()
-            for receipt in self._receipts.values():
-                if receipt.status == "queued":
-                    receipt.status = "canceled"
+            self._cancel_queued()
         elif status.state == "closed":
             self._begin_close()
+
+    def _cancel_queued(self) -> None:
+        for receipt in self._receipts.values():
+            if receipt.status == "queued":
+                receipt.status = "canceled"
 
     def _begin_close(self) -> asyncio.Task[None]:
         if self._close_task is None:
@@ -333,10 +322,8 @@ class DeckBridge:
         self._unsubscribe()
         self._heartbeat.cancel()
         await asyncio.gather(self._heartbeat, return_exceptions=True)
-        try:
+        with suppress(OSError):
             self._record_file.unlink(missing_ok=True)
-        except OSError:
-            pass
         await asyncio.to_thread(self._server.shutdown)
         self._server.close_connections()
         self._server.server_close()
@@ -348,10 +335,8 @@ class DeckBridge:
             self._session_id = session_id
             self._live = self._activity = ""
             self.cancel_prompts()
-            self._events.clear()
-            self._receipts.clear()
-            self._commands.clear()
-            self._unknown_commands.clear()
+            for entries in (self._events, self._receipts, self._commands, self._unknown_commands):
+                entries.clear()
 
     def cancel_prompts(self) -> None:
         for _, future in self._prompts.values():
@@ -359,10 +344,6 @@ class DeckBridge:
                 future.set_result(_INTERRUPTED)
         self._prompts.clear()
         self._attention = None
-
-    def _next_prompt(self) -> None:
-        entry = next(iter(self._prompts.values()), None)
-        self._attention = entry[0] if entry is not None else None
 
     async def _prompt(self, kind: str, text: str, requests: list[dict[str, str]] | None = None,
                       *, cancelled: Callable[[], bool] | None = None) -> str:
@@ -376,7 +357,7 @@ class DeckBridge:
             prompt["requests"] = requests
         future: asyncio.Future[str] = self._loop.create_future()
         self._prompts[prompt_id] = prompt, future
-        self._next_prompt()
+        self._attention = None
         try:
             if cancelled is None:
                 return await future
@@ -385,9 +366,8 @@ class DeckBridge:
             return _INTERRUPTED if cancelled() else future.result()
         finally:
             if self._prompts.pop(prompt_id, None) is not None:
-                self._next_prompt()
-            if not future.done():
-                future.cancel()
+                self._attention = None
+            future.cancel()
 
     async def approve(self, requests: list[ApprovalRequest], *,
                       cancelled: Callable[[], bool] | None = None) -> dict[str, ApprovalDecision]:
@@ -404,11 +384,11 @@ class DeckBridge:
 
     def input(self, input_id: str, accepted: bool) -> bool:
         self._sync_session()
-        receipt = next((row for row in self._receipts.values() if row.input_id == input_id and row.status == "queued"), None)
-        if receipt is None:
-            return False
-        receipt.status = "consumed" if accepted else "rejected"
-        return True
+        for row in self._receipts.values():
+            if row.input_id == input_id and row.status == "queued":
+                row.status = "consumed" if accepted else "rejected"
+                return True
+        return False
 
     def attention(self, kind: str, text: str) -> Callable[[], None]:
         self._sync_session()
@@ -417,15 +397,13 @@ class DeckBridge:
 
         def clear() -> None:
             if self._attention is current:
-                self._next_prompt()
+                self._attention = None
 
         return clear
 
     def _event(self, kind: str, text: str) -> None:
         self._last_activity = _now()
-        self._events.append({"id": str(uuid.uuid4()), "kind": kind, "text": _clip(self._redact(text), 6000), "at": self._last_activity})
-        if len(self._events) > 120:
-            self._events.pop(0)
+        self._events.append({"id": str(uuid.uuid4()), "kind": kind, "text": utf16_clip(self._redact(text), 6000, _TRUNCATED), "at": self._last_activity})
 
     def events(self, inner: TurnDisplay | None = None) -> TurnDisplay:
         return _DeckEvents(self, inner)
@@ -444,8 +422,7 @@ class DeckBridge:
                           if message.get("role") == "user" and not isRuntimeContext(message)), {})
             title = utf16_slice(self._redact(contentText(first.get("content"))), 120)
         snapshot: dict[str, Any] = {
-            "protocol": 1, "instanceId": self._instance, "sessionId": self._session_id, "pid": os.getpid(),
-            "cwd": str(options.cwd), "version": options.version, "title": self._redact(title),
+            **self._identity(), "title": self._redact(title),
             "startedAt": self._started, "updatedAt": _now(), "lastActivityAt": self._last_activity, **state,
             "model": options.session.model, "mode": options.session.mode,
             "usage": dict(options.session.usage), "costCNY": options.session.costCNY(),
@@ -455,12 +432,13 @@ class DeckBridge:
                              and options.setPermissionMode is not None},
             **self._history(), "tasks": self._redact_payload(options.tasks()[-60:]),
             "todos": self._redact_payload(options.todos()[:100]),
-            "events": self._events.copy(),
-            "receipts": [{"id": row.id, "text": _clip(self._redact(row.text), 300),
+            "events": list(self._events),
+            "receipts": [{"id": row.id, "text": utf16_clip(self._redact(row.text), 300, _TRUNCATED),
                           "status": row.status, "at": row.at} for row in self._receipts.values()],
         }
-        if self._attention is not None:
-            snapshot["attention"] = self._attention
+        attention = self._attention or next((prompt for prompt, _ in self._prompts.values()), None)
+        if attention is not None:
+            snapshot["attention"] = attention
         if options.scheduler.lastError is not None:
             snapshot["error"] = self._redact(str(options.scheduler.lastError))
         if options.getPermissionMode is not None:
@@ -523,10 +501,9 @@ class DeckBridge:
             self._unknown_commands[key] = signature, response
         if response[0] == 200:
             self._commands[key] = signature, response
-        if len(self._commands) > 200:
-            del self._commands[next(iter(self._commands))]
-        if len(self._receipts) > 100:
-            del self._receipts[next(iter(self._receipts))]
+        for entries, limit in ((self._commands, 200), (self._receipts, 100)):
+            if len(entries) > limit:
+                del entries[next(iter(entries))]
         return response
 
     async def _dispatch(self, key: str, command: dict[str, Any]) -> _Response:
@@ -556,9 +533,7 @@ class DeckBridge:
         if kind == "pause":
             self.cancel_prompts()
             await options.scheduler.pause()
-            for receipt in self._receipts.values():
-                if receipt.status == "queued":
-                    receipt.status = "canceled"
+            self._cancel_queued()
             return 200, {"id": key, "status": "paused"}
         if kind == "answer":
             return self._answer(key, command)
@@ -595,7 +570,7 @@ class DeckBridge:
         if future.done():
             return _error(409, "问题已失效或需要在原终端处理")
         del self._prompts[prompt_id]
-        self._next_prompt()
+        self._attention = None
         future.set_result(answer)
         return 200, {"id": key, "status": "answered"}
 

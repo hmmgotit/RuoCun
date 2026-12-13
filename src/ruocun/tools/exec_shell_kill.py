@@ -1,14 +1,12 @@
 """通过受管 Shell 控制器请求取消后台命令。发出取消后，实际终态仍由控制器确认。"""
 from __future__ import annotations
 
-import json
-from importlib.resources import files
 from typing import Any
 
-from .schema import objectSchema
+from .schema import objectSchema, parameter, toolText
 from .types import Tool, ToolContext
 
-_TEXT: dict[str, Any] = json.loads(files("ruocun.tools").joinpath("resources/exec-shell-kill.json").read_text("utf-8"))
+_TEXT = toolText("exec-shell-kill")
 
 
 async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
@@ -26,6 +24,6 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
 
 execShellKillTool = Tool(
     name="KillShell", description=_TEXT["description"], descriptionEn=_TEXT["descriptionEn"],
-    schema=objectSchema({"id": {"type": "string", "description": _TEXT["parameters"]["id"]}}, ["id"]),
+    schema=objectSchema({"id": parameter("string", _TEXT["parameters"]["id"])}, ["id"]),
     capability="exec", handler=_handler,
 )

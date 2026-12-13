@@ -7,7 +7,7 @@ from time import time_ns
 from typing import TYPE_CHECKING
 
 from ...i18n.i18n import getLang
-from .app import panel_line
+from .app import panel_line, scroll_offset
 
 if TYPE_CHECKING:
     from ...agent.tasks import BgTask
@@ -58,12 +58,13 @@ class AgentTasksPanel:
         if task is None:
             return
         if key in {"up", "down"}:
-            index = max(0, min(len(tasks) - 1, index + (1 if key == "down" else -1)))
+            index = scroll_offset(key, index, 1, len(tasks) - 1)
             self.selected, self.offset = tasks[index].id, 0
         elif key in {"pageup", "pagedown"}:
             self._load_entries(task)
             _, page = self._sizes(rows, len(tasks))
-            self.offset = max(0, min(len(self._entries) - page, self.offset + (page if key == "pageup" else -page)))
+            # 从最新一条往回数，上一页增加偏移量。
+            self.offset = scroll_offset(key, self.offset, -page, len(self._entries) - page)
 
     def render(self, columns: int, rows: int) -> str:
         tasks, index, task = self._selection()
@@ -79,11 +80,11 @@ class AgentTasksPanel:
             lines.extend(f"{'❯ ' if i == index else '  '}{entry.id} · {entry.status} · {entry.description}"
                          for i, entry in enumerate(tasks[start:start + shown], start))
             self._load_entries(task)
-            end = len(self._entries) - min(self.offset, max(0, len(self._entries) - page))
+            end = max(page, len(self._entries) - self.offset)
             elapsed = "—" if task.startedAt is None else f"{max(0, ((task.endedAt or time_ns() // 1_000_000) - task.startedAt) // 1000)}s"
             mode = ("历史消息" if self.offset else "实时更新") if zh else ("history" if self.offset else "live")
             lines.append(f"{elapsed} · {self._tool_count} {'次工具调用' if zh else 'tool calls'} · {mode}")
-            log = self._entries[max(0, end - page):end]
+            log = self._entries[end - page:end]
             lines.extend(log or ["暂无中间输出" if zh else "No intermediate output yet"])
             lines.extend(value for value in (task.summary, task.error or task.result) if value)
         return "\n".join(panel_line(line, columns) for line in lines[:max(1, rows - 4)])

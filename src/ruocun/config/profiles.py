@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict, TypeGuard, cast
+from collections.abc import Callable
+from typing import Any, Literal, TypedDict, cast
 
 Provider = Literal["deepseek", "anthropic", "openai", "volcengine", "qianfan", "zhipu"]
 
@@ -48,84 +49,68 @@ DEFAULTS: dict[Provider, dict[str, str]] = {
     "openai": {"baseUrl": "https://api.openai.com/v1", "model": "gpt-6-astra"},
 }
 
+DEFAULT_CONTEXT_WINDOW = 1_000_000
+
+
+def _models(*names: str, window: int = DEFAULT_CONTEXT_WINDOW,
+            vision: bool = False, output: int | None = None) -> list[ModelInfo]:
+    """相邻同规格的模型共用声明。返回独立记录，未声明的能力保持缺省。"""
+    specs: ModelInfo = {"contextWindow": window}
+    if vision:
+        specs["vision"] = True
+    if output is not None:
+        specs["maxOutputTokens"] = output
+    return [{"id": name, **specs} for name in names]
+
+
 MODELS_BY_PROVIDER: dict[Provider, list[ModelInfo]] = {
     "deepseek": [
-        {"id": "deepseek-v4-pro", "contextWindow": 1_000_000},
-        {"id": "deepseek-flash", "contextWindow": 1_000_000, "vision": True},
+        *_models("deepseek-v4-pro"),
+        *_models("deepseek-flash", vision=True),
     ],
     "volcengine": [
-        {"id": "deepseek-v4-pro", "contextWindow": 1_000_000},
-        {"id": "deepseek-v4-flash", "contextWindow": 1_000_000},
-        {"id": "deepseek-v4.1-flash", "contextWindow": 1_000_000, "vision": True},
-        {"id": "deepseek-v4.1-flash-economy", "contextWindow": 1_000_000, "vision": True},
-        {"id": "doubao-seed-2.1-pro", "contextWindow": 1_024_000, "vision": True},
-        {"id": "doubao-seed-2.1-lite", "contextWindow": 1_024_000, "vision": True},
-        {"id": "doubao-seed-2.0-mini", "contextWindow": 256_000, "vision": True},
-        {"id": "doubao-seed-evolving", "contextWindow": 1_024_000, "vision": True},
-        {"id": "glm-5.3", "contextWindow": 1_000_000},
-        {"id": "glm-5.3-flash", "contextWindow": 1_000_000, "vision": True},
-        {"id": "kimi-k2.8-preview", "contextWindow": 1_000_000, "vision": True},
-        {"id": "kimi-k3", "contextWindow": 1_000_000, "vision": True},
-        {"id": "ark-code-latest", "contextWindow": 256_000, "vision": True,
-         "maxOutputTokens": 32_000},
+        *_models("deepseek-v4-pro", "deepseek-v4-flash"),
+        *_models("deepseek-v4.1-flash", "deepseek-v4.1-flash-economy", vision=True),
+        *_models("doubao-seed-2.1-pro", "doubao-seed-2.1-lite", window=1_024_000, vision=True),
+        *_models("doubao-seed-2.0-mini", window=256_000, vision=True),
+        *_models("doubao-seed-evolving", window=1_024_000, vision=True),
+        *_models("glm-5.3"),
+        *_models("glm-5.3-flash", "kimi-k2.8-preview", "kimi-k3", vision=True),
+        *_models("ark-code-latest", window=256_000, vision=True, output=32_000),
     ],
     "qianfan": [
-        {"id": "deepseek-v4-pro", "contextWindow": 1_000_000},
-        {"id": "deepseek-v4.1-flash-1017", "contextWindow": 1_000_000, "vision": True},
-        {"id": "deepseek-v4.1-flash", "contextWindow": 1_000_000, "vision": True},
-        {"id": "deepseek-v4-pro-0813", "contextWindow": 1_000_000},
-        {"id": "deepseek-v4-flash-0731", "contextWindow": 1_000_000},
-        {"id": "glm-5.3", "contextWindow": 1_000_000},
-        {"id": "glm-5.3-flash", "contextWindow": 1_000_000, "vision": True},
-        {"id": "glm-5.2", "contextWindow": 1_000_000},
-        {"id": "glm-5.1", "contextWindow": 198_000},
-        {"id": "kimi-k2.6", "contextWindow": 256_000, "vision": True},
-        {"id": "ernie-5.1", "contextWindow": 128_000, "maxOutputTokens": 65_536},
+        *_models("deepseek-v4-pro"),
+        *_models("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash", vision=True),
+        *_models("deepseek-v4-pro-0813", "deepseek-v4-flash-0731", "glm-5.3"),
+        *_models("glm-5.3-flash", vision=True),
+        *_models("glm-5.2"),
+        *_models("glm-5.1", window=198_000),
+        *_models("kimi-k2.6", window=256_000, vision=True),
+        *_models("ernie-5.1", window=128_000, output=65_536),
     ],
     "zhipu": [
-        {"id": "glm-5.3", "contextWindow": 1_000_000},
-        {"id": "glm-5.3-flash", "contextWindow": 1_000_000, "vision": True},
+        *_models("glm-5.3"),
+        *_models("glm-5.3-flash", vision=True),
     ],
-    "anthropic": [
-        {"id": "claude-opus-5-5", "contextWindow": 1_000_000, "vision": True},
-        {"id": "claude-fable-5-1", "contextWindow": 1_000_000, "vision": True},
-        {"id": "claude-sonnet-5-5", "contextWindow": 1_000_000, "vision": True},
-        {"id": "claude-haiku-5-5", "contextWindow": 1_000_000, "vision": True},
-    ],
+    "anthropic": _models("claude-opus-5-5", "claude-fable-5-1", "claude-sonnet-5-5",
+                         "claude-haiku-5-5", vision=True),
     "openai": [
-        {"id": "gpt-6-astra", "contextWindow": 1_050_000, "vision": True,
-         "maxOutputTokens": 128_000},
-        {"id": "gpt-6.1-sol", "contextWindow": 1_050_000, "vision": True,
-         "maxOutputTokens": 128_000},
-        {"id": "gpt-6-luna", "contextWindow": 1_050_000, "vision": True,
-         "maxOutputTokens": 128_000},
-        {"id": "gpt-5", "contextWindow": 400_000, "vision": True,
-         "maxOutputTokens": 128_000},
+        *_models("gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna", window=1_050_000, vision=True, output=128_000),
+        *_models("gpt-5", window=400_000, vision=True, output=128_000),
     ],
 }
 
 # 自定义网关借用已知模型的上下文窗口估算，模型选项仍由网关提供。
 LEGACY_MODELS: list[ModelInfo] = [
-    {"id": "glm-5.2", "contextWindow": 200_000},
-    {"id": "glm-5.1", "contextWindow": 1_000_000},
-    {"id": "kimi-k2.7-code", "contextWindow": 256_000, "vision": True,
-     "maxOutputTokens": 32_000},
-    {"id": "minimax-m3", "contextWindow": 1_000_000, "vision": True},
+    *_models("glm-5.2", window=200_000),
+    *_models("glm-5.1"),
+    *_models("kimi-k2.7-code", window=256_000, vision=True, output=32_000),
+    *_models("minimax-m3", vision=True),
 ]
 
-DEFAULT_CONTEXT_WINDOW = 1_000_000
-
-MODEL_INDEX: dict[str, ModelInfo] = {}
-for _group in [*MODELS_BY_PROVIDER.values(), LEGACY_MODELS]:
-    for _info in _group:
-        MODEL_INDEX[_info["id"].lower()] = _info
-
-VISION_MODEL_IDS: list[str] = list(dict.fromkeys(
-    _info["id"]
-    for _group in [*MODELS_BY_PROVIDER.values(), LEGACY_MODELS]
-    for _info in _group
-    if _info.get("vision") is True
-))
+_catalog = [info for group in (*MODELS_BY_PROVIDER.values(), LEGACY_MODELS) for info in group]
+MODEL_INDEX: dict[str, ModelInfo] = {info["id"].lower(): info for info in _catalog}
+VISION_MODEL_IDS: list[str] = list(dict.fromkeys(info["id"] for info in _catalog if info.get("vision") is True))
 VISION_MODELS: frozenset[str] = frozenset(VISION_MODEL_IDS)
 
 
@@ -138,20 +123,20 @@ def supportsVision(model: str) -> bool:
 def modelInfoFor(
     model: str, provider: Provider | None = None, baseUrl: str | None = None,
 ) -> ModelInfo | None:
-    normalized = baseUrl.rstrip("/") if baseUrl else None
-    resolved: Provider | None = provider
-    if resolved is None:
+    normalized = baseUrl.rstrip("/") if baseUrl else baseUrl
+    if provider is None and baseUrl:
         for key, default in DEFAULTS.items():
             if default["baseUrl"] == normalized:
-                resolved = key
+                provider = key
                 break
-    if resolved is not None and (
-        baseUrl is None or (baseUrl.rstrip("/") if baseUrl else "") == DEFAULTS[resolved]["baseUrl"]
-    ):
-        for info in MODELS_BY_PROVIDER[resolved]:
-            if info["id"].lower() == model.lower():
-                return info
-    return MODEL_INDEX.get(model.lower())
+    if provider is None or baseUrl is not None and normalized != DEFAULTS[provider]["baseUrl"]:
+        return MODEL_INDEX.get(model.lower())
+    models = MODELS_BY_PROVIDER[provider]
+    name = model.lower()
+    for info in models:
+        if info["id"].lower() == name:
+            return info
+    return MODEL_INDEX.get(name)
 
 
 def contextWindowFor(
@@ -168,38 +153,31 @@ def outputLimitFor(model: str, requested: int, baseUrl: str | None = None) -> in
     return min(requested, cap) if cap is not None else requested
 
 
-def _is_v2(raw: object) -> TypeGuard[ProfilesConfig]:
-    return isinstance(raw, dict) and raw.get("version") == 2
-
-
 def migrateConfig(raw: object) -> ProfilesConfig:
     """将旧账户结构整理为 v2，现有 v2 数据按原结构读取。"""
-    if _is_v2(raw):
-        return dict(raw)
-    legacy: dict[Any, Any] = raw if isinstance(raw, dict) else {}
+    legacy = raw if isinstance(raw, dict) else {}
+    if legacy.get("version") == 2:
+        return dict(legacy)
+    profiles = {}
     api_key = legacy.get("apiKey")
     if isinstance(api_key, str) and api_key:
-        base_url = legacy.get("baseUrl")
-        model = legacy.get("model")
-        return {
-            "version": 2,
-            "activeProfile": "default",
-            "profiles": {
-                "default": {
-                    "provider": "deepseek",
-                    "baseUrl": base_url if isinstance(base_url, str)
-                    else DEFAULTS["deepseek"]["baseUrl"],
-                    "model": model if isinstance(model, str)
-                    else DEFAULTS["deepseek"]["model"],
-                    "key": api_key,
-                },
-            },
+        defaults = DEFAULTS["deepseek"]
+        base_url, model = legacy.get("baseUrl"), legacy.get("model")
+        profiles["default"] = {
+            "provider": "deepseek",
+            "baseUrl": base_url if isinstance(base_url, str) else defaults["baseUrl"],
+            "model": model if isinstance(model, str) else defaults["model"],
+            "key": api_key,
         }
-    return {"version": 2, "activeProfile": "default", "profiles": {}}
+    return {"version": 2, "activeProfile": "default", "profiles": profiles}
 
 
 def resolveActive(cfg: ProfilesConfig) -> ResolvedCredential | None:
     """从激活账户中解析内联密钥。没有有效值时交由调用方处理。"""
+    return _resolve_profile(cfg, None)
+
+
+def _resolve_profile(cfg: ProfilesConfig, fallback: Callable[[str, object], str | None] | None) -> ResolvedCredential | None:
     active = cfg.get("activeProfile")
     profiles_map = cfg.get("profiles")
     if not isinstance(active, str) or not isinstance(profiles_map, dict):
@@ -209,7 +187,8 @@ def resolveActive(cfg: ProfilesConfig) -> ResolvedCredential | None:
         return None
     key = p.get("key")
     if not isinstance(key, str) or not key:
-        return None
+        if fallback is None or not (key := fallback(active, p.get("keyRef"))):
+            return None
     return cast(ResolvedCredential, {
         "key": key,
         "provider": p.get("provider"),

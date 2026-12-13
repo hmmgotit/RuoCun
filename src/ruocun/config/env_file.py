@@ -13,21 +13,14 @@ from typing import MutableMapping
 def parseDotenv(content: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for raw in content.split("\n"):
-        line = raw.strip()
-        if not line or line.startswith("#"):
+        key, separator, value = raw.partition("=")
+        key = key.strip()
+        if not separator or not key or key.startswith("#"):
             continue
-        eq = line.find("=")
-        if eq <= 0:
-            continue
-        key = line[:eq].strip()
-        val = line[eq + 1:].strip()
-        if (
-            (val.startswith('"') and val.endswith('"'))
-            or (val.startswith("'") and val.endswith("'"))
-        ):
-            val = val[1:-1]
-        if key:
-            out[key] = val
+        value = value.strip()
+        if value and value[0] in ("'", '"') and value[-1] == value[0]:
+            value = value[1:-1]
+        out[key] = value
     return out
 
 

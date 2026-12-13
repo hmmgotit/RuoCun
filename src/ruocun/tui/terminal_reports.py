@@ -17,6 +17,11 @@ from .input_text import normalizeSurrogates
 
 START, END = "\x1b[200~", "\x1b[201~"
 PASTE_LIMIT_BYTES = 8 * 1024 * 1024
+_DA = re.compile(r"\x1b\[\?([\d;]+)c")
+_CELL = re.compile(r"\x1b\[6;(\d+);(\d+)t")
+_CURSOR = re.compile(r"\x1b\[(\d+);(\d+)R")
+_OSC_END = re.compile(r"\x07|\x1b\\")
+_BACKGROUND = "\x1b]11;"
 
 
 class Reports:
@@ -61,67 +66,67 @@ class Reports:
         forwarded = self.expire(now)
         text = self.pending + text
         self.pending = ""
-        while text:
+        if text and not self.paste and "\x1b" not in text:
+            return forwarded + text
+        pos = 0
+        length = len(text)
+        while pos < length:
             if self.paste:
-                end = text.find(END)
-                if end >= 0:
-                    self._append_paste(text, end)
-                    if not self._paste_rejected:
-                        forwarded += START + "".join(self._paste_parts) + END
-                        self.emit("paste-accepted")
-                    self._paste_parts.clear()
-                    self._paste_bytes = 0
-                    text, self.paste = text[end + len(END):], False
-                    continue
-                suffix = min(len(text), len(END) - 1)
-                while suffix and not END.startswith(text[-suffix:]):
-                    suffix -= 1
-                self._append_paste(text, len(text) - suffix)
-                self.pending = text[-suffix:] if suffix else ""
-                return forwarded
-            esc = text.find("\x1b")
-            if esc < 0:
-                return forwarded + text
-            forwarded += text[:esc]
-            text = text[esc:]
-            if len(text) == 1:
+                end = text.find(END, pos)
+                if end < 0:
+                    # 最后一个 Esc 才可能是跨片段的粘贴结束符。
+                    split = text.rfind("\x1b", max(pos, len(text) - len(END) + 1))
+                    if split < 0 or not END.startswith(text[split:]):
+                        split = len(text)
+                    self._append_paste(text, pos, split)
+                    self.pending = text[split:]
+                    return forwarded
+                self._append_paste(text, pos, end)
+                if not self._paste_rejected:
+                    forwarded += START + "".join(self._paste_parts) + END
+                    self.emit("paste-accepted")
+                self._clear_paste()
+                pos, self.paste = end + len(END), False
+                continue
+            if text[pos] != "\x1b":
+                esc = text.find("\x1b", pos)
+                if esc < 0:
+                    return forwarded + text[pos:]
+                forwarded += text[pos:esc]
+                pos = esc
+            if pos + 1 == length:
                 break
-            if text.startswith("\x1b]11;") or "\x1b]11;".startswith(text):
-                ending = re.search(r"\x07|\x1b\\", text[2:])
-                if ending is None:
-                    if len(text) > 128:
-                        self.emit("report-fragment-dropped", length=len(text), reason="bounded-prefix")
-                        return forwarded
+            if text[pos + 1] == "[":
+                end = pos + 2
+                while end < length and not "@" <= text[end] <= "~":
+                    end += 1
+                if end == length:
                     break
-                end = ending.end() + 2
-                sequence, text = text[:end], text[end:]
+                end += 1
+            elif _BACKGROUND.startswith(text[pos:pos + len(_BACKGROUND)]):
+                end_mark = _OSC_END.search(text, pos + 2)
+                if end_mark is None:
+                    break
+                end = end_mark.end()
+            else:
+                forwarded += "\x1b"
+                pos += 1
+                continue
+            sequence = text[pos:end]
+            pos = end
+            if sequence[1] == "]":
                 match = re.fullmatch(r"\x1b]11;rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})(?:\x07|\x1b\\)", sequence)
                 self.emit("report", report="background")
                 if match and self.kind == "background":
                     values = [round(int(value, 16) * 65535 / (16 ** len(value) - 1)) for value in match.groups()]
                     self.settle("background", dict(zip(("red", "green", "blue"), values, strict=True)))
-                continue
-            if text[1] != "[":
-                forwarded += text[0]
-                text = text[1:]
-                continue
-            end = 2
-            while end < len(text) and not "@" <= text[end] <= "~":
-                end += 1
-            if end == len(text):
-                if len(text) > 128:
-                    self.emit("report-fragment-dropped", length=len(text), reason="bounded-prefix")
-                    return forwarded
-                break
-            sequence, text = text[:end + 1], text[end + 1:]
-            if sequence == START:
+            elif sequence == START:
                 self.paste = True
-                self._paste_parts.clear()
-                self._paste_bytes = 0
+                self._clear_paste()
                 self._paste_rejected = False
             elif sequence in {"\x1b[I", "\x1b[O"}:
                 self.emit("focus", focused=sequence == "\x1b[I")
-            elif match := re.fullmatch(r"\x1b\[\?([\d;]+)c", sequence):
+            elif sequence[-1] == "c" and (match := _DA.fullmatch(sequence)):
                 self.emit("report", report="DA")
                 if self.kind == "probe":
                     self.attributes = [int(v) for v in match[1].split(";") if v]
@@ -129,13 +134,13 @@ class Reports:
                         self.settle("unsupported")
                     elif self.cell:
                         self.settle("supported", self.cell)
-            elif match := re.fullmatch(r"\x1b\[6;(\d+);(\d+)t", sequence):
+            elif sequence[-1] == "t" and (match := _CELL.fullmatch(sequence)):
                 self.emit("report", report="cell")
-                if self.kind == "probe" and int(match[1]) > 0 and int(match[2]) > 0:
-                    self.cell = {"cell_width": int(match[2]), "cell_height": int(match[1])}
+                if self.kind == "probe" and (height := int(match[1])) > 0 and (width := int(match[2])) > 0:
+                    self.cell = {"cell_width": width, "cell_height": height}
                     if self.attributes and 4 in self.attributes:
                         self.settle("supported", self.cell)
-            elif match := re.fullmatch(r"\x1b\[(\d+);(\d+)R", sequence):
+            elif sequence[-1] == "R" and (match := _CURSOR.fullmatch(sequence)):
                 row, column = int(match[1]), int(match[2])
                 if self.cpr_pending() and row > 0 and column > 0:
                     forwarded += sequence
@@ -147,20 +152,26 @@ class Reports:
                     self.emit("report", report="CPR-late")
             else:
                 forwarded += sequence
-        self.pending, self.since = text, now
+        if length - pos > 128:
+            self.emit("report-fragment-dropped", length=length - pos, reason="bounded-prefix")
+        else:
+            self.pending, self.since = text[pos:], now
         return forwarded
 
-    def _append_paste(self, text: str, end: int) -> None:
+    def _clear_paste(self) -> None:
+        self._paste_parts.clear()
+        self._paste_bytes = 0
+
+    def _append_paste(self, text: str, start: int, end: int) -> None:
         if self._paste_rejected:
             return
         # 逐片计算字节数，避免在判断超限前复制并编码整段粘贴数据。
-        for offset in range(0, end, 4096):
+        for offset in range(start, end, 4096):
             part = text[offset:min(offset + 4096, end)]
-            size = len(part.encode("utf-8", errors="surrogatepass"))
+            size = len(part) if part.isascii() else len(part.encode("utf-8", errors="surrogatepass"))
             if self._paste_bytes + size > PASTE_LIMIT_BYTES:
                 self._paste_rejected = True
-                self._paste_parts.clear()
-                self._paste_bytes = 0
+                self._clear_paste()
                 self.emit("paste-rejected", limit_bytes=PASTE_LIMIT_BYTES)
                 return
             self._paste_parts.append(part)
@@ -186,8 +197,7 @@ class Reports:
             self.settle("disposed")
         if self.paste:
             self.emit("paste-incomplete-on-exit")
-        self._paste_parts.clear()
-        self._paste_bytes = 0
+        self._clear_paste()
         self.disposed, self.pending = True, ""
 
 
@@ -240,31 +250,35 @@ class TerminalQueries:
         self.reports, self._write, self._enabled = reports, write, isTTY
         self._offset = cursor_offset
         self._lock = asyncio.Lock()
+        self._expected: str | None = None
         self._pending: asyncio.Future[dict[str, int] | None] | None = None
         self._disposed = False
 
     def on_event(self, kind: str, **data: object) -> None:
-        if kind != "query-ended" or data.get("query") not in {"probe", "cursor"}:
+        if kind != "query-ended" or data.get("query") != self._expected:
             return
         result = data.get("result")
         if self._pending is not None and not self._pending.done():
             value = result if isinstance(result, dict) and all(isinstance(k, str) and isinstance(v, int) for k, v in result.items()) else None
             self._pending.set_result(value)
 
-    async def _query(self, kind: str) -> dict[str, int] | None:
+    async def _query(self, kind: str, sequence: str, timeout: float = .65) -> dict[str, int] | None:
         async with self._lock:
             if self._disposed or not self._enabled or self.reports.kind is not None:
                 return None
             self._pending = asyncio.get_running_loop().create_future()
+            self._expected = kind
             self.reports.begin(kind, monotonic())
             try:
-                sequence = "\x1b[c\x1b[16t" if kind == "probe" else "\x1b[6n"
-                if not await self._write(sequence, lambda: not self._disposed and self.reports.kind == kind):
+                if kind == "background":
+                    self.reports.deadline = monotonic() + .25
+                sent = await self._write(sequence, lambda: not self._disposed and self.reports.kind == kind)
+                if not sent and kind != "background":
                     if self.reports.kind == kind:
                         self.reports.settle("unavailable")
                     return None
                 try:
-                    return await asyncio.wait_for(asyncio.shield(self._pending), .65)
+                    return await asyncio.wait_for(asyncio.shield(self._pending), timeout)
                 except TimeoutError:
                     if self.reports.kind == kind:
                         self.reports.settle("timeout")
@@ -272,16 +286,19 @@ class TerminalQueries:
             finally:
                 if self.reports.kind == kind:
                     self.reports.settle("cancelled")
-                self._pending = None
+                self._pending = self._expected = None
+
+    async def background(self) -> dict[str, int] | None:
+        return await self._query("background", "\x1b]11;?\x07", .3)
 
     async def probe(self) -> dict[str, int] | None:
-        return await self._query("probe")
+        return await self._query("probe", "\x1b[c\x1b[16t")
 
     async def cursor(self) -> dict[str, int] | None:
         # 查询发生在 prompt_toolkit 清空实时区之后，读到的是实时区起始行。
         # 加回已测得的行数，将位置换算为图像锚点使用的实时区末尾坐标。
         offset = self._offset()
-        value = await self._query("cursor")
+        value = await self._query("cursor", "\x1b[6n")
         return {**value, "row": value["row"] + offset} if value and "row" in value else None
 
     def dispose(self) -> None:

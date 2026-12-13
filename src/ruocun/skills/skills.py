@@ -9,6 +9,7 @@ import asyncio
 import re
 from pathlib import Path
 
+from ..utf16 import utf16_slice
 from .types import Skill
 
 
@@ -35,9 +36,7 @@ def skillCatalogLines(skills: list[Skill]) -> str:
         namespace = f"{skill['namespace']}:" if skill.get("namespace") else ""
         callName = namespace + skill.get("slug", name)
         call = f"(调用名 {callName})" if callName.lower() != name.lower() else ""
-        detail = (skill["description"] + trigger).encode("utf-16-le", errors="surrogatepass")
-        # 按 UTF-16 单元折叠描述，保持与既有提示预算算法一致。
-        detailText = detail[:440].decode("utf-16-le", errors="surrogatepass")
+        detailText = utf16_slice(skill["description"] + trigger, 220)
         lines.append(f"- {name}{call}:{detailText}")
     return "\n".join(lines)
 
@@ -47,11 +46,8 @@ def _parse(fallbackName: str, directory: str, raw: str) -> Skill | None:
     flags: Skill = {}
     match = re.fullmatch(r"---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)", raw)
     if match:
-        for line in re.split(r"\r?\n", match[1]):
-            index = line.find(":")
-            if index <= 0:
-                continue
-            key, value = line[:index].strip().lower(), line[index + 1:].strip()
+        for field, payload in re.findall(r"^([^:\n]+):(.*)", match[1], re.MULTILINE):
+            key, value = field.strip().lower(), payload.strip()
             if key == "name":
                 name = value or name
             elif key == "description":
@@ -62,30 +58,29 @@ def _parse(fallbackName: str, directory: str, raw: str) -> Skill | None:
                 else:
                     flags.pop("whenToUse", None)
             elif key == "paths":
-                paths = [re.sub(r"^[\"']|[\"']$", "", item).strip()
-                         for item in re.split(r"[,\s]+", re.sub(r"^\[|\]$", "", value))]
-                if any(paths):
-                    flags["paths"] = [item for item in paths if item]
+                items = re.split(r"[,\s]+", re.sub(r"^\[|\]$", "", value))
+                paths = [path for item in items if (path := _unquote(item))]
+                if paths:
+                    flags["paths"] = paths
                 else:
                     flags.pop("paths", None)
-            elif key in ("disable-model-invocation", "disable_model_invocation"):
-                if _truthy(value):
-                    flags["modelInvokable"] = False
-            elif key in ("user-invocable", "user_invocable"):
-                if not _truthy(value):
-                    flags["userInvocable"] = False
-        body = match[2].strip()
-    else:
-        body = raw.strip()
+            elif key in ("disable-model-invocation", "disable_model_invocation") and _truthy(value):
+                flags["modelInvokable"] = False
+            elif key in ("user-invocable", "user_invocable") and not _truthy(value):
+                flags["userInvocable"] = False
+    body = (match[2] if match else raw).strip()
     if not body:
         return None
     return {**flags, "name": name, "description": description, "slug": fallbackName,
             "body": body, "dir": directory}
 
 
+def _unquote(value: str) -> str:
+    return re.sub(r"^[\"']|[\"']$", "", value).strip()
+
+
 def _truthy(value: str) -> bool:
-    value = re.sub(r"^[\"']|[\"']$", "", value).strip()
-    return value.lower() in ("true", "yes", "1", "on")
+    return _unquote(value).lower() in ("true", "yes", "1", "on")
 
 
 def _loadFrom(baseDir: str | Path, allowed_roots: tuple[Path, ...] | None = None) -> list[Skill]:
@@ -120,6 +115,18 @@ def _loadFrom(baseDir: str | Path, allowed_roots: tuple[Path, ...] | None = None
     return result
 
 
+def skillFileKey(file: str, *, tolerateLoop: bool = False) -> str:
+    """路径不可读时使用原名。只有已知文件索引允许跳过解析循环。"""
+    try:
+        return str(Path(file).resolve(strict=True))
+    except OSError:
+        pass
+    except RuntimeError:
+        if not tolerateLoop:
+            raise
+    return file
+
+
 async def loadSkills(
     *dirs: str | Path, loaded_by_directory: list[list[Skill]] | None = None,
     allowed_roots: tuple[Path, ...] | None = None,
@@ -128,18 +135,11 @@ async def loadSkills(
     loaded = await asyncio.gather(*(asyncio.to_thread(_loadFrom, item, allowed_roots) for item in dirs))
     if loaded_by_directory is not None:
         loaded_by_directory.extend(loaded)
+    # 同一物理文件只保留后一份，再做名称覆盖。两次覆盖都保留首次插入的位置。
     byRealpath: dict[str, Skill] = {}
-    for skills in loaded:
-        for skill in skills:
-            file = skill.get("file")
-            key = file or f"{skill['dir']}/{skill.get('slug', '')}"
-            if file:
-                try:
-                    key = str(Path(file).resolve(strict=True))
-                except OSError:
-                    pass
+    for items in loaded:
+        for skill in items:
+            key = skillFileKey(file) if (file := skill.get("file")) else f"{skill['dir']}/{skill.get('slug', '')}"
             byRealpath[key] = skill
-    byName: dict[str, Skill] = {}
-    for skill in byRealpath.values():
-        byName[skill["name"]] = skill
+    byName = {skill["name"]: skill for skill in byRealpath.values()}
     return list(byName.values())

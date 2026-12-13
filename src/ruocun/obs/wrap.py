@@ -8,8 +8,9 @@ from typing import Any, TypeVar
 
 from ..client.types import StreamChatOptions, Usage
 from ..tools.execute import looksFailed
+from ..utf16 import utf16_clip
 from .attrs import TAGS_KEY, cacheLow, cacheTag, llmAttributes
-from .backend import getBackend, obsEvent, safeValue, spanScope
+from .backend import _ignore_observer_error, getBackend, obsEvent, safeValue, spanScope
 
 R = TypeVar("R")
 SPAN_OUTPUT = "lmnr.span.output"
@@ -17,9 +18,7 @@ SPAN_OUTPUT = "lmnr.span.output"
 
 def truncate(text: str, n: int = 2000) -> str:
     try:
-        text = safeValue(text)
-        raw = text.encode("utf-16-le", "surrogatepass")
-        return raw[:n * 2].decode("utf-16-le", "surrogatepass") + "…" if len(raw) > n * 2 else text
+        return utf16_clip(safeValue(text), n, "…")
     except Exception:
         return "[observation unavailable]"
 
@@ -44,7 +43,7 @@ def wrapRequest(inner: Callable[..., R]) -> Callable[..., R]:
         patched: StreamChatOptions = {**opts, "onUsage": on_usage}
         with spanScope("llm.call", spanType="LLM", input=opts.get("messages")) as span:
             result = inner(patched, *args, **kwargs)
-            try:
+            with _ignore_observer_error:
                 actual_usage = usage or getattr(result, "usage", None)
                 span.setAttributes(llmAttributes(opts.get("model", ""), actual_usage))
                 tag = cacheTag(actual_usage)
@@ -56,8 +55,6 @@ def wrapRequest(inner: Callable[..., R]) -> Callable[..., R]:
                 message = getattr(result, "message", {})
                 content = message.get("content", "") if isinstance(message, Mapping) else ""
                 span.setAttributes({SPAN_OUTPUT: truncate(content if isinstance(content, str) else "")})
-            except Exception:
-                pass
             return result
     return wrapped
 

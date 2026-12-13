@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
+from ..json_codec import sortedJson
 from ..session.contract import ArchiveImport, RunRecord, task_inbox_messages
 from ..session.recovery import AgentContinuation, repairToolPairs
 from .worktree import directory_identity
@@ -22,6 +22,8 @@ def agentRecoveryMaterial(prepared: PreparedAgentRun, messages: list[dict[str, A
     cwd = Path(prepared.ctx.cwd or prepared.ctx.workspaceRoot).resolve(strict=True)
     workspace = Path(prepared.ctx.workspaceRoot).resolve(strict=True)
     identity = directory_identity(cwd)
+    worktree = str(cwd)
+    del cwd
     endpoint = prepared.options.get("baseUrl", "")
     location = urlsplit(endpoint)
     # 安全保存的数据不含端点中的凭据，无法还原带凭据的原连接。
@@ -29,11 +31,11 @@ def agentRecoveryMaterial(prepared: PreparedAgentRun, messages: list[dict[str, A
                      and not any((location.username, location.password, location.query, location.fragment)))
     mode = prepared.permission.getMode()
     tools = prepared.apiTools()
-    effective_tools = json.dumps(tools, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    effective_tools = sortedJson(tools)
     return {
         "format": 1, "model": prepared.session.model, "agentType": prepared.definition.agent_type,
         "definitionVersion": prepared.definition.version,
-        "worktree": str(cwd), "worktreeIdentity": list(identity),
+        "worktree": worktree, "worktreeIdentity": list(identity),
         "workspaceRoot": str(workspace), "workspaceIdentity": list(directory_identity(workspace)),
         "provider": prepared.options.get("provider", ""), "baseUrl": endpoint if endpoint_safe else None,
         "permissions": {"mode": mode, "rules": copy.deepcopy(prepared.permission.getRules())},
@@ -50,25 +52,6 @@ def agentRecoveryMaterial(prepared: PreparedAgentRun, messages: list[dict[str, A
     }
 
 
-def agentCheckpointSnapshot(
-    snapshot: dict[str, Any], messages: list[dict[str, Any]], material: dict[str, Any],
-    turns_remaining: int, inbox_messages: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """把转录、恢复预算和收件箱消费记录放进同一个候选。
-
-    执行所有者先校验身份和预算，候选确认发布后再消费收件箱、更新活动状态。原检查点保留供追溯。
-    """
-    material["turnsRemaining"] = turns_remaining
-    if isinstance(snapshot.get("archive_scope"), str):
-        material["archive_scope"] = snapshot["archive_scope"]
-    if type(snapshot.get("output_raw_offset")) is int:
-        material["output_raw_offset"] = snapshot["output_raw_offset"]
-    candidate = {**snapshot, "messages": messages, "recovery_material": material}
-    if inbox_messages:
-        candidate["task_inbox"] = []
-    return candidate
-
-
 async def agentOutputMessages(conversation: Conversation, record: RunRecord) -> list[dict[str, Any]]:
     """按原消息位置读取获准交付的子代理活动，跨压缩时仍以同一位置为准。"""
     offset = record.snapshot.get("output_raw_offset", record.snapshot.get("output_start", 0))
@@ -76,9 +59,8 @@ async def agentOutputMessages(conversation: Conversation, record: RunRecord) -> 
         raise ValueError("子代理原文输出边界无效。")
     messages: list[dict[str, Any]] = []
     while True:
-        page = await conversation.worker.archive_export(record.run_ref.run_id, offset=offset, limit=100)
-        messages.extend(page["messages"])
-        following = page["next_offset"]
+        page, following = await conversation.worker.archive_activity(record.run_ref.run_id, offset)
+        messages.extend(page)
         if following is None:
             return messages
         if type(following) is not int or following <= offset:
@@ -151,7 +133,8 @@ def validatePreparedContinuation(prepared: PreparedAgentRun, continuation: Agent
     if (continuation.previous.kind != "agent" or saved.get("format") != 1
             or saved.get("agentType") in {"explore", "plan"}):
         raise ValueError("仅支持具有完整普通代理材料的继续运行。")
-    fresh = agentRecoveryMaterial(prepared)
+    # 此处仅比较运行配置，系统提示另与活动会话首条消息核对。
+    fresh = agentRecoveryMaterial(prepared, [])
     fields = ("model", "agentType", "definitionVersion", "worktree", "worktreeIdentity", "workspaceRoot", "workspaceIdentity",
               "provider", "baseUrl", "permissions", "externalPolicy", "requestedMode", "toolRoster", "toolRosterDigest", "budget",
               "turnLimit", "reasoningEffort", "mcpConfigDigest")

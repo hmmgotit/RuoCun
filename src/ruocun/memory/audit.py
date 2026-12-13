@@ -9,15 +9,14 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Literal
 
-from .store import MemoryStore
+from .store import MemoryStore, editable
 from .types import Memory
 
 AuditFlag = Literal["superseded", "noise", "lowvalue", "stale", "ok"]
-_ORDER: tuple[AuditFlag, ...] = ("noise", "lowvalue", "superseded", "stale", "ok")
 _LABELS: dict[AuditFlag, str] = {
-    "superseded": "🔵 已取代",
     "noise": "🔴 噪音污染",
     "lowvalue": "🔴 低价值",
+    "superseded": "🔵 已取代",
     "stale": "🟡 陈旧(久未命中)",
     "ok": "🟢 健康",
 }
@@ -62,13 +61,17 @@ def isCatalogNoise(text: str) -> bool:
     return _CATALOG.search(text) is not None
 
 
+def _lowValueUser(memory: Memory) -> bool:
+    return (memory.type == "user" and memory.confidence is not None and memory.confidence < 0.5
+            and memory.uses == 0 and memory.importance < 6)
+
+
 def assessMemory(memory: Memory, today: str) -> Assessment:
     if memory.status == "superseded":
         return Assessment("superseded", f"已被 {memory.supersededBy or '新记忆'} 取代")
     if isCatalogNoise(memory.text):
         return Assessment("noise", "像产品/技能/工具目录清单,不是关于用户的事实")
-    if (memory.type == "user" and memory.confidence is not None and memory.confidence < 0.5
-            and memory.uses == 0 and memory.importance < 6):
+    if _lowValueUser(memory):
         return Assessment("lowvalue", f"低置信({memory.confidence})、从未被召回、低重要度的推断")
     if retention(memory, today) < 0.3:
         return Assessment("stale", f"{daysBetween(memory.lastUsed, today)} 天未被命中,留存已衰减")
@@ -85,7 +88,7 @@ def _snippet(text: str) -> str:
 def formatAudit(rows: Sequence[AuditRow], today: str) -> str:
     if not rows:
         return "记忆为空。"
-    groups: dict[AuditFlag, list[AuditRow]] = {flag: [] for flag in _ORDER}
+    groups: dict[AuditFlag, list[AuditRow]] = {flag: [] for flag in _LABELS}
     for row in rows:
         groups[row.flag].append(row)
     summary = " · ".join(f"{_LABELS[flag]} {len(group)}" for flag, group in groups.items() if group)
@@ -126,5 +129,5 @@ async def gatherAudit(store: MemoryStore, today: str) -> list[AuditRow]:
             tier += "·锁定"
         assessment = assessMemory(entry.memory, today)
         rows.append(AuditRow(tier, entry.memory, assessment.flag, assessment.reason,
-                             entry.path.stem, entry.source is None and not entry.memory.locked))
+                             entry.path.stem, editable(entry)))
     return rows

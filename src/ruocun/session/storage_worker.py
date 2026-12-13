@@ -9,14 +9,14 @@ import asyncio
 import copy
 import threading
 import uuid
+from collections.abc import Callable, Coroutine
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Generic, Literal, TypeVar, cast
+from typing import Any, Concatenate, Generic, Literal, ParamSpec, TypeVar, Unpack
 
 from .contract import (
     ArchiveImport,
-    ArchiveOperation,
     ArchiveRewrite,
     Checkpoint,
     CheckpointOperation,
@@ -26,7 +26,6 @@ from .contract import (
     OutboxEvent,
     RecoveryDecision,
     RecoveryReceipt,
-    RecoveryView,
     RunRecord,
     RunRef,
     RuntimeRecord,
@@ -34,13 +33,18 @@ from .contract import (
     StoreError,
     ToolRef,
     ToolResult,
+    _ArchiveOptions,
+    _checkpoint_id,
+    _WriteOptions,
     archive_request_digest,
-    checkpoint_operation_id,
     checkpoint_request_digest,
 )
 from .sqlite_port import CommitUnconfirmedError, RollbackError
 
 _T = TypeVar("_T")
+_P = ParamSpec("_P")
+_Operation = Callable[[StoragePort, DbOwner], _T]
+_State = Literal["pending", "committed", "failed", "outcome_unknown"]
 
 
 async def _wait_without_cancelling(future: Future[_T]) -> _T:
@@ -50,17 +54,28 @@ async def _wait_without_cancelling(future: Future[_T]) -> _T:
     except asyncio.CancelledError:
         # 调用方取消等待后，数据库线程仍处理已接纳的工作。
         # 收取迟到的异常，避免无人等待的 Future 触发未处理异常日志。
-        def consume(done: asyncio.Future[_T]) -> None:
-            if not done.cancelled():
-                done.exception()
-
-        wrapped.add_done_callback(consume)
+        wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         raise
+
+
+def _uncertain(exc: BaseException) -> bool:
+    # 未分类的异常也可能发生在提交之后。
+    # 缺少确认时保留结果未知状态，等待原请求的证据。
+    return not isinstance(exc, StoreError) or isinstance(exc, (CommitUnconfirmedError, RollbackError))
+
+
+def _outcome(future: Future[_T]) -> tuple[_State, _T | None, BaseException | None]:
+    if not future.done():
+        return "pending", None, None
+    try:
+        return "committed", future.result(), None
+    except BaseException as exc:
+        return ("outcome_unknown" if _uncertain(exc) else "failed"), None, exc
 
 
 @dataclass(frozen=True)
 class CheckpointStatus:
-    state: Literal["pending", "committed", "failed", "outcome_unknown"]
+    state: _State
     revision: int | None = None
     error: BaseException | None = None
 
@@ -76,24 +91,12 @@ class CheckpointHandle:
         return await _wait_without_cancelling(self._future)
 
     def status(self) -> CheckpointStatus:
-        if not self._future.done():
-            return CheckpointStatus("pending")
-        try:
-            revision = self._future.result()
-        except (CommitUnconfirmedError, RollbackError) as exc:
-            return CheckpointStatus("outcome_unknown", error=exc)
-        except StoreError as exc:
-            return CheckpointStatus("failed", error=exc)
-        except BaseException as exc:
-            # 未分类的异常也可能发生在提交之后。
-            # 缺少确认时保留结果未知状态，等待原请求的证据。
-            return CheckpointStatus("outcome_unknown", error=exc)
-        return CheckpointStatus("committed", revision=revision)
+        return CheckpointStatus(*_outcome(self._future))
 
 
 @dataclass(frozen=True)
 class OperationStatus:
-    state: Literal["pending", "committed", "failed", "outcome_unknown"]
+    state: _State
     error: BaseException | None = None
 
 
@@ -109,17 +112,18 @@ class OperationHandle(Generic[_T]):
         return await _wait_without_cancelling(self._future)
 
     def status(self) -> OperationStatus:
-        if not self._future.done():
-            return OperationStatus("pending")
-        try:
-            self._future.result()
-        except (CommitUnconfirmedError, RollbackError) as exc:
-            return OperationStatus("outcome_unknown", error=exc)
-        except StoreError as exc:
-            return OperationStatus("failed", error=exc)
-        except BaseException as exc:
-            return OperationStatus("outcome_unknown", error=exc)
-        return OperationStatus("committed")
+        state, _, error = _outcome(self._future)
+        return OperationStatus(state, error)
+
+
+def _reader(
+    select: Callable[[StoragePort], Callable[_P, _T]], *, snapshot: bool = False,
+) -> Callable[Concatenate[StorageWorker, _P], Coroutine[Any, Any, _T]]:
+    """归档在存储线程完成快照，账本的只读视图直接交付。"""
+    async def read(worker: StorageWorker, /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        return await worker._read(lambda port, _: select(port)(*args, **kwargs), snapshot=snapshot)
+
+    return read
 
 
 class StorageWorker:
@@ -141,45 +145,60 @@ class StorageWorker:
         identities: IdentityProvider | None = None,
     ) -> StorageWorker:
         """在数据库线程上建立端口并取得会话所有权，此后的操作都运行在同一个线程。"""
+        return cls._connect(session_dir, session_id, cwd, runtime, identities, restoring=False)
+
+    @classmethod
+    def _connect(cls, session_dir: Path, session_id: str, cwd: Path, runtime: RuntimeRecord,
+                 identities: IdentityProvider | None = None, *, restoring: bool) -> StorageWorker:
         from .durable_store import DurableStore
         from .process_identity import RealIdentityProvider
 
         def factory() -> tuple[StoragePort, DbOwner]:
             provider = identities or RealIdentityProvider()
             port = DurableStore(session_dir, session_id, cwd, runtime, provider)
+            # 会话恢复在申领完成后立即取最新视图，不复用旧附件或先前的执行状态。
+            if restoring:
+                return port, port.open_or_claim(provider.current(), _defer_view=True)
             owner, _ = port.open_or_claim(provider.current())
             return port, owner
 
         return cls(factory)
 
-    def _run_write(self, operation: Callable[[StoragePort, DbOwner], _T]) -> _T:
-        if self._write_fault is not None:
+    def _run_owned(self, operation: _Operation[_T], *, closing: bool = False) -> _T:
+        """写入和关闭先取得端口及所有权。未决写入不阻止关闭。"""
+        if not closing and self._write_fault is not None:
             raise StoreError("存储结果未确认或发生数据库错误；拒绝后续写入。") from self._write_fault
         try:
             port, owner = self._opening.result()
             return operation(port, owner)
-        except (CommitUnconfirmedError, RollbackError) as exc:
-            self._write_fault = exc
-            raise
-        except StoreError:
-            # 这是明确的契约拒绝，数据库没有提交事务。
-            raise
         except BaseException as exc:
-            self._write_fault = exc
+            # 明确的契约拒绝没有提交事务，可以接受后续写入。
+            if not closing and _uncertain(exc):
+                self._write_fault = exc
             raise
 
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise StoreError("会话存储线程已关闭。")
+
+    async def _read(self, operation: _Operation[_T], *, snapshot: bool = False) -> _T:
+        def read() -> _T:
+            result = operation(*self._opening.result())
+            return copy.deepcopy(result) if snapshot else result
+
+        with self._lock:
+            self._ensure_open()
+            future = self._executor.submit(read)
+        return await _wait_without_cancelling(future)
+
     def _enqueue_write(
-        self, operation: Callable[[StoragePort, DbOwner], _T], *,
+        self, operation: _Operation[_T], *,
         operation_id: str | None = None, request_digest: str | None = None,
     ) -> OperationHandle[_T]:
         with self._lock:
-            if self._closed:
-                raise StoreError("会话存储线程已关闭。")
-
-            def run() -> _T:
-                return self._run_write(operation)
-
-            return OperationHandle(operation_id or str(uuid.uuid4()), self._executor.submit(run), request_digest)
+            self._ensure_open()
+            return OperationHandle(operation_id or str(uuid.uuid4()),
+                                   self._executor.submit(self._run_owned, operation), request_digest)
 
     def enqueue_intent(self, intent: Intent) -> OperationHandle[ToolResult | None]:
         accepted = copy.deepcopy(intent)
@@ -210,37 +229,41 @@ class StorageWorker:
     def enqueue_finish_recovery_attempt(self, input_id: str, summary: str) -> OperationHandle[None]:
         return self._enqueue_write(lambda port, owner: port.finish_recovery_attempt(owner, input_id, summary))
 
-    def enqueue_result_and_event(
-        self, tool_ref: ToolRef, result: ToolResult,
-        run_update: RunRecord | None, event: OutboxEvent | None,
-        *, operation_id: str | None = None, archive_rewrite: ArchiveRewrite | None = None,
+    def _enqueue_archive(
+        self, commit: Callable[[StoragePort, DbOwner, _WriteOptions], _T],
+        run: RunRecord | None, event: OutboxEvent | None, tool_ref: ToolRef | None, result: ToolResult | None,
+        /, *, operation_id: str | None = None, archive_rewrite: ArchiveRewrite | None = None,
         archive_import: ArchiveImport | None = None,
-    ) -> OperationHandle[None]:
-        ref, saved_result, run, saved_event = copy.deepcopy((tool_ref, result, run_update, event))
+    ) -> OperationHandle[_T]:
+        """运行与工具结果都从已冻结的请求计算回执，旧端口不接收归档参数。"""
         rewrite, imported = copy.deepcopy((archive_rewrite, archive_import))
-        digest = archive_request_digest(run, saved_event, tool_ref=ref, result=saved_result,
+        digest = archive_request_digest(run, event, tool_ref=tool_ref, result=result,
                                         archive_rewrite=rewrite, archive_import=imported)
         op_id = operation_id or "run-v1:" + uuid.uuid4().hex
-        options: dict[str, Any] = {"operation_id": op_id, "archive_rewrite": rewrite, "archive_import": imported}
+        options: _WriteOptions = {"operation_id": op_id, "archive_rewrite": rewrite, "archive_import": imported}
         return self._enqueue_write(
-            lambda port, owner: port.commit_result_and_event(owner, ref, saved_result, run, saved_event,
-                **(options if hasattr(port, "lookup_archive_operation") else {})),
+            lambda port, owner: commit(port, owner, options if hasattr(port, "lookup_archive_operation") else {}),
             operation_id=op_id, request_digest=digest,
         )
 
+    def enqueue_result_and_event(
+        self, tool_ref: ToolRef, result: ToolResult,
+        run_update: RunRecord | None, event: OutboxEvent | None,
+        **options: Unpack[_WriteOptions],
+    ) -> OperationHandle[None]:
+        ref, saved_result, run, saved_event = copy.deepcopy((tool_ref, result, run_update, event))
+        return self._enqueue_archive(
+            lambda port, owner, options: port.commit_result_and_event(owner, ref, saved_result, run, saved_event, **options),
+            run, saved_event, ref, saved_result, **options,
+        )
+
     def enqueue_run_event(
-        self, run_update: RunRecord, event: OutboxEvent | None, *, operation_id: str | None = None,
-        archive_rewrite: ArchiveRewrite | None = None, archive_import: ArchiveImport | None = None,
+        self, run_update: RunRecord, event: OutboxEvent | None, **options: Unpack[_WriteOptions],
     ) -> OperationHandle[OutboxEvent | None]:
         run, saved_event = copy.deepcopy((run_update, event))
-        rewrite, imported = copy.deepcopy((archive_rewrite, archive_import))
-        digest = archive_request_digest(run, saved_event, archive_rewrite=rewrite, archive_import=imported)
-        op_id = operation_id or "run-v1:" + uuid.uuid4().hex
-        options: dict[str, Any] = {"operation_id": op_id, "archive_rewrite": rewrite, "archive_import": imported}
-        return self._enqueue_write(
-            lambda port, owner: port.commit_run_event(owner, run, saved_event,
-                **(options if hasattr(port, "lookup_archive_operation") else {})),
-            operation_id=op_id, request_digest=digest,
+        return self._enqueue_archive(
+            lambda port, owner, options: port.commit_run_event(owner, run, saved_event, **options),
+            run, saved_event, None, None, **options,
         )
 
     def enqueue_attachment(self, file: str, digest: str) -> OperationHandle[None]:
@@ -259,23 +282,15 @@ class StorageWorker:
         return self._enqueue_write(lambda port, owner: port.finish_shell_retirement(owner, run_id))
 
     async def pending_shell_retirements(self) -> dict[str, dict[str, Any]]:
-        with self._lock:
-            if self._closed:
-                raise StoreError("会话存储线程已关闭。")
-
-            def read() -> dict[str, dict[str, Any]]:
-                port, _ = self._opening.result()
-                return port.pending_shell_retirements()
-
-            future = self._executor.submit(read)
-        return await _wait_without_cancelling(future)
+        return await self._read(lambda port, _: port.pending_shell_retirements())
 
     def enqueue_shell_run(self, run: RunRecord) -> OperationHandle[None]:
         saved = copy.deepcopy(run)
         return self._enqueue_write(lambda port, owner: port.commit_shell_run(owner, saved))
 
     def enqueue_prepare_recovery(self, material_errors: dict[str, str] | None = None) -> OperationHandle[None]:
-        return self._enqueue_write(lambda port, owner: port.prepare_recovery(owner, copy.deepcopy(material_errors)))
+        saved = copy.deepcopy(material_errors)
+        return self._enqueue_write(lambda port, owner: port.prepare_recovery(owner, saved))
 
     def enqueue_recovery(
         self, decision: RecoveryDecision, expected_revision: int, checkpoint: Checkpoint,
@@ -285,30 +300,6 @@ class StorageWorker:
             lambda port, owner: port.commit_recovery(owner, saved, expected_revision, candidate)
         )
 
-    async def load_recovery_view(self) -> RecoveryView:
-        with self._lock:
-            if self._closed:
-                raise StoreError("会话存储线程已关闭。")
-
-            def read() -> RecoveryView:
-                port, _ = self._opening.result()
-                return port.load_recovery_view()
-
-            future = self._executor.submit(read)
-        return await _wait_without_cancelling(future)
-
-    async def read_pending_events(self) -> tuple[OutboxEvent, ...]:
-        with self._lock:
-            if self._closed:
-                raise StoreError("会话存储线程已关闭。")
-
-            def read() -> tuple[OutboxEvent, ...]:
-                port, _ = self._opening.result()
-                return port.read_pending_events()
-
-            future = self._executor.submit(read)
-        return await _wait_without_cancelling(future)
-
     def enqueue_checkpoint(
         self,
         expected_revision: int,
@@ -316,25 +307,23 @@ class StorageWorker:
         consumed_event_ids: tuple[str, ...],
         *,
         operation_id: str | None = None,
-        archive_rewrite: ArchiveRewrite | None = None,
-        archive_import: ArchiveImport | None = None,
+        **options: Unpack[_ArchiveOptions],
     ) -> CheckpointHandle:
         # 冻结的数据类内部可能仍引用可变的消息或用量字典。
         # 先复制参数，再计算摘要和入队，确保提交的请求与摘要对应。
         checkpoint = copy.deepcopy(checkpoint)
-        archive_rewrite, archive_import = copy.deepcopy((archive_rewrite, archive_import))
+        if options:
+            # 旧端口只接收实际参与改写的参数。
+            if options.get("archive_rewrite") is None:
+                options.pop("archive_rewrite", None)
+            if options.get("archive_import") is None:
+                options.pop("archive_import", None)
+            options = copy.deepcopy(options)
         consumed_event_ids = tuple(consumed_event_ids)
-        digest = checkpoint_request_digest(expected_revision, checkpoint, consumed_event_ids,
-                                           archive_rewrite=archive_rewrite, archive_import=archive_import)
-        op_id = operation_id if operation_id is not None else checkpoint_operation_id(
-            expected_revision, checkpoint, consumed_event_ids,
-            archive_rewrite=archive_rewrite, archive_import=archive_import,
-        )
-        if not op_id or len(op_id) > 256:
-            raise StoreError("检查点操作身份不能为空或超过 256 字符。")
+        digest = checkpoint_request_digest(expected_revision, checkpoint, consumed_event_ids, **options)
+        op_id = _checkpoint_id(operation_id, digest)
         with self._lock:
-            if self._closed:
-                raise StoreError("会话存储线程已关闭。")
+            self._ensure_open()
             existing = self._jobs.get(op_id)
             if existing is not None:
                 if existing.request_digest != digest:
@@ -345,78 +334,47 @@ class StorageWorker:
                 # 修复原因后，可再次提交同一批暂存事件。
                 self._jobs.pop(op_id)
 
-            def commit() -> int:
-                return self._run_write(
-                    lambda port, owner: port.commit_checkpoint_ack(
-                        owner, expected_revision, checkpoint, consumed_event_ids,
-                        operation_id=op_id,
-                        **cast(dict[str, Any], {"archive_rewrite": archive_rewrite} if archive_rewrite is not None else {}),
-                        **cast(dict[str, Any], {"archive_import": archive_import} if archive_import is not None else {}),
-                    )
-                )
+            def commit(port: StoragePort, owner: DbOwner) -> int:
+                return port.commit_checkpoint_ack(owner, expected_revision, checkpoint, consumed_event_ids,
+                                                  operation_id=op_id, **options)
 
-            handle = CheckpointHandle(op_id, digest, self._executor.submit(commit))
+            handle = CheckpointHandle(op_id, digest, self._executor.submit(self._run_owned, commit))
             self._jobs[op_id] = handle
             return handle
 
-    async def _archive_read(self, method: str, *args: Any, **kwargs: Any) -> Any:
-        with self._lock:
-            if self._closed:
-                raise StoreError("会话存储线程已关闭。")
-            def read() -> Any:
-                port, _ = self._opening.result()
-                return copy.deepcopy(getattr(port, method)(*args, **kwargs))
-            future = self._executor.submit(read)
-        return await _wait_without_cancelling(future)
+    # 只读端口公开的签名同时约束线程接口，只有归档值需要跨线程复制。
+    archive_projection = _reader(lambda port: port.archive_projection, snapshot=True)
+    archive_scopes = _reader(lambda port: port.archive_scopes, snapshot=True)
+    archive_list = _reader(lambda port: port.archive_list, snapshot=True)
+    archive_read = _reader(lambda port: port.archive_read, snapshot=True)
+    archive_export = _reader(lambda port: port.archive_export, snapshot=True)
+    archive_branch = _reader(lambda port: port.archive_branch, snapshot=True)
+    lookup_archive_operation = _reader(lambda port: port.lookup_archive_operation, snapshot=True)
 
-    async def archive_projection(self, scope: str = "main") -> dict[str, Any]:
-        return cast(dict[str, Any], await self._archive_read("archive_projection", scope))
+    async def archive_activity(self, scope: str, offset: int) -> tuple[list[dict[str, Any]], int | None]:
+        """整页校验后，仅把子代理实际消费的消息和游标复制出存储线程。"""
+        def read(port: StoragePort, _: DbOwner) -> tuple[list[dict[str, Any]], int | None]:
+            page = port.archive_export(scope, offset=offset, limit=100, versions=False)
+            return page["messages"], page["next_offset"]
 
-    async def archive_scopes(self) -> list[str]:
-        return cast(list[str], await self._archive_read("archive_scopes"))
+        return await self._read(read, snapshot=True)
 
-    async def archive_list(self, scope: str = "main", *, offset: int = 0, limit: int = 20) -> dict[str, Any]:
-        return cast(dict[str, Any], await self._archive_read("archive_list", scope, offset=offset, limit=limit))
-
-    async def archive_read(self, identity: str, scope: str = "main", *, offset: int = 0,
-                           limit: int = 4096) -> dict[str, Any]:
-        return cast(dict[str, Any], await self._archive_read("archive_read", identity, scope, offset=offset, limit=limit))
-
-    async def archive_export(self, scope: str = "main", *, offset: int = 0, limit: int = 100,
-                             versions: bool = False) -> dict[str, Any]:
-        return cast(dict[str, Any], await self._archive_read("archive_export", scope, offset=offset, limit=limit, versions=versions))
-
-    async def archive_branch(self, scope: str = "main", *, indices: tuple[int, ...] | None = None) -> ArchiveImport:
-        return cast(ArchiveImport, await self._archive_read("archive_branch", scope, indices=indices))
-
-    async def lookup_archive_operation(self, operation_id: str, *, request_digest: str | None = None) -> ArchiveOperation | None:
-        return cast(ArchiveOperation | None, await self._archive_read("lookup_archive_operation", operation_id, request_digest=request_digest))
+    load_recovery_view = _reader(lambda port: port.load_recovery_view)
+    read_pending_events = _reader(lambda port: port.read_pending_events)
 
     async def lookup_checkpoint_operation(
         self, operation_id: str, *, request_digest: str | None = None
     ) -> CheckpointOperation | None:
-        with self._lock:
-            if self._closed:
-                raise StoreError("会话存储线程已关闭。")
-
-            def lookup() -> CheckpointOperation | None:
-                port, owner = self._opening.result()
-                return port.lookup_checkpoint_operation(owner, operation_id, request_digest=request_digest)
-
-            future = self._executor.submit(lookup)
-        return await _wait_without_cancelling(future)
+        return await self._read(
+            lambda port, owner: port.lookup_checkpoint_operation(owner, operation_id, request_digest=request_digest)
+        )
 
     async def close(self) -> None:
         """处理完已接纳的工作后，在数据库线程释放会话所有权并关闭连接。"""
         with self._lock:
             if self._close_future is None:
                 self._closed = True
-
-                def close_port() -> None:
-                    port, owner = self._opening.result()
-                    port.close(owner)
-
-                self._close_future = self._executor.submit(close_port)
+                self._close_future = self._executor.submit(self._run_owned, lambda port, owner: port.close(owner), closing=True)
             future = self._close_future
         try:
             await _wait_without_cancelling(future)

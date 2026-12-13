@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
-from datetime import date
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
+from .audit import daysBetween
 from .memory_audit import RecallCounts
 from .project_projection import mark_memory
-from .store import MemoryStore, keepKnowledgeForProject, projectIdOf
+from .store import MemoryEntry, MemoryStore, keepKnowledgeForProject, projectIdOf
 from .types import Memory, Scope
 from .validate import Verdict, validateMemory
 
@@ -59,11 +60,7 @@ class StartupMemorySnapshot:
 
 
 def _retentionScore(memory: Memory, today: str) -> float:
-    try:
-        age = abs((date.fromisoformat(today) - date.fromisoformat(memory.lastUsed)).days)
-    except ValueError:
-        age = 0
-    return memory.importance * math.pow(0.995, age)
+    return memory.importance * math.pow(0.995, daysBetween(memory.lastUsed, today))
 
 
 def _selectPriority(
@@ -73,19 +70,18 @@ def _selectPriority(
     rest: list[ValidatedMemory] = []
     for item in live:
         memory = item.mem
-        if memory.type in ("user", "feedback") or (protectLocked and memory.locked):
-            high.append(item)
-        else:
-            rest.append(item)
+        priority = memory.type in ("user", "feedback") or (protectLocked and memory.locked)
+        (high if priority else rest).append(item)
     rest.sort(key=lambda item: _retentionScore(item.mem, today), reverse=True)
     return high + rest[:max(0, cap - len(high))]
 
 
+def _memory_line(item: ValidatedMemory) -> str:
+    return f"- {item.mem.text}{_CHANGED if item.verdict == 'changed' else ''}"
+
+
 def buildMemorySection(items: Sequence[ValidatedMemory]) -> str:
-    return "\n".join(
-        f"- {item.mem.text}{_CHANGED if item.verdict == 'changed' else ''}"
-        for item in items if item.verdict != "stale"
-    )
+    return "\n".join(_memory_line(item) for item in items if item.verdict != "stale")
 
 
 def selectForInjection(
@@ -93,9 +89,7 @@ def selectForInjection(
 ) -> list[ValidatedMemory]:
     """旧版单层选择入口，保留原有顺序。"""
     live = [item for item in items if item.verdict != "stale"]
-    if len(live) <= cap:
-        return live
-    return _selectPriority(live, today, cap, protectLocked=False)
+    return live if len(live) <= cap else _selectPriority(live, today, cap, protectLocked=False)
 
 
 def selectFullText(
@@ -121,6 +115,65 @@ def buildIndexSection(names: Sequence[str]) -> str:
     return header + "\n".join(f"- {name}" for name in names)
 
 
+@dataclass(slots=True)
+class _Sections:
+    """按整段选取记忆，标题、段间分隔和来源标记均计入预算。"""
+
+    header: str
+    remaining: int
+    separator: str = "\n\n"
+    blocks: list[str] = field(default_factory=list)
+    ids: list[str] = field(default_factory=list)
+    versions: list[tuple[str, str]] = field(default_factory=list)
+
+    def add(self, identity: str, body: str, version: str | None = None) -> bool:
+        block = body if version is None else mark_memory(identity, version, body)
+        cost = len(block) + len(self.separator if self.blocks else self.header)
+        if cost > self.remaining:
+            return False
+        self.remaining -= cost
+        self.blocks.append(block)
+        self.ids.append(identity)
+        if version is not None:
+            self.versions.append((identity, version))
+        return True
+
+    def text(self) -> str:
+        return self.header + self.separator.join(self.blocks) if self.blocks else ""
+
+
+_Entry = TypeVar("_Entry")
+
+
+async def _validated(
+    store: MemoryStore, today: str, convert: Callable[[MemoryEntry, Verdict], _Entry], *,
+    deduplicate: bool, checks_only: bool = False,
+) -> tuple[list[_Entry], int, int, int]:
+    """启动保留兼容来源的同名条目。任务召回先按作用域去重，保持原生优先。"""
+    project_id = projectIdOf(store.cwd)
+    seen: set[tuple[str, str]] = set()
+    entries: list[_Entry] = []
+    stale = changed = foreign = 0
+    for entry in await store.load(("project", "user", "knowledge")):
+        memory = entry.memory
+        if deduplicate:
+            key = entry.scope, memory.name
+            if key in seen:
+                continue
+            seen.add(key)
+        if entry.scope == "knowledge" and not keepKnowledgeForProject(memory, project_id):
+            foreign += 1
+            continue
+        verdict = await validateMemory(memory, store.cwd, today)
+        if verdict == "stale":
+            stale += 1
+            continue
+        changed += verdict == "changed"
+        if not checks_only or memory.type in ("semantic", "procedural"):
+            entries.append(convert(entry, verdict))
+    return entries, stale, changed, foreign
+
+
 async def buildStartupMemorySnapshot(
     store: MemoryStore, *, onRecall: Callable[[RecallCounts], None] | None = None, tracked: bool = False,
     project: ProjectMemory | None = None,
@@ -130,24 +183,17 @@ async def buildStartupMemorySnapshot(
     摘要是 MemoryStore 当时读取的 Markdown 原文哈希，避免再次读取时把较新版本写进审计。索引文件仍按名称排除。
     """
     today = store.today()
-    project_id = projectIdOf(store.cwd)
-    validated: list[ValidatedMemory] = []
-    foreign = 0
-    for entry in await store.load(("project", "user", "knowledge")):
-        memory = entry.memory
-        if entry.scope == "knowledge" and not keepKnowledgeForProject(memory, project_id):
-            foreign += 1
-            continue
-        verdict = await validateMemory(memory, store.cwd, today)
-        validated.append(ValidatedMemory(memory, verdict, entry.scope, entry.contentDigest))
-    small = sum(item.verdict != "stale" for item in validated) < _SMALL_N
-    full = selectFullText(validated, today, _SMALL_N if small else 40)
+    validated, stale, changed, foreign = await _validated(store, today,
+        lambda e, verdict: ValidatedMemory(e.memory, verdict, e.scope, e.contentDigest), deduplicate=False)
+    small = len(validated) < _SMALL_N
+    full = _selectPriority(validated, today, _SMALL_N if small else 40, protectLocked=True)
     index = [] if small else _selectIndexEntries(validated, today, full)
+    del validated
     project_active = project is not None and await asyncio.to_thread(lambda: project.enabled)
     if tracked or project_active:
         def marked(item: ValidatedMemory, value: str) -> str:
             return mark_memory(f"{item.scope}/{item.mem.name}", item.content_hash, value)
-        text = "\n".join(marked(item, buildMemorySection([item])) for item in full)
+        text = "\n".join(marked(item, _memory_line(item)) for item in full)
         text += buildIndexSection([marked(item, item.mem.title or item.mem.name) for item in index])
     else:
         text = buildMemorySection(full) + buildIndexSection([item.mem.title or item.mem.name for item in index])
@@ -156,11 +202,10 @@ async def buildStartupMemorySnapshot(
         return tuple(StartupMemoryEntry(item.scope, item.mem.name, item.content_hash)
                      for item in items if item.scope is not None)
 
-    versions: list[tuple[str, str]] = []
+    versions: Sequence[tuple[str, str]] = ()
     if project is not None and project_active:
         header = ("\n\n" if text else "") + "[本工作区的长期约定 · 适用范围以当前要求为准]\n"
-        additions: list[str] = []
-        used = len(header)
+        rules = _Sections(header, 2400, "\n")
         covered = {item.mem.text for item in full}
         for rule in await asyncio.to_thread(project.visible):
             if rule.kind != "rule" or Path(rule.workspace) != project.cwd or rule.text in covered:
@@ -169,25 +214,17 @@ async def buildStartupMemorySnapshot(
                 continue
             body = (f"[工程规则 {rule.id} v{rule.version}] 来源：{rule.source or rule.source_id}\n"
                     + (f"适用条件：{rule.condition}\n" if rule.condition else "") + rule.text)
-            block = mark_memory(rule.id, str(rule.version), body)
-            extra = len(block) + bool(additions)
-            if used + extra > 2400:
-                continue
-            additions.append(block)
-            used += extra
-            versions.append((rule.id, str(rule.version)))
-            covered.add(rule.text)
-        if additions:
-            text += header + "\n".join(additions)
+            if rules.add(rule.id, body, str(rule.version)):
+                covered.add(rule.text)
+        text += rules.text()
+        versions = rules.versions
     if onRecall is not None:
-        types: dict[str, int] = {}
-        for item in full:
-            types[item.mem.type] = types.get(item.mem.type, 0) + 1
+        types: dict[str, int] = dict(Counter(item.mem.type for item in full))
         if versions:
             types["project_rule"] = len(versions)
         try:
-            onRecall({"injected": len(full) + len(versions), "stale": sum(item.verdict == "stale" for item in validated),
-                "changed": sum(item.verdict == "changed" for item in validated), "types": types, "foreign": foreign})
+            onRecall({"injected": len(full) + len(versions), "stale": stale, "changed": changed,
+                      "types": types, "foreign": foreign})
         except Exception:
             pass
     return StartupMemorySnapshot(text, identities(full), identities(index), tuple(versions))

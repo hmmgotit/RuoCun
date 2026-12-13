@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
+from bisect import insort
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from functools import cache
 
-from .content import query_features, typed_factor
-from .evidence import duplicate_key, spans_covered, spans_overlap
+from .content import STOP, query_features
+from .evidence import redundant
+from .parse import code_tokens
 from .types import MemoryHit, Span
 
 
@@ -14,46 +18,42 @@ def select(
     query: str,
     pool: Sequence[MemoryHit],
     top_k: int,
-    provenance: Mapping[str, tuple[Span, ...]],
+    provenance: Mapping[str, Span],
     bundles: set[str],
     type_factors: Mapping[str, float],
 ) -> list[MemoryHit]:
     """Pick the highest-utility non-redundant candidates up to ``top_k``."""
-    metadata = [
-        (hit, query_features(hit.content, query), max(1, len(hit.content)))
-        for hit in pool
-    ]
+    wanted = set(code_tokens(query)) - STOP
+    # 只对进入比较的候选分词。索引区分同内容的不同来源，缓存限于本次召回。
+    pending = dict(enumerate(pool))
+    features = cache(lambda i: query_features(pending[i].content, wanted))
     maximum = max((hit.score for hit in pool), default=1.0) or 1.0
     selected: list[MemoryHit] = []
     covered: set[str] = set()
-    exact: set[str] = set()
-    strict_keys: set[tuple[str, str]] = set()
-    selected_spans: list[Span] = []
+    selected_spans: defaultdict[str, list[tuple[int, int]]] = defaultdict(list)
 
-    while metadata and len(selected) < top_k:
-        candidates = []
-        for index, (hit, info, cost) in enumerate(metadata):
-            if hit.content in exact:
+    exact: set[str] = set()
+    while pending and len(selected) < top_k:
+        best: tuple[float, float, int, str, int] | None = None
+        for index, hit in pending.items():
+            utility = type_factors[hit.id] * (hit.score / maximum)
+            # 相关度优先，低于当前最佳时不再计算区间重叠和覆盖增益。
+            if (best is not None and utility < best[0]) or hit.content in exact:
                 continue
-            spans = provenance.get(hit.id, ())
-            if (
-                duplicate_key(hit.content) in strict_keys
-                or spans_covered(spans, selected_spans)
-                or (hit.id in bundles and spans_overlap(spans, selected_spans))
-            ):
+            span = provenance[hit.id]
+            if redundant(span, selected_spans.get(span[0], ()), bundle=hit.id in bundles):
                 continue
-            # Relevance is the primary key; normalized novelty is a bounded
-            # tie-break, so unrelated line numbers cannot overpower a match.
+            info = features(index)
             gain = len(info - covered) / max(1, len(info))
-            factor = type_factors.get(hit.id, typed_factor(hit.content))
-            utility = factor * (hit.score / maximum)
-            candidates.append((utility, gain, -cost, hit.id, index))
-        if not candidates:
+            candidate = utility, gain, -max(1, len(hit.content)), hit.id, index
+            if best is None or candidate > best:
+                best = candidate
+        if best is None:
             break
-        hit, info, _ = metadata.pop(max(candidates)[-1])
+        covered.update(features(best[-1]))
+        hit = pending.pop(best[-1])
         selected.append(hit)
-        covered.update(info)
         exact.add(hit.content)
-        strict_keys.add(duplicate_key(hit.content))
-        selected_spans.extend(provenance.get(hit.id, ()))
+        message, start, end = provenance[hit.id]
+        insort(selected_spans[message], (start, end))
     return selected

@@ -8,13 +8,16 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping, cast
 
-from .client import client
+from .client import client, responses
 from .client.types import StreamChatOptions
 from .config import compat, credential, env_file, profiles_store
+from .config.profiles import ResolvedCredential
 from .prompt import system_prompt
 
 
@@ -45,7 +48,7 @@ class _SSEHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
         raw_body = self.rfile.read(length) if length else b""
-        server = cast("SyntheticSSEServer", self.server)
+        server = cast("DemoServer", self.server)
         try:
             parsed: Any = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -54,7 +57,7 @@ class _SSEHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        data = server.sse_bytes
+        data = server.payload(len(server.captured))
         # 按固定字节数分片，让中文或表情的 UTF-8 字节跨越分片，验证解码器能正确拼接。
         for i in range(0, len(data), server.chunk_size):
             self.wfile.write(data[i:i + server.chunk_size])
@@ -64,16 +67,71 @@ class _SSEHandler(BaseHTTPRequestHandler):
         return
 
 
-class SyntheticSSEServer(ThreadingHTTPServer):
-    """在回环地址和临时端口启动合成 SSE 服务。"""
+class DemoServer(ThreadingHTTPServer):
+    """共用回环服务。按请求序号选择帧，按固定字节数分片。"""
 
-    daemon_threads = True
-
-    def __init__(self, sse_bytes: bytes, chunk_size: int) -> None:
+    def __init__(self, chunk_size: int) -> None:
         super().__init__(("127.0.0.1", 0), _SSEHandler)
-        self.sse_bytes = sse_bytes
         self.chunk_size = chunk_size
         self.captured: list[dict[str, Any]] = []
+
+    def payload(self, turn: int) -> bytes:
+        raise NotImplementedError
+
+    @contextmanager
+    def serving(self) -> Iterator[threading.Thread]:
+        thread = threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            yield thread
+        finally:
+            self.shutdown()
+            self.server_close()
+            thread.join(timeout=5)
+
+
+class SyntheticSSEServer(DemoServer):
+    def __init__(self, sse_bytes: bytes, chunk_size: int) -> None:
+        super().__init__(chunk_size)
+        self.sse_bytes = sse_bytes
+
+    def payload(self, turn: int) -> bytes:
+        return self.sse_bytes
+
+
+def demo_config(root: Path, environ: Mapping[str, str] | None,
+                error: type[RuntimeError]) -> tuple[dict[str, str], ResolvedCredential]:
+    env = dict(os.environ if environ is None else environ)
+    env_file.applyDotenv(root / ".env", env)
+    config = profiles_store.loadProfiles(root / "config.json")
+    # 演示只读合成目录，并用内存凭据库承接密钥查询。
+    resolved = credential.resolveCredential(config, credential.MemoryKeychain())
+    if resolved is None:
+        raise error("缺少有效凭据：激活 profile 无内联 key，且未配置可用的合成 keyRef")
+    return env, resolved
+
+
+def demo_prompt(root: Path, model: str) -> str:
+    return system_prompt.buildSystemPrompt({
+        "modelId": model, "toolSummaries": "- Read:读取文件", "cwd": str(root),
+        "platform": "win32", "interactive": False,
+    })
+
+
+def demo_options(config_dir: str | Path, content: str | list[dict[str, Any]], environ: Mapping[str, str] | None,
+                 model_override: str | None, error: type[RuntimeError], *, require_responses: bool = False,
+                 ) -> tuple[dict[str, str], ResolvedCredential, StreamChatOptions]:
+    root = Path(config_dir).resolve()
+    env, profile = demo_config(root, environ, error)
+    model = model_override or profile["model"]
+    if require_responses and not responses.usesResponses(profile["baseUrl"], model):
+        raise error("配置未命中 Responses 路由判据：需 https://api.openai.com/v1 + gpt-6 模型")
+    options: StreamChatOptions = {
+        "baseUrl": profile["baseUrl"], "apiKey": profile["key"], "model": model,
+        "messages": [{"role": "system", "content": demo_prompt(root, model)}, {"role": "user", "content": content}],
+        "extra": {"reasoning_effort": compat.reasoning_effort(env)},
+    }
+    return env, profile, options
 
 
 def run_chat_demo(
@@ -83,55 +141,16 @@ def run_chat_demo(
     environ: Mapping[str, str] | None = None,
     model_override: str | None = None,
 ) -> dict[str, Any]:
-    root = Path(config_dir).resolve()
-    env: dict[str, str] = dict(os.environ if environ is None else environ)
-
-    env_file.applyDotenv(root / ".env", env)
-
-    config = profiles_store.loadProfiles(root / "config.json")
-
-    # 演示只从合成内存凭据库获取账户密钥，缺失时以配置错误结束。
-    store = credential.MemoryKeychain()
-    resolved = credential.resolveCredential(config, store)
-    if resolved is None:
-        raise ChatConfigError(
-            "缺少有效凭据：激活 profile 无内联 key，且未配置可用的合成 keyRef")
-
-    model = model_override or resolved["model"]
-
-    system_text = system_prompt.buildSystemPrompt({
-        "modelId": model,
-        "toolSummaries": "- Read:读取文件",
-        "cwd": str(root),
-        "platform": "win32",
-        "interactive": False,
-    })
-
+    env, resolved, opts = demo_options(config_dir, prompt, environ, model_override, ChatConfigError)
     server = SyntheticSSEServer(_synthetic_sse_bytes(), chunk_size=3)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        port = int(server.server_address[1])
-        opts: StreamChatOptions = {
-            "baseUrl": f"http://127.0.0.1:{port}",
-            "apiKey": resolved["key"],
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system_text},
-                {"role": "user", "content": prompt},
-            ],
-            "extra": {"reasoning_effort": compat.reasoning_effort(env)},
-        }
+    with server.serving() as thread:
+        opts["baseUrl"] = f"http://127.0.0.1:{server.server_address[1]}"
         result = client.streamChat(opts, env=env)
         captured = server.captured[0] if server.captured else {}
         wire_ok = (
             captured.get("path") == "/chat/completions"
             and captured.get("body") == result.request_body
         )
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
 
     return {
         "status": result.status,
@@ -141,7 +160,7 @@ def run_chat_demo(
         "finish_reason": result.finish_reason,
         "request_golden": result.request_body,  # 报告保存请求体。用于认证的密钥通过请求头传递。
         "wire_request_validated": wire_ok,
-        "model": model,
+        "model": opts["model"],
         "provider": resolved["provider"],
         "selection": "native",
         "configured_base_url": resolved["baseUrl"],

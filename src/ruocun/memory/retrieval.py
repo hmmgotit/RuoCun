@@ -8,22 +8,23 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from string import ascii_lowercase
+from typing import TYPE_CHECKING, TypeVar
 
-from .inject import StartupMemorySnapshot, _retentionScore
-from .store import MemoryEntry, MemoryStore, keepKnowledgeForProject, projectIdOf
-from .validate import Verdict, validateMemory
+from .inject import StartupMemorySnapshot, _retentionScore, _Sections, _validated
+from .store import MemoryEntry, MemoryStore
+from .validate import Verdict
 
 if TYPE_CHECKING:
     from .project_store import ProjectMemory
 
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[\u3400-\u9fff]+")
-_CAMEL = re.compile(r"([a-z0-9])([A-Z])")
-_CJK = re.compile(r"[\u3400-\u9fff]+\Z")
+_PART = re.compile(r"_+|(?<=[a-z0-9])(?=[A-Z])")
 _STOP = frozenset({
-    "a", "an", "and", "are", "as", "at", "be", "by", "code", "fix", "for", "from",
+    "", "_", *ascii_lowercase,
+    "an", "and", "are", "as", "at", "be", "by", "code", "fix", "for", "from",
     "in", "is", "it", "of", "on", "or", "please", "project", "task", "that", "the",
     "this", "to", "we", "with", "you", "一个", "任务", "代码", "以及", "修复", "实现",
     "如何", "帮我", "当前", "相关", "请帮", "进行", "问题", "需要", "项目",
@@ -74,27 +75,85 @@ class TaskRecallResult:
                 "excluded_full": len(self.excluded_full_ids)}
 
 
+_Item = TypeVar("_Item")
+
+
+class _Recall(_Sections):
+    """共享整段预算和同版本判定，排序与来源复核由各检索路径负责。"""
+
+    def __init__(self, items: int, chars: int, startup: StartupMemorySnapshot | None = None,
+                 *, header: str = _HEADER) -> None:
+        if type(items) is not int or type(chars) is not int or min(items, chars) < 0:
+            raise ValueError("任务记忆预算必须是非负整数。")
+        super().__init__(_CHECK_HEADER if startup is not None else header, chars)
+        self.limit = items
+        self.full = {e.identity: e.content_hash for e in startup.full_entries} if startup else {}
+
+    def ranked(self, items: Iterable[_Item]) -> Iterator[_Item]:
+        for item in items:
+            if len(self.ids) == self.limit:
+                break
+            yield item
+
+    def record(self, entry: MemoryEntry, verdict: Verdict, *, project: bool = False) -> str:
+        memory = entry.memory
+        identity = f"[{entry.scope}/{memory.name}]"
+        same = bool(entry.contentDigest) and self.full.get((entry.scope, memory.name)) == entry.contentDigest
+        if same and project:
+            return f"{identity} 同版本正文已在启动记忆提供。{_CHANGED if verdict == 'changed' else ''}"
+        source = f"；来源：{memory.source}" if memory.source else ""
+        title = f" {memory.title or memory.name}" if memory.title or same else ""
+        warning = f"\n{_CHANGED}" if verdict == "changed" else ""
+        body = f"同版本正文已在启动记忆提供；定位摘录（仅供查找）：{memory.text[:120]}" if same else memory.text
+        return f"{identity}{title}{source}\n{body}{warning}"
+
+    def result(self, candidates: int, matched: int, stale: int = 0, changed: int = 0,
+               foreign: int = 0, excluded: tuple[str, ...] = ()) -> TaskRecallResult:
+        return TaskRecallResult(self.text(), tuple(self.ids), candidates, matched, stale, changed, foreign,
+                                matched - len(self.ids), excluded, tuple(self.versions))
+
+
 def _terms(text: str) -> frozenset[str]:
     terms: set[str] = set()
     for match in _WORD.finditer(text):
         word = match[0]
-        if _CJK.fullmatch(word):
+        # _WORD 只匹配 ASCII 标识符、数字或一段连续的汉字。
+        if not word.isascii():
             if 2 <= len(word) <= 16:
                 terms.add(word)
             terms.update(word[index:index + 2] for index in range(len(word) - 1))
         elif len(word) <= 128:
             terms.add(word.lower())
-            terms.update(part.lower() for part in _CAMEL.sub(r"\1 \2", word).replace("_", " ").split())
-    return frozenset(term for term in terms if term not in _STOP and (len(term) > 1 or term.isdigit()))
+            if "_" in word or not (word.islower() or word.isdigit()):
+                terms.update(map(str.lower, _PART.split(word)))
+    terms.difference_update(_STOP)
+    return frozenset(terms)
 
 
-def _publish(result: TaskRecallResult, callback: Callable[[dict[str, int]], None] | None) -> TaskRecallResult:
-    if callback is not None:
-        try:
-            callback(result.statistics)
-        except Exception:
-            pass  # 记忆审计沿用启动召回的尽力而为策略。
-    return result
+def _query_terms(terms: frozenset[str]) -> frozenset[str]:
+    if len(terms) <= _TERM_LIMIT:
+        return terms
+    return frozenset(sorted(terms, key=lambda term: (-len(term), term))[:_TERM_LIMIT])
+
+
+def _lexical_scores(
+    terms: frozenset[str], documents: Iterable[tuple[str, str]],
+    tokenize: Callable[[str], frozenset[str]], title_weight: int,
+) -> list[tuple[float, int]]:
+    """Markdown 与工程摘录共用文档频率，按各自标题权重计分。只保留命中的查询词。"""
+    frequency: Counter[str] = Counter()
+    matches = []
+    size = 0
+    for size, (title, body) in enumerate(documents, 1):
+        heading = terms & tokenize(title)
+        content = terms & tokenize(body[:_TEXT_LIMIT])
+        if heading or content:
+            overlap = heading | content
+            frequency.update(overlap)
+            weights = [(t, title_weight * (t in heading) + (t in content)) for t in sorted(overlap)]
+            matches.append((size - 1, weights))
+    idf = {t: math.log1p((size + 1) / (count + 1)) for t, count in frequency.items()}
+    return [(math.fsum(idf[t] * weight for t, weight in weights), index) for index, weights in matches]
 
 
 def _retention(entry: MemoryEntry, today: str) -> float:
@@ -102,44 +161,17 @@ def _retention(entry: MemoryEntry, today: str) -> float:
     return score if math.isfinite(score) else 0.0
 
 
-def _record(entry: MemoryEntry, verdict: Verdict) -> str:
-    memory = entry.memory
-    source = f"；来源：{memory.source}" if memory.source else ""
-    title = f" {memory.title}" if memory.title else ""
-    warning = f"\n{_CHANGED}" if verdict == "changed" else ""
-    return f"[{entry.scope}/{memory.name}]{title}{source}\n{memory.text}{warning}"
-
-
 async def _visible_markdown(
     store: MemoryStore, checks_only: bool,
 ) -> tuple[list[tuple[MemoryEntry, Verdict]], int, int, int]:
-    today, project_id = store.today(), projectIdOf(store.cwd)
-    seen: set[tuple[str, str]] = set()
-    entries: list[tuple[MemoryEntry, Verdict]] = []
-    stale = changed = foreign = 0
-    for entry in await store.load(("project", "user", "knowledge")):
-        memory = entry.memory
-        key = (entry.scope, memory.name)
-        if key in seen:
-            continue
-        seen.add(key)
-        if entry.scope == "knowledge" and not keepKnowledgeForProject(memory, project_id):
-            foreign += 1
-            continue
-        verdict = await validateMemory(memory, store.cwd, today)
-        if verdict == "stale":
-            stale += 1
-            continue
-        changed += int(verdict == "changed")
-        if not checks_only or memory.type in ("semantic", "procedural"):
-            entries.append((entry, verdict))
-    return entries, stale, changed, foreign
+    return await _validated(store, store.today(), lambda e, verdict: (e, verdict),
+                            deduplicate=True, checks_only=checks_only)
 
 
 async def _buildTaskMemory(
     store: MemoryStore, query: str, *, maxItems: int = 6, maxChars: int = 6000,
     excludeFullText: Collection[tuple[str, str]] = (),
-    onRecall: Callable[[dict[str, int]], None] | None = None,
+    project: ProjectMemory | None = None,
     startup: StartupMemorySnapshot | None = None,
 ) -> TaskRecallResult:
     """按当前作用域和来源规则筛选，再选择可完整放入预算的相关记录。
@@ -148,64 +180,30 @@ async def _buildTaskMemory(
 
     预算计入标题和分隔符，每条记录保留完整条件。先完成排序，再隐去已注入的完整记录，以保持其他记录的词项权重和顺序。
     """
-    if type(maxItems) is not int or type(maxChars) is not int or maxItems < 0 or maxChars < 0:
-        raise ValueError("任务记忆预算必须是非负整数。")
-    terms = frozenset(sorted(_terms(query[:_QUERY_LIMIT]), key=lambda term: (-len(term), term))[:_TERM_LIMIT])
-    header = _HEADER if startup is None else _CHECK_HEADER
-    if not terms or maxItems == 0 or maxChars < len(header):
-        return _publish(TaskRecallResult(), onRecall)
+    if project is not None and project.enabled:
+        from .project_search import buildProjectRecall
+        return await buildProjectRecall(store, project, query, startup=startup, maxItems=maxItems,
+                                        maxChars=maxChars, excludeFullText=excludeFullText)
+    selected = _Recall(maxItems, maxChars, startup)
+    terms = _query_terms(_terms(query[:_QUERY_LIMIT]))
+    if not terms or not maxItems or maxChars < len(selected.header):
+        return TaskRecallResult()
     today = store.today()
-    live: list[tuple[MemoryEntry, Verdict, frozenset[str], frozenset[str]]] = []
     entries, stale, changed, foreign = await _visible_markdown(store, startup is not None)
-    for entry, verdict in entries:
-        memory = entry.memory
-        title = _terms(f"{memory.name} {memory.title or ''}"[:_TEXT_LIMIT])
-        body = _terms(memory.text[:_TEXT_LIMIT])
-        live.append((entry, verdict, title, body))
-    frequency: Counter[str] = Counter(term for _, _, title, body in live for term in terms & (title | body))
-    ranked: list[tuple[float, MemoryEntry, Verdict]] = []
-    for entry, verdict, title, body in live:
-        score = math.fsum(math.log1p((len(live) + 1) / (frequency[term] + 1))
-                          * (3 * int(term in title) + int(term in body))
-                          for term in sorted(terms & (title | body)))
-        if score > 0:
-            ranked.append((score, entry, verdict))
+    documents = ((f"{e.memory.name} {e.memory.title or ''}"[:_TEXT_LIMIT], e.memory.text) for e, _ in entries)
+    ranked = [(score, *entries[index]) for score, index in _lexical_scores(terms, documents, _terms, 3)]
     ranked.sort(key=lambda item: (-item[0], -_retention(item[1], today), item[1].scope, item[1].memory.name))
     excluded = frozenset(excludeFullText)
     excluded_ids = tuple(f"{entry.scope}/{entry.memory.name}" for _, entry, _ in ranked
                          if (entry.scope, entry.memory.name) in excluded)
-    selected: list[str] = []
-    records: list[str] = []
-    full_versions = {(entry.scope, entry.name): entry.content_hash for entry in startup.full_entries} if startup else {}
-    used = len(header)
-    for _, entry, verdict in ranked:
+    for _, entry, verdict in selected.ranked(ranked):
         if (entry.scope, entry.memory.name) in excluded:
             continue
-        if len(selected) == maxItems:
-            break
-        record = _record(entry, verdict)
+        record = selected.record(entry, verdict)
         if startup is not None:
-            same = bool(entry.contentDigest) and full_versions.get((entry.scope, entry.memory.name)) == entry.contentDigest
-            # 先按相关性选出目标，再决定是否隐藏重复正文。
-            # 复验警告对应当前源码。Markdown 没变时也可能有警告。
-            if same:
-                warning = f"\n{_CHANGED}" if verdict == "changed" else ""
-                source = f"；来源：{entry.memory.source}" if entry.memory.source else ""
-                record = (f"[{entry.scope}/{entry.memory.name}] {entry.memory.title or entry.memory.name}"
-                          f"{source}"
-                          f"\n同版本正文已在启动记忆提供；定位摘录（仅供查找）：{entry.memory.text[:120]}{warning}")
             record = f"{record}\n记忆版本：{entry.contentDigest}"
-        extra = len(record) + (2 if records else 0)
-        if used + extra > maxChars:
-            continue
-        records.append(record)
-        selected.append(f"{entry.scope}/{entry.memory.name}")
-        used += extra
-    result = TaskRecallResult(text=header + "\n\n".join(records) if records else "",
-                              ids=tuple(selected), candidates=len(live), matched=len(ranked),
-                              stale=stale, changed=changed, foreign=foreign, skipped=len(ranked) - len(selected),
-                              excluded_full_ids=excluded_ids)
-    return _publish(result, onRecall)
+        selected.add(f"{entry.scope}/{entry.memory.name}", record)
+    return selected.result(len(entries), len(ranked), stale, changed, foreign, excluded_ids)
 
 
 async def buildTaskMemory(
@@ -215,13 +213,14 @@ async def buildTaskMemory(
     project: ProjectMemory | None = None,
 ) -> TaskRecallResult:
     """构建原有的任务记忆补充文本，沿用默认的选择和渲染。"""
-    if project is not None and project.enabled:
-        from .project_search import buildProjectRecall
-        result = await buildProjectRecall(store, project, query, maxItems=maxItems, maxChars=maxChars,
-                                          excludeFullText=excludeFullText)
-        return _publish(result, onRecall)
-    return await _buildTaskMemory(store, query, maxItems=maxItems, maxChars=maxChars,
-                                  excludeFullText=excludeFullText, onRecall=onRecall)
+    result = await _buildTaskMemory(store, query, project=project, maxItems=maxItems, maxChars=maxChars,
+                                    excludeFullText=excludeFullText)
+    if onRecall is not None:
+        try:
+            onRecall(result.statistics)
+        except Exception:
+            pass  # 记忆审计沿用启动召回的尽力而为策略。
+    return result
 
 
 async def buildMemoryChecks(
@@ -232,7 +231,4 @@ async def buildMemoryChecks(
 
     提示供普通模型和工具循环核对，记忆存储、用量及置信度沿用原值。
     """
-    if project is not None and project.enabled:
-        from .project_search import buildProjectRecall
-        return await buildProjectRecall(store, project, query, startup=startup, maxItems=maxItems, maxChars=maxChars)
-    return await _buildTaskMemory(store, query, maxItems=maxItems, maxChars=maxChars, startup=startup)
+    return await _buildTaskMemory(store, query, project=project, maxItems=maxItems, maxChars=maxChars, startup=startup)

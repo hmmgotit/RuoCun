@@ -445,3 +445,48 @@ def test_excessive_command_is_rejected_before_control_files(backend):
     with pytest.raises(sandbox.WindowsSandboxError, match="长度限制"):
         sandbox.windowsSandboxExecutionPlan(oversized, **options)
     assert not list(Path(options["stateRoot"]).glob("*.json"))
+
+
+def test_clean_home_protects_missing_private_roots_without_creating_them(backend, tmp_path):
+    options, plan = backend
+    home = tmp_path / "user" / ".ruocun"
+    existing = home / "sessions"
+    existing.mkdir(parents=True)
+    missing = [home / "permissions", home / "runtime"]
+    state = home / "sandbox" / "control"
+    wrapped = sandbox.windowsSandboxExecutionPlan(
+        plan, **{**options, "stateRoot": str(state)}, protectedRoots=tuple(map(str, [existing, *missing])))
+    config = json.loads(Path(wrapped.argv[1]).read_bytes())
+    denied = set(map(Path, config["filesystem"]["deniedPaths"]))
+    assert {home, state, existing} <= denied
+    assert all(not path.exists() and path not in denied for path in missing)
+    assert set(config["filesystem"]["readwritePaths"]) == {
+        options["writableRoots"][0], options["tempRoot"], options["cacheRoot"]}
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_unconfirmed_mxc_diagnosis_never_authorizes_a_replay(backend, monkeypatch, capture):
+    from ruocun.platform.process_tree import ShellLaunchUnconfirmed
+
+    options, plan = backend
+    failure = (b'\n{"error":{"code":"backend_error","message":"failed to create the process security environment: '
+               b'CreateProcessSecurityEnvironment failed (HRESULT = 0x80070005)"}}\n')
+    calls = []
+
+    def execute(argv, *args, onChunk, captureOutput, **kwargs):
+        if argv[1] == "--probe":
+            return b"", b"", 0, False, False
+        calls.append("launch")
+        for i in range(0, len(stderr), 7):
+            onChunk(1, stderr[i:i + 7])
+        return b"", stderr if captureOutput else b"", 4294967295, False, False
+
+    monkeypatch.setattr(process_tree, "run_managed", execute)
+    for stderr in (failure, b"synthetic 0x80070005", failure + b"synthetic", b""):
+        calls.clear()
+        wrapped = sandbox.windowsSandboxExecutionPlan(plan, **options)
+        with pytest.raises(ShellLaunchUnconfirmed) as caught:
+            run_foreground_plan(wrapped, threading.Event(), captureOutput=capture)
+        assert calls == ["launch"]
+        assert caught.value.mxc_psec_denied is (stderr == failure)
+        assert "synthetic" not in str(caught.value)

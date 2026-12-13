@@ -151,6 +151,9 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
             command = f'"{parts[0]}" ' + subprocess.list2cmdline(parts[1:]) if os.name == "nt" else shlex.join(parts)
             plan = await prepareShellExecutionPlan(buildShellPlan(command, str(root), analyze=False), ctx)
             packaged = await asyncio.to_thread(run_foreground_plan, plan, ctx.signal)
+            if (sys.platform == "win32" and plan.sandbox and packaged.code == 128
+                    and packaged.stderr.strip() == "fatal: Unable to read current working directory: Permission denied"):
+                raise GitBoundaryError("沙箱内 Git 无法读取项目当前目录，分支未打包，未连接远端。请核对项目所在卷和目录权限。")
             if packaged.code or ctx.signal.is_set() or not bundle.resolve().is_relative_to(root):
                 raise GitBoundaryError("未在选定的执行环境中生成可用的分支数据包。")
             return await asyncio.to_thread(_transfer, git, bundle, args, ctx.signal)

@@ -19,9 +19,10 @@ import sys
 import threading
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, nullcontext
+from contextlib import AsyncExitStack, nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from importlib.resources import as_file, files
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -105,6 +106,7 @@ from ..permissions.settings import (
     extractCliPermissions,
 )
 from ..permissions.task_scope import acceptedText
+from ..platform.sandbox import checkSandbox, sandboxStatus
 from ..platform.windows.durable_file import ensure_private_dir
 from ..project_doc import loadProjectInstructions
 from ..prompt.system_prompt import (
@@ -114,7 +116,7 @@ from ..prompt.system_prompt import (
     buildSystemPrompt,
 )
 from ..session.archive_command import archiveCommand
-from ..session.cache_audit import createCacheAuditSink
+from ..session.cache_audit import CacheAuditInput, activeCacheAudit
 from ..session.checkpoint import (
     PRE_RESTORE_LABEL,
     Checkpointer,
@@ -125,15 +127,15 @@ from ..session.context_window import parseContextWindow
 from ..session.contract import (
     AcceptedInput,
     RecoveryView,
-    RunRecord,
-    RunRef,
+    RuntimeRecord,
     StoreError,
 )
-from ..session.conversation import Conversation
+from ..session.conversation import Conversation, runSessionIO
 from ..session.inputs import modelInput, originalInput
-from ..session.log import findResumable, listSessions, loadState
+from ..session.log import findResumableId, listSessions, loadState
 from ..session.recovery import (
     AgentContinuation,
+    ContinueAgent,
     RecoveryController,
     isMutatingRecoveryCommand,
 )
@@ -159,7 +161,6 @@ from ..tools.registry import ToolRegistry
 from ..tools.remote_check import makeRemoteCheckTool
 from ..tools.sandbox import shellSandboxLabel
 from ..tools.skill_install import makeSkillInstallTool
-from ..tools.tool_batch import BatchCall
 from ..tools.tools_for_mode import apiToolsForMode
 from ..tools.types import ToolContext
 from ..tui.app.app import runAccountPicker, runModelPicker
@@ -192,7 +193,7 @@ from .foreground_recovery import (
     recoveryBinding,
 )
 from .input_broker import InputBroker
-from .loop import TurnResult, run_turn, sanitizeHistoryForResume
+from .loop import TurnResult, attachHistoryRefs, run_turn, sanitizeHistoryForResume
 from .project_clue_recall import TaskClueRecall
 from .project_commands import projectCommand
 from .project_learning import capture_project_turn
@@ -212,7 +213,6 @@ from .run_agent import (
     closePreparedAgentMcp,
     createAgentRunner,
     openPreparedAgentMcp,
-    prepareAgentDispatch,
     prepareAgentRun,
 )
 from .runtime_context import isRuntimeContext
@@ -225,12 +225,12 @@ from .turn_options import (
     ToolFeedbackOptions,
     TurnEvents,
     TurnPolicy,
+    bind_tool_permissions,
 )
 from .unified_reflect import reflect as unifiedReflect
 from .worktree import (
     GitBoundaryError,
     createWorktree,
-    finishAgentWorktree,
     gitDiff,
     verifyAgentWorktree,
 )
@@ -282,22 +282,22 @@ def _registry(*, web: bool = True) -> ToolRegistry:
     from ..tools.schedule_tool import createScheduleTools
     from ..tools.send_message import sendMessageTool
     from ..tools.skill import skillTool
-    from ..tools.task_create import taskCreateTool
-    from ..tools.task_get import taskGetTool
-    from ..tools.task_list import taskListTool
     from ..tools.task_output import taskOutputTool
+    from ..tools.task_records import (
+        taskCreateTool,
+        taskGetTool,
+        taskListTool,
+        taskStopTool,
+        taskUpdateTool,
+    )
     from ..tools.task_send import taskSendTool
-    from ..tools.task_stop import taskStopTool
-    from ..tools.task_update import taskUpdateTool
     from ..tools.task_wait import taskWaitTool
     from ..tools.todo_write import todoWriteTool
     from ..tools.tool_search import toolSearchTool
     from ..tools.write_file import writeFileTool
 
     registry = ToolRegistry()
-    for tool in createScheduleTools():
-        registry.register(tool)
-    for tool in (readFileTool, writeFileTool, editFileTool, globFilesTool,
+    for tool in (*createScheduleTools(), readFileTool, writeFileTool, editFileTool, globFilesTool,
                  grepFilesTool, listDirTool, execShellTool, todoWriteTool, skillTool, toolSearchTool,
                  enterPlanModeTool, exitPlanModeTool, askUserTool, sendMessageTool,
                  execShellPollTool, execShellKillTool, taskWaitTool, taskOutputTool, taskStopTool, notifyUserTool, agentTool,
@@ -313,36 +313,28 @@ def _registry(*, web: bool = True) -> ToolRegistry:
     return registry
 
 
+# 保持帮助中原有的参数顺序。每项给出开关默认值、普通参数或枚举（首值为默认）。
+_CLI: dict[str, bool | tuple[str, ...] | None] = {
+    "config": None, "cwd": None, "model": None, "yolo": False, "sandbox": False, "goal": False,
+    "continue": None, "upgrade-session": None, "no-memory": False, "memory-strategy": ("startup", "task"),
+    "no-skills": False, "no-hooks": False, "no-mcp": False, "no-web": False,
+    "no-project-instructions": False, "reflect-memory": False, "memory-learning": ("off", "controlled"),
+    "project-memory-write": None, "remote-checks": None, "reflect-challenger": False, "obs": False,
+    "verbose": False, "api-key": None, "provider": None, "progress-advice": False,
+    "no-progress-advice": False, "eval": False,
+}
+
+
 def _parser() -> argparse.ArgumentParser:
+    """只在输出用法时创建 argparse 解析器。"""
     parser = argparse.ArgumentParser(prog="ruocun", add_help=False)
-    parser.set_defaults(trust_workspace=False)
-    parser.add_argument("--config", type=Path, help="账户配置JSON文件")
-    parser.add_argument("--cwd", type=Path, default=Path.cwd())
-    parser.add_argument("--model")
-    parser.add_argument("--yolo", action="store_true")
-    parser.add_argument("--sandbox", action="store_true")
-    parser.add_argument("--goal", "--task", "--coordinator", action="store_true")
-    parser.add_argument("--continue", "-c", dest="resume", nargs="?", const="latest")
-    parser.add_argument("--upgrade-session", help="停止旧进程后显式备份并离线升级会话")
-    parser.add_argument("--no-memory", action="store_true")
-    parser.add_argument("--memory-strategy", choices=("startup", "task"), default="startup")
-    parser.add_argument("--no-skills", action="store_true")
-    parser.add_argument("--no-hooks", action="store_true")
-    parser.add_argument("--no-mcp", action="store_true")
-    parser.add_argument("--no-web", action="store_true")
-    parser.add_argument("--no-project-instructions", action="store_true")
-    parser.add_argument("--reflect-memory", action="store_true")
-    parser.add_argument("--memory-learning", choices=("off", "controlled"), default="off")
-    parser.add_argument("--project-memory-write", type=Path, help="显式允许批处理积累到当前工作区")
-    parser.add_argument("--remote-checks", type=Path, help="当前工作区的远端检查配置文件")
-    parser.add_argument("--reflect-challenger", action="store_true")
-    parser.add_argument("--obs", action="store_true")
-    parser.add_argument("--verbose", "--debug", action="store_true")
-    parser.add_argument("--api-key")
-    parser.add_argument("--provider")
-    parser.add_argument("--progress-advice", action="store_true")
-    parser.add_argument("--no-progress-advice", action="store_true")
-    parser.add_argument("--eval", action="store_true")
+    for name, default in _CLI.items():
+        if name == "continue":
+            parser.add_argument("--continue", "-c", dest="resume", nargs="?", const="latest")
+        elif default is False:
+            parser.add_argument("--" + name, action="store_true")
+        else:
+            parser.add_argument("--" + name, choices=default if isinstance(default, tuple) else None)
     parser.add_argument("prompt", nargs="*")
     return parser
 
@@ -352,94 +344,83 @@ def _parse_cli(arguments: Sequence[str]) -> argparse.Namespace:
 
     原生的 --config 和 --cwd 各消费一个参数。未知参数沿用为提示文本。
     """
-    parser = _parser()
-    args = parser.parse_args([])
+    args = argparse.Namespace(trust_workspace=False, learning_off_explicit=False, resume=None)
     raw = list(arguments)
     literal: list[str] = []
     if "--" in raw:
         boundary = raw.index("--")
         raw, literal = raw[:boundary], raw[boundary + 1:]
-    flags = {"--yolo", "--sandbox", "--continue", "-c", "--goal", "--task", "--coordinator", "--verbose", "--debug",
-             "--api-key", "--provider", "--model", "--obs", "--reflect-memory", "--reflect-challenger",
-             "--progress-advice", "--no-progress-advice", "--eval", "--no-memory", "--no-skills", "--no-hooks",
-             "--no-mcp", "--no-project-instructions", "--no-web"}
+    # 普通开关及旧式选项值按文本过滤，扩展选项只排除本次占用的位置。
+    flags = {"--continue", "-c", "--task", "--coordinator", "--debug"}
+    for name, default in _CLI.items():
+        attr = name.replace("-", "_")
+        if default is False:
+            flag = "--" + name
+            flags.add(flag)
+            setattr(args, attr, flag in raw)
+        elif name != "continue":
+            setattr(args, attr, default[0] if isinstance(default, tuple) else None)
+    args.cwd = Path.cwd()
+    args.goal |= "--task" in raw or "--coordinator" in raw
+    args.verbose |= "--debug" in raw
+
     def value(flag: str) -> str | None:
         if flag not in raw:
             return None
         index = raw.index(flag) + 1
         return raw[index] if index < len(raw) else None
-    for flag, attribute in (("--model", "model"), ("--api-key", "api_key"), ("--provider", "provider")):
+
+    for flag in ("--model", "--api-key", "--provider"):
+        flags.add(flag)
         selected = value(flag)
-        setattr(args, attribute, selected)
+        setattr(args, flag[2:].replace("-", "_"), selected)
         if selected:
             flags.add(selected)
+    # 首个凭据决定配置，其余凭据值仍属于敏感数据，不能进入提示文本。
+    flags.update(raw[i + 1] for i, token in enumerate(raw[:-1]) if token == "--api-key")
     resume_flag = "--continue" if "--continue" in raw else "-c" if "-c" in raw else None
-    resume = value(resume_flag) if resume_flag else None
-    args.resume = resume if resume and not resume.startswith("-") else "latest" if resume_flag else None
-    if resume and not resume.startswith("-"):
-        flags.add(resume)
-    extension_positions: set[int] = set()
-    args.learning_off_explicit = False
-    for position, token in enumerate(raw):
-        if token == "--memory-learning":
-            if position + 1 >= len(raw) or raw[position + 1] not in {"off", "controlled"}:
-                parser.error("--memory-learning 需要 off 或 controlled")
-            args.memory_learning = raw[position + 1]
-            args.learning_off_explicit = args.memory_learning == "off"
-            extension_positions.update((position, position + 1))
-        elif token.startswith("--memory-learning="):
-            args.memory_learning = token.partition("=")[2]
-            args.learning_off_explicit = args.memory_learning == "off"
-            if args.memory_learning not in {"off", "controlled"}:
-                parser.error("--memory-learning 需要 off 或 controlled")
-            extension_positions.add(position)
-    for position, token in enumerate(raw):
-        if token == "--upgrade-session":
-            if position + 1 >= len(raw) or raw[position + 1].startswith("-"):
-                parser.error("--upgrade-session 需要会话ID")
-            args.upgrade_session = raw[position + 1]
-            extension_positions.update((position, position + 1))
-        elif token.startswith("--upgrade-session="):
-            args.upgrade_session = token.partition("=")[2]
-            extension_positions.add(position)
-        elif token == "--memory-strategy":
-            if position + 1 >= len(raw) or raw[position + 1] not in {"startup", "task"}:
-                parser.error("--memory-strategy 需要 startup 或 task")
-            args.memory_strategy = raw[position + 1]
-            extension_positions.update((position, position + 1))
-        elif token.startswith("--memory-strategy="):
-            selected_strategy = token.partition("=")[2]
-            if selected_strategy not in {"startup", "task"}:
-                parser.error("--memory-strategy 需要 startup 或 task")
-            args.memory_strategy = selected_strategy
-            extension_positions.add(position)
-    for position, token in enumerate(raw):
-        if token.startswith("--continue="):
-            extension_positions.add(position)
-            if resume_flag is None:
-                args.resume = token.removeprefix("--continue=") or "latest"
-    for name in ("yolo", "sandbox", "obs", "reflect-memory", "reflect-challenger", "progress-advice", "no-progress-advice", "eval",
-                 "no-memory", "no-skills", "no-hooks", "no-mcp", "no-project-instructions", "no-web"):
-        setattr(args, name.replace("-", "_"), "--" + name in raw)
-    args.goal = any(flag in raw for flag in ("--goal", "--task", "--coordinator"))
-    args.verbose = "--verbose" in raw or "--debug" in raw
-    # 首个凭据决定配置，其余凭据值仍属于敏感数据。
-    # 把它们也从候选提示参数中去除，避免发给模型。
-    flags.update(raw[index + 1] for index, token in enumerate(raw[:-1]) if token == "--api-key")
-    for flag, attribute in (("--config", "config"), ("--cwd", "cwd"), ("--project-memory-write", "project_memory_write"),
-                            ("--remote-checks", "remote_checks")):
-        for position, token in enumerate(raw):
-            if token.startswith(f"{flag}="):
-                setattr(args, attribute, Path(token.partition("=")[2]))
-                extension_positions.add(position)
-            elif token == flag:
-                selected = raw[position + 1] if position + 1 < len(raw) else None
-                if selected is None or selected.startswith("--"):
-                    parser.error(f"{flag} 需要路径值")
-                setattr(args, attribute, Path(selected))
-                extension_positions.update((position, position + 1))
-    prompt = " ".join([token for index, token in enumerate(raw)
-                       if token not in flags and index not in extension_positions] + literal).strip()
+    if resume_flag:
+        resume = value(resume_flag)
+        args.resume = "latest"
+        if resume and not resume.startswith("-"):
+            args.resume = resume
+            flags.add(resume)
+
+    occupied: set[int] = set()
+    # 沿用既有报错优先级，同组选项由最后一个值生效。
+    extensions = [(i, token.partition("=")) for i, token in enumerate(raw) if token.startswith("--")]
+    for group in (("--memory-learning",), ("--upgrade-session", "--memory-strategy"),
+                  ("--continue",), ("--config",), ("--cwd",), ("--project-memory-write",), ("--remote-checks",)):
+        for i, (flag, eq, inline) in extensions:
+            if flag not in group:
+                continue
+            if flag == "--continue":
+                if eq:
+                    occupied.add(i)
+                    if not resume_flag:
+                        args.resume = inline or "latest"
+                continue
+            occupied.add(i)
+            if not eq:
+                occupied.add(i + 1)
+            item = inline if eq else raw[i + 1] if i + 1 < len(raw) else None
+            choices = _CLI[flag[2:]]
+            if isinstance(choices, tuple):
+                if item not in choices:
+                    _parser().error(f"{flag} 需要 {' 或 '.join(choices)}")
+                if flag == "--memory-learning":
+                    args.learning_off_explicit = item == "off"
+                setattr(args, flag[2:].replace("-", "_"), item)
+            elif flag == "--upgrade-session":
+                if item is None or (not eq and item.startswith("-")):
+                    _parser().error("--upgrade-session 需要会话ID")
+                args.upgrade_session = item
+            else:
+                if item is None or (not eq and item.startswith("--")):
+                    _parser().error(f"{flag} 需要路径值")
+                setattr(args, flag[2:].replace("-", "_"), Path(item))
+
+    prompt = " ".join([token for i, token in enumerate(raw) if token not in flags and i not in occupied] + literal).strip()
     args.prompt = [prompt] if prompt else []
     return args
 
@@ -457,10 +438,13 @@ def _session_id(root: Path, resume: str | None) -> str:
     return resume
 
 
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_ESCAPES = {code: f"\\u{code:04x}" for code in (*range(9), *range(11, 32), 127)}
+
+
 def _display(text: str) -> str:
     # 工具参数可能带终端控制字符。审批画面须如实呈现实际命令。
-    return "".join(ch if ch in "\n\t" or ord(ch) >= 32 and ord(ch) != 127
-                   else f"\\u{ord(ch):04x}" for ch in text)
+    return text.translate(_ESCAPES) if _CONTROL.search(text) else text
 
 
 def _git_branch(cwd: Path) -> str:
@@ -494,18 +478,23 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     if args.project_memory_write is not None and Path(args.project_memory_write).resolve() != cwd:
         raise CliError("批处理记忆写入目标必须与当前工作区相同。")
     user_root = Path.home() / ".ruocun"
+
+    def session_storage() -> tuple[Path, RuntimeRecord]:
+        # 升级和普通会话必须使用同一工作区标识和受控 SQLite。
+        scope = hashlib.sha256(os.path.normcase(str(cwd)).encode("utf-8")).hexdigest()[:20]
+        archive = files("ruocun").joinpath("resources/runtime/sqlite-dll-win-x64-3540100.zip")
+        with as_file(archive) as archive_path:
+            dll = verify_official_archive(archive_path, user_root / "runtime" / "sqlite-3.54.1")
+        return user_root / "sessions" / scope, verify_controlled_runtime(dll)
+
     if args.upgrade_session is not None:
         from ..session.upgrade import upgrade_session
 
         identity = args.upgrade_session
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", identity):
             raise CliError("升级会话ID只能包含字母、数字、下划线和连字符。")
-        scope = hashlib.sha256(os.path.normcase(str(cwd)).encode("utf-8")).hexdigest()[:20]
-        archive = files("ruocun").joinpath("resources/runtime/sqlite-dll-win-x64-3540100.zip")
-        with as_file(archive) as archive_path:
-            dll = verify_official_archive(archive_path, user_root / "runtime" / "sqlite-3.54.1")
-        runtime = verify_controlled_runtime(dll)
-        result = await asyncio.to_thread(upgrade_session, user_root / "sessions" / scope / identity,
+        sessions_root, runtime = session_storage()
+        result = await asyncio.to_thread(upgrade_session, sessions_root / identity,
                                          runtime, expected_session_id=identity, cwd=cwd)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
@@ -535,7 +524,6 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             "source": "cli:--api-key"}
     else:
         resolved_account = credential.resolveCredential(profile_config, keychain)
-    account_available = True
     metadata = profile_config.get("_ruocun", {})
     try:
         managed_deck = deck_managed(env) and not args.prompt
@@ -552,6 +540,15 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     async def on_startup_pause() -> None:
         if on_session_pause is not None:
             await on_session_pause()
+
+    async def start_broker() -> None:
+        nonlocal broker
+        broker = broker_factory(on_startup_pause) if broker_factory is not None else InputBroker(on_pause=on_startup_pause)
+        if on_session_pause is None:
+            startup.push_async_callback(broker.close)
+        broker.set_language(getLang())
+        broker.configure_terminal(env, owned_viewport=owned_viewport)
+        await broker.start()
 
     def welcome(model_id: str) -> dict[str, str]:
         observation = obsStatus()
@@ -594,11 +591,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
         from ..tui.onboarding.run import runOnboarding
 
-        broker = broker_factory(on_startup_pause) if broker_factory is not None else InputBroker(on_pause=on_startup_pause)
-        startup.push_async_callback(broker.close)
-        broker.set_language(getLang())
-        broker.configure_terminal(env, owned_viewport=owned_viewport)
-        await broker.start()
+        await start_broker()
+        assert broker is not None
         setup = await runOnboarding(broker, welcome=welcome(DEFAULTS["deepseek"]["model"]), detectedLang=getLang(),
                                     validate=validateCredential, persist=persist_onboarding,
                                     writeLang=write_onboarding_language, trustCurrent=trust_onboarding_workspace,
@@ -614,10 +608,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     registry.register(makeConfigTool(user_root))
     registry.register(makeFetchLockedWheelsTool(cwd))
     registry.register(makeSkillInstallTool(user_root))
-    archive = files("ruocun").joinpath("resources/runtime/sqlite-dll-win-x64-3540100.zip")
-    with as_file(archive) as archive_path:
-        dll = verify_official_archive(archive_path, user_root / "runtime" / "sqlite-3.54.1")
-    runtime = verify_controlled_runtime(dll)
+    sessions_root, runtime = session_storage()
     import sqlite3
 
     memory_store = MemoryStore(cwd, user_root, extension_sources)
@@ -735,16 +726,12 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         session.onCacheBust(lambda info: print(
             f"[cache] 前缀缓存命中率骤降 {info['from']:.0%}→{info['to']:.0%}"
             f"(本回合输入 {info['promptTokens']} tok) · 变化维度 {'/'.join(info['changed']) or '未变'}", file=sys.stderr))
-    # 按工作目录隔离普通会话，避免 latest 选到其他项目。
-    scope = hashlib.sha256(os.path.normcase(str(cwd)).encode("utf-8")).hexdigest()[:20]
-    sessions_root = user_root / "sessions" / scope
     # StoragePort 只创建最终会话目录，所需的两层私密父目录由启动入口建立。
     # 对已有目录校验访问控制，保持它原有的 ACL。
     ensure_private_dir(user_root / "sessions")
     ensure_private_dir(sessions_root)
     if args.resume == "latest":
-        previous_state = await asyncio.to_thread(findResumable, sessions_root, str(cwd), runtime=runtime)
-        args.resume = previous_state["id"] if previous_state else None
+        args.resume = await asyncio.to_thread(findResumableId, sessions_root, str(cwd), runtime=runtime)
     selected = _session_id(sessions_root, args.resume)
     if args.resume:
         previous_state = await asyncio.to_thread(loadState, sessions_root, selected, runtime=runtime)
@@ -754,19 +741,21 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             raise CliError("指定会话不属于当前工作区。")
         if previous_state["ownerAlive"]:
             raise CliError("指定会话仍有活动所有者，未接管。")
+        del previous_state
+    session_dir = sessions_root / selected
     conversation = await Conversation.open(
-        sessions_root / selected, selected, cwd, runtime, session, account["key"],
+        session_dir, selected, cwd, runtime, session, account["key"],
         resume=args.resume is not None,
     )
-    accounting = SessionUsage(sessions_root / selected / "model-usage.sqlite3",
+    accounting = SessionUsage(session_dir / "model-usage.sqlite3",
                               has_history=args.resume is not None)
     session.process_cost = lambda: accounting.process_cost(session.reference_cost)
-    skill_audit = createSkillAuditSink(sessions_root / selected, env)
-    memory_audit = createMemoryAuditSink(sessions_root / selected, env, redact=conversation.redact)
+    skill_audit = createSkillAuditSink(session_dir, env)
+    memory_audit = createMemoryAuditSink(session_dir, env, redact=conversation.redact)
     memory_audit.recalled(**recall_counts)
     from ..tools.tool_audit import createToolAuditSink
 
-    tool_audit = createToolAuditSink(sessions_root / selected, env, redact=conversation.redact)
+    tool_audit = createToolAuditSink(session_dir, env, redact=conversation.redact)
     setObsSession(selected)
     setObsMeta({"version": __version__})
     await initObs(args.obs, environ=env, redact=conversation.redact, warn=lambda text: print(text, file=sys.stderr))
@@ -799,10 +788,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             result_text = tool_results.get(call.get("id"))
             if (fn.get("name") == "TodoWrite" and isinstance(result_text, str)
                     and not result_text.startswith("Error:")):
-                try:
+                with suppress(ValueError, TypeError, KeyError):
                     ctx.todos = json.loads(fn["arguments"])["todos"]
-                except (ValueError, TypeError, KeyError):
-                    pass
     active = closing = False
     preserve_pause = conversation.foreground_state == "paused"
     keep_background_exit = False
@@ -815,7 +802,6 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     deck: DeckBridge | None = None
     deck_events: TurnDisplay | None = None
     deck_stop = asyncio.Event()
-    prepared_continuation: tuple[RunRef, PreparedAgentRun] | None = None
     mcp_manager: Any = None
     environment_notices: list[str] = []
     repo_stop = threading.Event()
@@ -894,6 +880,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         if scheduler is not None:
             await scheduler.settled()
 
+    def end_task() -> Awaitable[None]:
+        permissions.endTask()
+        return permissions.waitForShellRevocation()
+
     async def escape() -> bool:
         if scheduler is None:
             if active or claimed_recovery_input is not None:
@@ -901,16 +891,14 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 return True
             return False
         if claimed_recovery_input is not None and scheduler.status().state == "idle":
-            permissions.endTask()
-            await permissions.waitForShellRevocation()
+            await end_task()
             cancelled.set()
             return True
         if await scheduler.clear_pending():
             output("[等待输入已清除]")
             return False
         if scheduler.status().state == "running":
-            permissions.endTask()
-            await permissions.waitForShellRevocation()
+            await end_task()
             await pause()
             return True
         if active:
@@ -1060,26 +1048,25 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     def delta(value: StreamDelta) -> None:
         nonlocal plain_line_open
         kind = value.get("kind")
-        if deck_events is not None:
-            if kind == "content":
-                deck_events.content(render_value(str(value.get("text", ""))))
-            elif kind == "reasoning":
-                deck_events.reasoning(render_value(str(value.get("text", ""))))
-            elif kind == "tool_call":
-                deck_events.toolStart({"name": render_value(str(value.get("name", "")))})
-        if kind == "content":
+        if broker is None and deck_events is None and kind != "content":
+            return
+        if kind in ("content", "reasoning"):
             text = str(value.get("text", ""))
+            safe = _display(conversation.redact(text))
+            if deck_events is not None:
+                (deck_events.content if kind == "content" else deck_events.reasoning)(safe)
             if broker is not None:
-                broker.emit_event("content", text=render_value(text))
-            else:
-                output(text, end="")
+                broker.emit_event(kind, text=safe)
+            elif kind == "content":
+                print(safe, end="", flush=True)
                 if text:
                     plain_line_open = not text.endswith("\n")
-        elif broker is not None and kind == "reasoning":
-            broker.emit_event("reasoning", text=render_value(str(value.get("text", ""))))
-        elif broker is not None and kind == "tool_call":
-            broker.emit_event("tool_start", name=render_value(str(value.get("name", ""))),
-                              index=value.get("index", 0))
+        elif kind == "tool_call":
+            name = _display(conversation.redact(str(value.get("name", ""))))
+            if deck_events is not None:
+                deck_events.toolStart({"name": name})
+            if broker is not None:
+                broker.emit_event("tool_start", name=name, index=value.get("index", 0))
 
     def tool_result(name: str, content: str) -> None:
         if name == "SendUserMessage":
@@ -1095,11 +1082,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if "argsJson" in safe:
                 safe["argsJson"] = render_value(safe["argsJson"])
             safe_requests.append(safe)
-        if approval_signal.is_set() or closing:
+        if approval_signal.is_set() or closing or (managed_deck and deck is None):
             return {request["id"]: "deny" for request in requests}
-        if managed_deck:
-            if deck is None:
-                return {request["id"]: "deny" for request in requests}
+        if managed_deck and deck is not None:
             answer = await deck.approve(safe_requests, cancelled=lambda: approval_signal.is_set() or closing)
             return {request["id"]: "deny" for request in requests} if approval_signal.is_set() or closing else answer
         assert broker is not None
@@ -1110,7 +1095,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if clear_attention is not None:
                 clear_attention()
 
-    cache_sink = createCacheAuditSink(sessions_root / selected, env)
+    cache_sink = activeCacheAudit(session_dir, env)
     ctx.cacheAudit, ctx.auditRedact = cache_sink, conversation.redact
     request_number = 0
 
@@ -1121,15 +1106,20 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             return False
         return permissions.mayReadForRecovery(local_path.as_posix())
 
+    def workspace_memory(root: Path) -> tuple[ProjectMemory, MemoryStore]:
+        if root == cwd:
+            return project_memory, memory_store
+        scoped = ProjectMemory(user_root, root, source_readable=readable_clue,
+                               command_readable=permissions.mayRecallTestCommand)
+        return scoped, MemoryStore(root, user_root, compat.DEFAULT_COMPATIBILITY)
+
     def project_memory_view(
         workspace: str, messages: list[dict[str, Any]],
         observed_history: Callable[[list[list[str]]], None] | None = None,
         *, history_project: ProjectMemory | None = None,
     ) -> list[dict[str, Any]]:
         root = Path(workspace).resolve()
-        local_project = project_memory if root == cwd else ProjectMemory(
-            user_root, root, source_readable=readable_clue, command_readable=permissions.mayRecallTestCommand)
-        local_store = memory_store if root == cwd else MemoryStore(root, user_root, compat.DEFAULT_COMPATIBILITY)
+        local_project, local_store = workspace_memory(root)
         if observed_history is not None:
             observed_history([])
         visible = workspace_view(local_store, local_project, messages, enabled=not args.no_memory,
@@ -1173,37 +1163,57 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         if opts.get("tools"):
             opts = opts.copy()
             opts["extra"] = {"reasoning_effort": compat.reasoning_effort(env), **opts.get("extra", {})}
-        response = wrapRequest(streamChatResilient)(opts, env=env, context=context)
-        return response
+        return wrapRequest(streamChatResilient)(opts, env=env, context=context)
+
+    def account_auxiliary(agent: Literal["fetch-extract", "classifier", "distill"],
+                          opts: StreamChatOptions, response: ResilientResult) -> None:
+        nonlocal request_number
+        if not response.usage:
+            return
+        usage = cast(Usage, response.usage)
+        session.addUsage(usage, opts["model"])
+        if cache_sink is None:
+            return
+        audit: CacheAuditInput = {"agent": agent, "depth": 0, "turn": 0, "model": opts["model"],
+                                  "usage": usage, "sys": "", "tools": "", "tail": ""}
+        # 网页原文不参与缓存诊断。分类器不记录工具，只有反思比较完整前缀。
+        if agent == "classifier":
+            request_number += 1
+            audit["turn"] = request_number
+        if agent != "fetch-extract":
+            messages = opts.get("messages", [])
+            if messages:
+                audit["sys"] = conversation.redact(str(messages[0].get("content", "")))
+            if agent == "distill":
+                audit["tools"] = conversation.redact(json.dumps(opts.get("tools", []), ensure_ascii=False))
+            audit["msgs"] = conversation.redact(json.dumps(messages, ensure_ascii=False))
+        cache_sink.record(audit)
+
+    def auxiliary_model() -> str:
+        return defaultAuxiliaryModel({
+            "model": session.model, "provider": account["provider"], "baseUrl": account["baseUrl"],
+        })
+
+    def model_options(model_id: str, selected: ResolvedCredential | None = None) -> StreamChatOptions:
+        active_account = account if selected is None else selected
+        return {"baseUrl": active_account["baseUrl"], "apiKey": active_account["key"],
+                "provider": active_account["provider"], "model": model_id}
+
+    def extraction_options(model_id: str, messages: list[dict[str, Any]]) -> StreamChatOptions:
+        return {**model_options(model_id), "messages": messages,
+                "extra": {"thinking": {"type": "disabled"}, "temperature": 0}}
 
     async def call_flash(system: str, user: str) -> str:
         event = ctx.signal
         if event.is_set():
             return ""
-        auxiliary = defaultAuxiliaryModel({
-            "model": session.model, "provider": account["provider"], "baseUrl": account["baseUrl"],
-        })
-        response = await asyncio.to_thread(request, {
-            "baseUrl": account["baseUrl"], "apiKey": account["key"], "provider": account["provider"],
-            "model": auxiliary, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "extra": {"thinking": {"type": "disabled"}, "temperature": 0},
-        }, ResilientContext(cancel=event.is_set))
-        content = response.message.get("content")
-        return content if response.status == "complete" and not response.cancelled and isinstance(content, str) else ""
-
-    async def call_memory(opts: StreamChatOptions) -> str | None:
-        if memory_stop.is_set():
-            return None
-        response = await asyncio.to_thread(request, opts, ResilientContext(cancel=memory_stop.is_set))
-        content = response.message.get("content")
-        if response.status != "complete" or response.cancelled or memory_stop.is_set() or not isinstance(content, str):
-            return None
-        return content
+        opts = extraction_options(auxiliary_model(), [{"role": "system", "content": system},
+                                                       {"role": "user", "content": user}])
+        return await auxiliary_text("skill", opts) or ""
 
     from ..tools.fetch_extract import PageExtraction, resolveExtractModel
 
     async def extract_from_page(text: str, prompt: str) -> PageExtraction:
-
         model_id = resolveExtractModel(compat.resolve_env("FETCH_EXTRACT_MODEL", env),
                                        account["provider"], session.model, account["baseUrl"])
         instruction = (
@@ -1212,61 +1222,61 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             "有直接证据时 status 为 found，content 给出所需的内容并保留来源中的完整网址。"
             "缺少所需信息时 status 为 not_found，content 简述缺少的内容。"
         )
-        opts: StreamChatOptions = {
-            "baseUrl": account["baseUrl"], "apiKey": account["key"], "provider": account["provider"],
-            "model": model_id, "messages": [{"role": "user", "content":
-                f"{instruction}\n\n<页面内容>\n{text}\n</页面内容>\n\n<提取要求>\n{prompt}\n</提取要求>"}],
-            "extra": {"thinking": {"type": "disabled"}, "temperature": 0},
-        }
-        event = agentApprovalSignal.get() or ctx.signal
-        response = await asyncio.to_thread(request, opts, ResilientContext(cancel=event.is_set))
-        if response.usage:
-            session.addUsage(cast(Usage, response.usage), model_id)
-            if cache_sink:
-                cache_sink.record({"agent": "fetch-extract", "depth": 0, "turn": 0, "model": model_id,
-                                   "usage": cast(Usage, response.usage), "sys": "", "tools": "", "tail": ""})
-        if event.is_set() or response.cancelled or response.status != "complete":
-            raise RuntimeError("网页抽取未完成")
-        content = response.message.get("content")
-        return PageExtraction.from_reply(content if isinstance(content, str) else "")
+        opts = extraction_options(model_id, [{"role": "user", "content":
+            f"{instruction}\n\n<页面内容>\n{text}\n</页面内容>\n\n<提取要求>\n{prompt}\n</提取要求>"}])
+        return PageExtraction.from_reply(await auxiliary_text("fetch-extract", opts) or "")
 
     ctx.extractFromPage = None if args.no_web else extract_from_page
 
-    async def call_classifier(opts: StreamChatOptions) -> str | None:
-        nonlocal request_number
-        event = agentApprovalSignal.get() or ctx.signal
-        if event.is_set():
+    async def auxiliary_text(
+        agent: Literal["classifier", "fetch-extract", "distill", "skill", "consolidate"],
+        opts: StreamChatOptions,
+    ) -> str | None:
+        if agent in ("skill", "consolidate"):
+            signal = ctx.signal if agent == "skill" else memory_stop
+        elif agent == "distill":
+            signal = controlled_signal if controlled_learning else memory_stop
+        else:
+            signal = agentApprovalSignal.get() or ctx.signal
+        if agent in ("classifier", "consolidate") and signal.is_set():
             return None
-        response = await asyncio.to_thread(request, opts, ResilientContext(cancel=event.is_set))
-        if response.usage:
-            session.addUsage(cast(Usage, response.usage), opts["model"])
-            if cache_sink:
-                request_number += 1
-                messages = opts.get("messages", [])
-                cache_sink.record({
-                    "agent": "classifier", "depth": 0, "turn": request_number,
-                    "model": opts["model"], "usage": cast(Usage, response.usage),
-                    "sys": conversation.redact(str(messages[0].get("content", ""))) if messages else "",
-                    "tools": "", "tail": "",
-                    "msgs": conversation.redact(json.dumps(messages, ensure_ascii=False)),
-                })
-        if event.is_set() or response.cancelled:
-            return None
-        if response.status != "complete":
-            raise response.error_exception or RuntimeError(response.error or "权限分类器请求失败")
-        if response.finish_reason not in {"stop", "end_turn"}:
-            return ""  # 截断或终止原因未知，由下一阶段复核或进入审批故障处理。
+        with observationScope(identity=agent, depth=0) if agent == "distill" else nullcontext():
+            response = await asyncio.to_thread(request, opts, ResilientContext(cancel=signal.is_set))
+        if agent in ("classifier", "fetch-extract", "distill"):
+            account_auxiliary(agent, opts, response)
+        # 技能只在提交前检查暂停。记忆整理需在响应后再次检查。
+        cancelled = response.cancelled or (agent != "skill" and signal.is_set())
+        if agent in ("skill", "consolidate"):
+            if cancelled or response.status != "complete":
+                return None
+        elif agent == "classifier":
+            if cancelled:
+                return None
+            if response.status != "complete":
+                raise response.error_exception or RuntimeError(response.error or "权限分类器请求失败")
+            if response.finish_reason not in {"stop", "end_turn"}:
+                return ""  # 截断或终止原因未知，由下一阶段复核或进入审批故障处理。
+        elif agent == "distill":
+            if cancelled:
+                raise InterruptedError("反思已取消。")
+            if controlled_learning and not response.usage:
+                raise RuntimeError("自动学习用量未确认，暂停后续自动学习。")
+            if response.status != "complete":
+                raise RuntimeError("反思模型未完成，记忆未写入。")
+        elif cancelled or response.status != "complete":
+            raise RuntimeError("网页抽取未完成")
         content = response.message.get("content")
         return content if isinstance(content, str) else None
+
+    call_classifier = partial(auxiliary_text, "classifier")
+    call_reflection = partial(auxiliary_text, "distill")
 
     def audit_consolidated(audit: ConsolidationAudit) -> None:
         memory_audit.consolidated({**audit, "reasons": [conversation.redact(reason) for reason in audit["reasons"]]})
 
     async def consolidate_at_start() -> None:
-        opts: StreamChatOptions = {
-            "baseUrl": account["baseUrl"], "apiKey": account["key"], "provider": account["provider"],
-            "model": getAgentModel(compat.resolve_env("CONSOLIDATE_MODEL", env), model), "messages": [],
-        }
+        opts = model_options(getAgentModel(compat.resolve_env("CONSOLIDATE_MODEL", env), model))
+        opts["messages"] = []
         now = int(datetime.now(UTC).timestamp() * 1000)
         for memory_scope in _CONSOLIDATION_SCOPES:
             if memory_stop.is_set():
@@ -1275,7 +1285,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 continue
             try:
                 await maybeConsolidate(memory_store, memory_scope, today=memory_today, now=now,
-                                       options=opts, call=call_memory, signal=memory_stop, onAudit=audit_consolidated)
+                                       options=opts, call=partial(auxiliary_text, "consolidate"), signal=memory_stop, onAudit=audit_consolidated)
             except Exception:
                 if not memory_stop.is_set():
                     output(f"记忆整理在 {memory_scope} 域停止，未自动重试；请核对原生目录及可能保留的 .bak。")
@@ -1291,11 +1301,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             catalog="\n".join(catalog_lines), callFlash=call_flash, userRoot=user_root,
         )
 
-    options: StreamChatOptions = {
-        "baseUrl": account["baseUrl"], "apiKey": account["key"],
-        "provider": account["provider"], "model": session.model,
-        "tools": registry.toApiTools(),
-    }
+    options = model_options(session.model)
+    options["tools"] = tool_definitions
 
     controlled_learning = (getattr(args, "memory_learning", "off") == "controlled"
                            and not args.no_memory and not args.eval and not args.prompt)
@@ -1303,49 +1310,27 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
     async def analyze_reflection(messages: list[dict[str, Any]]) -> dict[str, Any]:
         project_managed = project_memory.enabled
-        if controlled_learning:
-            entries = sorted((entry.memory for entry in await memory_store.load() if entry.memory.title),
-                             key=lambda memory: memory.importance, reverse=True)[:30]
-            learned = await reflectControlled(messages,
-                options={**options, "model": session.model}, call=call_reflection, cwd=cwd,
-                existing=[{"title": memory.title or "", "text": memory.text} for memory in entries],
-                signal=controlled_signal, validation_sources=copy.deepcopy(controlled_sources))
-            return {**cast(dict[str, Any], conversation._safe(learned)), "project_managed": project_managed}
-        fork = compat.resolve_env("DISTILL_FORK", env) != "0"
-        current_options: StreamChatOptions = {**options, "model": session.model, "tools": api_tools()}
-        if not fork:
-            current_options["model"] = defaultAuxiliaryModel({
-                "model": session.model, "provider": account["provider"], "baseUrl": account["baseUrl"]})
-        entries = sorted((entry.memory for entry in await memory_store.load() if entry.memory.title),
-                         key=lambda memory: memory.importance, reverse=True)[:200]
-        result = await unifiedReflect(messages, options=current_options, call=call_reflection,
-            existing=[{"title": memory.title or "", "text": memory.text} for memory in entries],
-            fork=fork, reasoningEffort=compat.reasoning_effort(env), signal=memory_stop,
-            taskAware=getattr(args, "memory_strategy", "startup") == "task")
-        if project_managed and result.get("advisory"):
-            result["advisory"] = mark_derived(result["advisory"] or "", memory_versions(messages))
-        return {**cast(dict[str, Any], conversation._safe(result)), "project_managed": project_managed}
+        if not controlled_learning:
+            fork = compat.resolve_env("DISTILL_FORK", env) != "0"
+            current_options: StreamChatOptions = {**options, "model": session.model, "tools": api_tools()}
+            if not fork:
+                current_options["model"] = auxiliary_model()
 
-    async def call_reflection(opts: StreamChatOptions) -> str | None:
-        reflection_signal = controlled_signal if controlled_learning else memory_stop
-        with observationScope(identity="distill", depth=0):
-            response = await asyncio.to_thread(request, opts, ResilientContext(cancel=reflection_signal.is_set))
-        if response.usage:
-            session.addUsage(cast(Usage, response.usage), opts["model"])
-            if cache_sink:
-                messages = opts.get("messages", [])
-                cache_sink.record({"agent": "distill", "depth": 0, "turn": 0, "model": opts["model"],
-                    "usage": cast(Usage, response.usage), "sys": conversation.redact(str(messages[0].get("content", ""))) if messages else "",
-                    "tools": conversation.redact(json.dumps(opts.get("tools", []), ensure_ascii=False)), "tail": "",
-                    "msgs": conversation.redact(json.dumps(messages, ensure_ascii=False))})
-        if reflection_signal.is_set() or response.cancelled:
-            raise InterruptedError("反思已取消。")
-        if controlled_learning and not response.usage:
-            raise RuntimeError("自动学习用量未确认，暂停后续自动学习。")
-        if response.status != "complete":
-            raise RuntimeError("反思模型未完成，记忆未写入。")
-        content = response.message.get("content")
-        return content if isinstance(content, str) else None
+        limit = 30 if controlled_learning else 200
+        entries = sorted((entry.memory for entry in await memory_store.load() if entry.memory.title),
+                         key=lambda memory: memory.importance, reverse=True)[:limit]
+        existing = [{"title": memory.title or "", "text": memory.text} for memory in entries]
+        if controlled_learning:
+            result: dict[str, Any] | ReflectResult = await reflectControlled(messages, options={**options, "model": session.model},
+                call=call_reflection, cwd=cwd, existing=existing, signal=controlled_signal,
+                validation_sources=copy.deepcopy(controlled_sources))
+        else:
+            result = await unifiedReflect(messages, options=current_options, call=call_reflection, existing=existing,
+                fork=fork, reasoningEffort=compat.reasoning_effort(env), signal=memory_stop,
+                taskAware=getattr(args, "memory_strategy", "startup") == "task")
+            if project_managed and result.get("advisory"):
+                result["advisory"] = mark_derived(result["advisory"] or "", memory_versions(messages))
+        return {**cast(dict[str, Any], conversation._safe(result)), "project_managed": project_managed}
 
     async def apply_reflection(result: dict[str, Any]) -> dict[str, Any]:
         if result.get("project_managed") or project_memory.enabled:
@@ -1414,27 +1399,20 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             raise
 
     def projected_input(content: Content, *, allow_skills: bool = True) -> Content | None:
-        text = content if isinstance(content, str) else "\n".join(
-            str(part.get("text", "")) for part in content if part.get("type") == "text")
-        parsed_command = parseSlashCommand(text)
+        parsed_command = parseSlashCommand(acceptedText(content))
         if parsed_command is None:
             return None
         name, argument = parsed_command
         if name in {"goal", "task"} and argument:
             body = argument
-        else:
-            builtin = runBuiltinCommand(name, argument, lang=getLang())
-            if builtin is not None:
-                body = builtin.get("prompt", "")
-                if not body:
-                    return None
-            elif allow_skills:
-                skill = findUserInvocableSkill(skills, name)
-                if skill is None:
-                    return None
-                body = skill["body"]
-            else:
+        elif (builtin := runBuiltinCommand(name, argument, lang=getLang())) is not None:
+            body = builtin.get("prompt", "")
+            if not body:
                 return None
+        elif allow_skills and (skill := findUserInvocableSkill(skills, name)) is not None:
+            body = skill["body"]
+        else:
+            return None
         return body if isinstance(content, str) else [
             {"type": "text", "text": body}, *[part for part in content if part.get("type") != "text"]]
 
@@ -1442,13 +1420,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         # 原命令和当时展开的正文一起确认入队，恢复时使用同一份正文。
         return await conversation.queue_user(session, content, model_content=projected_input(content))
 
-    async def queue_deck_user(content: Content) -> AcceptedInput:
-        item = await conversation.queue_user(session, content, human=True)
-        human_submissions.add(item.input_id)
-        return item
-
-    async def queue_terminal_user(content: Content) -> AcceptedInput:
-        item = await conversation.queue_user(session, content, model_content=projected_input(content), human=True)
+    async def queue_human(content: Content, *, deck_input: bool = False) -> AcceptedInput:
+        # Deck 原样入队，终端先展开斜杠命令。仅确认入队后标记来源。
+        model = None if deck_input else projected_input(content)
+        item = await conversation.queue_user(session, content, model_content=model, human=True)
         human_submissions.add(item.input_id)
         return item
 
@@ -1459,25 +1434,22 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         original = originalInput(item.payload)
         submitted_by_user = input_id in human_submissions
         human_submissions.discard(input_id)
-        projection = None
-        if no_disk_skills:
-            saved = modelInput(item.payload)
-            if saved != original and projected_input(original, allow_skills=False) is None:
-                # 旧版已接收的输入可能带有从磁盘展开的 Skill。
-                # 恢复后的新请求也必须按本次启动的权限和加载策略判断。
-                projection = projected_input(original)
-                if projection is None:
-                    await conversation.consume_user(session, input_id, rejected=True)
-                    if deck is not None:
-                        deck.input(input_id, False)
-                    output("[已跳过排队输入] 本次启动禁用了该技能。原输入已保存在会话记录中。")
-                    return False
+        projection = modelInput(item.payload) if no_disk_skills else None
+        if no_disk_skills and projection != original and projected_input(original, allow_skills=False) is None:
+            # 旧版已接收的输入可能带有从磁盘展开的 Skill。
+            # 恢复后的新请求也必须按本次启动的权限和加载策略判断。
+            projection = projected_input(original)
+            if projection is None:
+                await conversation.consume_user(session, input_id, rejected=True)
+                if deck is not None:
+                    deck.input(input_id, False)
+                output("[已跳过排队输入] 本次启动禁用了该技能。原输入已保存在会话记录中。")
+                return False
         outcome = HookOutcome()
         if prompt_hooks_enabled:
             if projection is None:
                 projection = modelInput(item.payload)
-            prompt = projection if isinstance(projection, str) else " ".join(
-                str(part.get("text", "")) for part in projection if part.get("type") == "text")
+            prompt = acceptedText(projection, " ")
             assert scheduler is not None and scheduler.active_signal is not None
             try:
                 outcome = await session_hook("UserPromptSubmit", input_id, RunCtx(str(cwd), payload={"prompt": prompt}),
@@ -1490,17 +1462,15 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         contexts = [f"[hook 注入的上下文]\n{hook_context}"] if hook_context else []
         task_memory = None
         task_root = Path(ctx.cwd or ctx.workspaceRoot).resolve()
-        task_store = memory_store if task_root == cwd else MemoryStore(task_root, user_root, compat.DEFAULT_COMPATIBILITY)
-        task_project = project_memory if task_root == cwd else ProjectMemory(
-            user_root, task_root, source_readable=readable_clue, command_readable=permissions.mayRecallTestCommand)
+        task_project, task_store = workspace_memory(task_root)
         project_reads = not args.no_memory and task_project.enabled
         history_reads = not args.no_memory and not args.eval and project_history_store.enabled
         if (not outcome.block and not args.no_memory
                 and (project_reads or history_reads or controlled_learning
                      or getattr(args, "memory_strategy", "startup") == "task")):
-            current = modelInput(item.payload) if projection is None else projection
-            query = current if isinstance(current, str) else "\n".join(
-                str(part.get("text", "")) for part in current if part.get("type") == "text")
+            if projection is None:
+                projection = modelInput(item.payload)
+            query = acceptedText(projection)
             history_text = ""
             if history_reads:
                 try:
@@ -1549,10 +1519,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             current_original = conversation.redact(original) if isinstance(original, str) else None
             if submitted_by_user:
                 permissions.acceptUserInput(input_id, conversation.redact(acceptedText(original)))
-                await permissions.waitForShellRevocation()
             else:
                 permissions.endTask()
-                await permissions.waitForShellRevocation()
+            await permissions.waitForShellRevocation()
         if outcome.block:
             output(f"[提交被 Hook 阻止] {outcome.reason}")
         if accepted and interactive:
@@ -1564,10 +1533,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 if ref is not None:
                     turn_checkpoints[id(message)] = (message, ref)
             if broker is not None:
-                content = originalInput(item.payload)
-                text = content if isinstance(content, str) else "\n".join(
+                text = original if isinstance(original, str) else "\n".join(
                     str(part.get("text", "")) if part.get("type") == "text" else
-                    "[图像附件]" if ctx.lang == "zh" else "[Image attachment]" for part in content)
+                    "[图像附件]" if ctx.lang == "zh" else "[Image attachment]" for part in original)
                 broker.emit_event("user_message", text=render_value(text))
         return accepted
 
@@ -1585,7 +1553,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         signal.signal(signal.SIGINT, interrupt)
         if managed_deck:
             signal.signal(signal.SIGTERM, interrupt)
-        shell_manager = ManagedShellManager(sessions_root / selected, selected, conversation)
+        shell_manager = ManagedShellManager(session_dir, selected, conversation)
         ctx.managedShell = shell_manager
         await shell_manager.restore(report_errors=True)
         background = BackgroundRuntime(store=conversation, workspaceRoot=cwd)
@@ -1593,10 +1561,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         shell_manager.bind_background(background)
         if terminal_session:
             if broker is None:
-                broker = broker_factory(pause) if broker_factory is not None else InputBroker(on_pause=pause)
-                broker.set_language(getLang())
-                broker.configure_terminal(env, owned_viewport=owned_viewport)
-                await broker.start()
+                await start_broker()
+                assert broker is not None
                 await broker.show_welcome(welcome(session.model))
             broker.on_escape = escape
         approval_prompt = (currentTerminalApproval(render_value, lambda: closing or (agentApprovalSignal.get() or ctx.signal).is_set())
@@ -1614,13 +1580,12 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         ctx.projectSourceReadable = lambda path: readable_clue(Path(ctx.executionRoot), path)
         if permissions.projectReview.proposed != permissions.projectReview.approved:
             output("项目权限规则有待认可变更。使用 /permissions review 查看并整批认可。")
-        task_directory = sessions_root / selected
         saved_inputs: tuple[AcceptedInput, ...] = ()
-        if args.resume and (task_directory / "task-permissions.json").is_file():
+        if args.resume and (session_dir / "task-permissions.json").is_file():
             task_view = await conversation.worker.load_recovery_view()
             if task_view.checkpoint is not None:
                 saved_inputs = task_view.checkpoint.accepted_inputs
-        permissions.bindTaskRecovery(task_directory, saved_inputs)
+        permissions.bindTaskRecovery(session_dir, saved_inputs)
         revoke_recovery = permissions.endTask
 
         def foreground_binding() -> str:
@@ -1650,7 +1615,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         recovery = RecoveryController(conversation, session, background, shell_manager, workspace_root=cwd,
                                       may_read_file=permissions.mayReadForRecovery)
         await recovery.recover()
-        resume_on_open = (args.resume and not args.prompt and not managed_deck and account_available
+        resume_on_open = (args.resume and not args.prompt and not managed_deck
                           and conversation.was_running_at_open)
         inspection_requests = 0
 
@@ -1805,13 +1770,11 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
         if repoMapTokenBudget(env) > 0:
             async def build_startup_map() -> None:
-                try:
+                with suppress(Exception):  # 启动仓库摘要只是额外上下文。生成失败时继续沿用会话历史。
                     result = await buildRepoMap(cwd, environ=env, signal=repo_stop)
                     notice = wrapRepoMapNotice(result.text, ctx.lang == "en", result.fileCount)
                     if notice and not repo_stop.is_set() and not closing:
                         environment_notices.append(notice)
-                except Exception:
-                    pass  # 启动仓库摘要只是额外上下文。生成失败时继续沿用会话历史。
 
             repo_task = asyncio.create_task(build_startup_map())
 
@@ -1842,7 +1805,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         def agent_hooks(definition: AgentDefinition) -> HookRuntime | None:
             if args.no_hooks or definition.source == "projectSettings" and not project_config_trusted:
                 return None
-            return createAgentHookRuntime(definition, env, audit_dir=sessions_root / selected, redact=conversation.redact)
+            return createAgentHookRuntime(definition, env, audit_dir=session_dir, redact=conversation.redact)
 
         ctx.agentHookRuntime = agent_hooks
         if not args.no_mcp:
@@ -1916,7 +1879,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 await conversation.replace_context(session, messages, reset_prompt=False)
         hook_specs = await read_hooks(project_config_trusted)
         if hook_specs:
-            ctx.toolHooks = HookRuntime(hook_specs, env, audit_dir=task_directory, redact=conversation.redact)
+            ctx.toolHooks = HookRuntime(hook_specs, env, audit_dir=session_dir, redact=conversation.redact)
             prompt_hooks_enabled = bool(ctx.toolHooks.matching("UserPromptSubmit", RunCtx(str(cwd))))
         if broker is not None:
             checkpoint_enabled = readCheckpointEnabled(user_root / "settings.json",
@@ -1930,28 +1893,18 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 "override": compat.resolve_env("CLASSIFIER_MODEL", env),
             }
 
-        permissions.bindClassifier(createPermissionClassifier(
-            classifier_context, call_classifier,
-            lambda: permissions.getRules().get("autoMode"), output,
-        ), lambda: session.messages)
-        permissions.bindAudit(sessions_root / selected, env, redact=conversation.redact)
+        def bind_classifier() -> None:
+            permissions.bindClassifier(createPermissionClassifier(
+                classifier_context, call_classifier,
+                lambda: permissions.getRules().get("autoMode"), output,
+            ), lambda: session.messages)
 
-        async def authorize_batch(calls: Sequence[BatchCall]) -> dict[str, bool]:
-            return await permissions.authorizeBatch(calls, executionCwd=Path(ctx.cwd or cwd),
-                                                    workspaceRoot=Path(ctx.executionRoot))
+        bind_classifier()
+        permissions.bindAudit(session_dir, env, redact=conversation.redact)
 
-        ctx.setMode = permissions.setMode
-        ctx.planExitMode = permissions.planExitMode
-        ctx.approveExternalRead, ctx.approveExternalWrite = permissions.approveExternalRead, permissions.approveExternalWrite
-        ctx.onFileWritten = permissions.recordFileWrite
-        ctx.getShellPlan = permissions.getShellPlan
-        ctx.getLinuxShellPlan = permissions.getLinuxShellPlan
-        ctx.protectedSettings = permissions.protectedSettings
-        ctx.authorizeSandboxShell = permissions.authorizeSandboxShell
-        ctx.shellTask = permissions.shellTask
-        ctx.hostRetry = permissions.hostRetry
+        bind_tool_permissions(ctx, permissions)
         handoff = createAgentHandoff(classifier_context, call_classifier, output)
-        ctx.runAgent = createAgentRunner(
+        ctx.runAgent = agent_runner = createAgentRunner(
             session, ctx, registry, permissions, conversation, options, env=env, project_instructions=project_text,
             handoff=handoff,
             definitions=agent_definitions, user_root=user_root,
@@ -1975,28 +1928,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             definition = agent_definitions.get(agent_type)
             return definition is not None and definition.background
 
-        async def launch_agent(agent_request: AgentRequest) -> str:
-            parent_signal = ctx.signal
-            prepared, tree = await prepareAgentDispatch(
-                session, ctx, registry, permissions, options, agent_request, definitions=agent_definitions, env=env,
-                project_instructions=project_text, user_root=user_root, is_async=True,
-            )
-            try:
-                task = await task_manager.launch(
-                    prepared, description=agent_request.task[:50], parent=conversation.current_agent_parent(),
-                    parent_signal=parent_signal, kind="fork" if agent_request.fork else "agent",
-                )
-            except AgentFailure as error:
-                if tree is not None:
-                    raise AgentFailure(await finishAgentWorktree(tree, str(error))) from error
-                raise
-            text = (f"已后台启动子代理(类型 {prepared.definition.agent_type})({task.id});完成后会自动通知你结果。"
-                    "先做其他独立工作，无独立工作时单独调用 TaskWait 等待此 id。")
-            if tree is not None:
-                text += f"\n[同机 Git 工作树：{tree.root}，分支 {tree.branch}。]"
-            return text
-
-        ctx.launchAgent, ctx.agentRunsInBackground = launch_agent, runs_in_background
+        ctx.launchAgent = partial(agent_runner, background=task_manager)
+        ctx.agentRunsInBackground = runs_in_background
 
         async def prepare_continuation(continuation: AgentContinuation) -> PreparedAgentRun:
             prepared: PreparedAgentRun | None = None
@@ -2046,28 +1979,22 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         ctx.sendToTask = task_manager.send
         ctx.resumeAgent = resume_ended_agent
 
-        async def validate_continuation(continuation: AgentContinuation) -> None:
-            nonlocal prepared_continuation
-            if prepared_continuation is not None:
-                await closePreparedAgentMcp(prepared_continuation[1])
-            prepared_continuation = None
-            prepared_continuation = continuation.new_run, await prepare_continuation(continuation)
+        async def prepare_dispatch(continuation: AgentContinuation, pending: AsyncExitStack) -> ContinueAgent:
+            prepared = await prepare_continuation(continuation)
 
-        async def stage_continuation(continuation: AgentContinuation) -> RunRecord:
-            nonlocal prepared_continuation
-            if prepared_continuation is None or prepared_continuation[0] != continuation.new_run:
-                raise ValueError("本次继续缺少已核实的执行现场，未启动。")
-            _, prepared = prepared_continuation
-            prepared_continuation = None
-            record = await task_manager.continue_run(prepared, continuation)
-            return record
+            async def release(_kind: type[BaseException] | None, error: BaseException | None, _trace: object) -> None:
+                try:
+                    await closePreparedAgentMcp(prepared)
+                except BaseException:
+                    if error is None:
+                        raise
+                    error.add_note("清理候选代理的 MCP 连接时发生异常，保留原恢复结果。")
 
-        async def activate_continuation(ref: RunRef) -> None:
-            await task_manager.activate_continuation(ref, wait=bool(args.prompt))
+            pending.push_async_exit(release)
+            return partial(task_manager.continue_run, prepared)
 
-        recovery.validate_continuation = validate_continuation
-        recovery.continue_agent = stage_continuation
-        recovery.activate_continuation = activate_continuation
+        recovery.prepare_dispatch = prepare_dispatch
+        recovery.activate_continuation = partial(task_manager.activate_continuation, wait=bool(args.prompt))
 
         def api_tools() -> list[dict[str, Any]]:
             return apiToolsForMode(registry, "plan" if permissions.getMode() == "plan" else "normal", ctx.lang,
@@ -2109,14 +2036,6 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         background.subscribe(update_terminal_status)
         update_terminal_status()
 
-        async def account_io(operation: Callable[[], Any]) -> Any:
-            task = asyncio.create_task(asyncio.to_thread(operation))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
-
         def list_accounts() -> list[dict[str, Any]]:
             return [{"name": name, "active": name == profile_config.get("activeProfile"),
                      "detail": render_value(f"{profile.get('provider', '')} · {profile.get('model', '')}")}
@@ -2125,13 +2044,12 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         account_mutation = asyncio.Lock()
 
         async def change_account_config(
-            action: str, target: str, build: Callable[[], tuple[ProfilesConfig, ResolvedCredential | None]],
-            after_save: Callable[[], None] | None = None,
-            *, current_turn: Callable[[], bool] | None = None,
+            action: str, target: str, build: Callable[[], ProfilesConfig], selected: ResolvedCredential,
+            after_save: Callable[[], None] | None = None, *, current_turn: Callable[[], bool] | None = None,
             expected_config: ProfilesConfig | None = None,
-            qualify: ResolvedCredential | None = None,
         ) -> bool:
-            nonlocal profile_config, account, account_available, cancelled
+            # 启动已确认凭据。每次变更只产生一个候选连接，预检和持久化成功后公布同一连接。
+            nonlocal profile_config, account, cancelled
             baseline = profile_config if expected_config is None else expected_config
             if current_turn is None:
                 await pause_settled()
@@ -2144,40 +2062,33 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 metadata = profile_config.get("_ruocun", {})
                 if not isinstance(metadata, dict) or not isinstance(metadata.get("credentialOrigins", {}), dict):
                     raise ValueError("账户来源记录格式无效，原配置已保留。")
-                await account_io(lambda: profiles_store.readAccountProfilesForWrite(config_file))
+                await runSessionIO(lambda: profiles_store.readAccountProfilesForWrite(config_file))
                 prepared_model = None
-                if qualify is not None:
+                if action != "remove":
                     offered = api_tools()
-                    prepared_model = await context_manager.prepare_model_change(cast(StreamChatOptions, {
-                        **options, "model": qualify["model"], "baseUrl": qualify["baseUrl"],
-                        "apiKey": qualify["key"], "provider": qualify["provider"], "tools": offered,
-                    }), system_prompt(qualify["model"], offered))
+                    prepared_model = await context_manager.prepare_model_change(
+                        {**options, **model_options(selected["model"], selected), "tools": offered},
+                        system_prompt(selected["model"], offered))
                 call_id = "account-command-" + uuid.uuid4().hex
                 await conversation.intent(call_id, "AccountMutation", json.dumps({"action": action, "target": target}), True)
                 try:
-                    candidate, selected_account = await account_io(build)
-                    await account_io(lambda: profiles_store.saveProfiles(config_file, candidate))
+                    candidate = await runSessionIO(build)
+                    await runSessionIO(lambda: profiles_store.saveProfiles(config_file, candidate))
                     if after_save is not None:
-                        await account_io(after_save)
+                        await runSessionIO(after_save)
                     profile_config = candidate
-                    account_available = selected_account is not None
-                    if selected_account is not None:
-                        conversation.remember_secret(selected_account["key"])
-                        account = selected_account
-                        if prepared_model is not None:
-                            await conversation.change_model(session, prepared_model.model, prepared_model.messages,
-                                previous_model=prepared_model.previous_model, rewrite=prepared_model.rewrite)
-                        else:
-                            session.setModel(account["model"])
-                        ctx.sessionModel = session.model
-                        options.update({"baseUrl": account["baseUrl"], "apiKey": account["key"],
-                                        "provider": account["provider"], "model": session.model})
-                        if prepared_model is None:
-                            await refresh_system_prompt()
-                        permissions.bindClassifier(createPermissionClassifier(
-                            classifier_context, call_classifier,
-                            lambda: permissions.getRules().get("autoMode"), output,
-                        ), lambda: session.messages)
+                    conversation.remember_secret(selected["key"])
+                    account = selected
+                    if prepared_model is not None:
+                        await conversation.change_model(session, prepared_model.model, prepared_model.messages,
+                            previous_model=prepared_model.previous_model, rewrite=prepared_model.rewrite)
+                    else:
+                        session.setModel(account["model"])
+                    ctx.sessionModel = session.model
+                    options.update(model_options(session.model))
+                    if prepared_model is None:
+                        await refresh_system_prompt()
+                    bind_classifier()
                     await conversation.save(session)
                     await conversation.result(call_id, "Account configuration saved; runtime connection follows the confirmed action.")
                     update_terminal_status()
@@ -2191,11 +2102,11 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if name not in baseline.get("profiles", {}):
                 return False
             candidate = profiles_store.setActive(baseline, name)
-            selected_account = await account_io(lambda: credential.resolveCredential(candidate, keychain))
+            selected_account = await runSessionIO(lambda: credential.resolveCredential(candidate, keychain))
             if selected_account is None:
                 return False
-            return await change_account_config("switch", name, lambda: (candidate, selected_account),
-                                               current_turn=current_turn, expected_config=baseline, qualify=selected_account)
+            return await change_account_config("switch", name, lambda: candidate, selected_account,
+                                               current_turn=current_turn, expected_config=baseline)
 
         async def add_account(key: str, name: str | None, provider: Provider,
                               base_url: str | None, selected_model: str | None) -> dict[str, Any]:
@@ -2217,22 +2128,20 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if not validated["ok"]:
                 return validated
 
-            def build() -> tuple[ProfilesConfig, ResolvedCredential | None]:
+            def build() -> ProfilesConfig:
                 candidate, _ = credential.persistKey(profile_config, target, profile, key, keychain,
                                                       prefer_keychain=compat.use_keychain_enabled(env))
-                candidate = {**candidate, "onboardingComplete": True}
-                selected_account = {**profile, "key": key, "source": f"profile:{target}"}
-                return candidate, cast(ResolvedCredential, selected_account)
+                return {**candidate, "onboardingComplete": True}
 
-            await change_account_config("add", target, build,
-                qualify=cast(ResolvedCredential, {**profile, "key": key, "source": f"profile:{target}"}))
+            selected = cast(ResolvedCredential, {**profile, "key": key, "source": f"profile:{target}"})
+            await change_account_config("add", target, build, selected)
             return {"ok": True, "name": target}
 
         def list_models() -> list[dict[str, Any]]:
             if account["baseUrl"] != DEFAULTS[account["provider"]]["baseUrl"]:
                 return [{"model": session.model, "active": True}]
-            models = [row["id"] for row in MODELS_BY_PROVIDER.get(account["provider"], [])]
-            return [{"model": model_id, "active": model_id == session.model} for model_id in models]
+            return [{"model": row["id"], "active": row["id"] == session.model}
+                    for row in MODELS_BY_PROVIDER.get(account["provider"], [])]
 
         async def switch_model(model_id: str) -> str | None:
             name = profile_config.get("activeProfile", "")
@@ -2243,9 +2152,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     and model_id not in {row["model"] for row in list_models()}):
                 return None
             candidate = {**profile_config, "profiles": {**profiles, name: {**profiles[name], "model": model_id}}}
-            selected_account = {**account, "model": model_id}
-            await change_account_config("model", model_id, lambda: (candidate, cast(ResolvedCredential, selected_account)),
-                                        qualify=cast(ResolvedCredential, selected_account))
+            await change_account_config("model", model_id, lambda: candidate, {**account, "model": model_id})
             return f"Model: {model_id}"
 
         async def remove_account(name: str) -> None:
@@ -2263,8 +2170,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                           and isinstance(origin, dict)
                           and origin.get("keyRef") == ref and origin.get("service") == credential.NEW_KEYCHAIN_SERVICE)
             cleanup = (lambda: keychain.delete(credential.NEW_KEYCHAIN_SERVICE, credential.account_for(name))) if native_ref else None
-            current = cast(ResolvedCredential, {**account, "model": session.model})
-            await change_account_config("remove", name, lambda: (candidate, current), cleanup)
+            await change_account_config("remove", name, lambda: candidate, {**account, "model": session.model}, cleanup)
             if was_active:
                 output("当前账户已从配置移除；本进程沿用原连接，请手动切换账户或重启后采用新的配置。")
 
@@ -2302,8 +2208,6 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
             resumed_batches, recovered_batches = recovered_batches, 0
             first_recovered_request = bool(resumed_batches)
-            if not account_available:
-                return TurnResult("failed", "缺少可用账户，请先配置账户。")
             cancelled = ctx.signal = signal_event
             if resumed_batches and claimed_recovery_input is None:
                 if signal_event.is_set() or not permissions.hasAcceptedTask(current_input_id):
@@ -2340,21 +2244,23 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 if signal_event.is_set() or scheduler is None or not scheduler.is_current(generation):
                     shell_pending[stream] = ""
                     return
-                fragments = (shell_pending[stream] + text).split(account["key"])
-                ready = ""
-                if len(fragments) > 1:
-                    ready = "[REDACTED]".join(fragments[:-1]) + "[REDACTED]"
+                key = account["key"]
+                fragments = (shell_pending[stream] + text).split(key)
                 tail = fragments[-1]
-                keep = 0
-                if text:
-                    for length in range(min(len(account["key"]) - 1, len(tail)), 0, -1):
-                        if tail.endswith(account["key"][:length]):
-                            keep = length
-                            break
-                boundary = len(tail) - keep
+                boundary = len(tail)
+                if text and len(key) > 1:
+                    # 仅缓冲可能跨块的最长密钥前缀，空输入用于冲刷余量。
+                    if key.startswith(tail):
+                        boundary = 0
+                    elif (start := tail.find(key[0], max(0, boundary - len(key) + 1))) >= 0:
+                        for length in range(boundary - start, 0, -1):
+                            if tail.endswith(key[:length]):
+                                boundary -= length
+                                break
                 if text and boundary and tail[boundary - 1] == "\r":
-                    boundary -= 1  # Windows 换行的两个字节可能分属两次日志读取。
-                ready += tail[:boundary]
+                    boundary -= 1
+                fragments[-1] = tail[:boundary]
+                ready = "[REDACTED]".join(fragments)
                 shell_pending[stream] = tail[boundary:]
                 if ready:
                     chunk = ready.replace("\r\n", "\n")
@@ -2500,10 +2406,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                             final_attempt_ids.append(row.id)
                             if row.id not in active_clues.sent_ids:
                                 active_clues.sent_ids.add(row.id)
-                                try:
+                                with suppress(OSError, sqlite3.Error, ValueError):  # Retention bookkeeping cannot undo a completed HTTP delivery.
                                     active_clues.project.touch(row.id, row.version)
-                                except (OSError, sqlite3.Error, ValueError):
-                                    pass  # Retention bookkeeping cannot undo a completed HTTP delivery.
                             memory_audit.clue_sent(active_clues.input_id, active_clues.request, row.id, row.source_id,
                                                    active_clues.trigger, active_clues.trigger_call, active_clues.evidence,
                                                    attempt.index, attempt.http_status)
@@ -2522,18 +2426,13 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 if task_clues is not None and message.get("role") == "assistant" and not message.get("tool_calls"):
                     for row in task_clues.sent_rows:
                         memory_audit.clue_action(task_clues.input_id, task_clues.request, row.id, "", "", "no_tool_action")
-                ctx.historySourceRefs = tuple(ref for ref, _ in response_refs if ref.startswith("hr-"))
-                if response_refs:
-                    message["ruocun_history_refs"] = list(response_refs)
+                attachHistoryRefs(ctx, message, response_refs)
 
             try:
                 with wait_scope(background) as control, observationScope(sessionId=selected, identity="main", depth=0), spanScope("turn"):
                     result = await run_turn(
                         session, options, registry, ctx,
-                        authorization=ToolAuthorization(
-                            authorize_batch=authorize_batch,
-                            call_scope=permissions.callScope, permission_mode=permissions.getMode,
-                        ),
+                        authorization=ToolAuthorization.for_run(ctx, permissions, cwd=cwd),
                         request=tracked_request, journal=conversation, api_tools=api_tools,
                         on_boundary=model_boundary, wait_control=control,
                         on_tool_boundary=None if args.no_skills else publish_skills,
@@ -2572,8 +2471,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     )
                 # The scheduler starts its next run only after this one returns; cancellation has already retired this generation.
                 if result.status == "cancelled" or result.status == "complete" and scheduler.is_current(generation):
-                    permissions.endTask()
-                    await permissions.waitForShellRevocation()
+                    await end_task()
                 if scheduler.is_current(generation):
                     await capture_history()
                 if result.status == "complete" and scheduler.is_current(generation):
@@ -2704,7 +2602,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if conversation.blocked or closing or exit_code:
                 return None
             assert scheduler is not None
-            return await scheduler.submit(text, queue_user=queue_deck_user)
+            return await scheduler.submit(text, queue_user=lambda item: queue_human(item, deck_input=True))
 
         deck = await DeckBridge.start(DeckOptions(
             scheduler=scheduler, session=session, runtime=background, cwd=cwd, version=__version__,
@@ -2755,6 +2653,16 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         if not args.no_memory and not args.prompt:
             memory_task = asyncio.create_task(consolidate_at_start(), name="ruocun-memory-consolidation")
 
+        def command_reply(message: str | None, code: int = 0) -> int:
+            if message is not None:
+                output(message)
+            return code
+
+        def restore_failed(message: str) -> int:
+            if not conversation.blocked:
+                output(message)
+            return 74 if conversation.blocked else 1
+
         async def restore_workspace(ref: str, *, rewind_to: int | None = None) -> bool:
             active_checkpoint = checkpointer
             assert active_checkpoint is not None and active_checkpoint.enabled and background is not None
@@ -2767,7 +2675,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             call_id = "workspace-restore-" + uuid.uuid4().hex
             await conversation.intent(call_id, "WorkspaceRestore", json.dumps({"ref": ref, "rewind_to": rewind_to}), True)
             try:
-                restored = bool(await account_io(lambda: active_checkpoint.restore(ref)))
+                restored = bool(await runSessionIO(lambda: active_checkpoint.restore(ref)))
                 if restored and rewind_to is not None:
                     await conversation.replace_context(session, session.messages[:rewind_to])
                 await conversation.result(call_id, "工作区恢复已确认。" if restored else "工作区恢复未执行。")
@@ -2781,35 +2689,29 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             user_indexes = [index for index, item in enumerate(session.messages)
                             if item.get("role") == "user" and not isRuntimeContext(item)]
             if not user_indexes:
-                output("本会话还没有可回退的节点。")
-                return 0
+                return command_reply("本会话还没有可回退的节点。")
             if not args_text:
                 rows = []
                 for ordinal, index in enumerate(user_indexes, 1):
                     content = session.messages[index].get("content")
                     label = content.replace("\n", " ")[:60] if isinstance(content, str) else "[图像附件]"
                     rows.append(f"  {ordinal}. {label}")
-                output("回退到第几条用户消息之前\n" + "\n".join(rows) + "\n用法：/rewind <序号> [code]")
-                return 0
+                return command_reply("回退到第几条用户消息之前\n" + "\n".join(rows) + "\n用法：/rewind <序号> [code]")
             if (len(args_text) > 2 or len(args_text) == 2 and args_text[1] != "code"
                     or not re.fullmatch(r"[0-9]{1,9}", args_text[0]) or not 1 <= int(args_text[0]) <= len(user_indexes)):
-                output(f"用法：/rewind <1–{len(user_indexes)}> [code]")
-                return 2
+                return command_reply(f"用法：/rewind <1–{len(user_indexes)}> [code]", 2)
             target = session.messages[user_indexes[int(args_text[0]) - 1]]
             await pause_settled()
             target_index = next((index for index, item in enumerate(session.messages) if item is target), None)
             if target_index is None:
-                output("对话在暂停时更新，请重新查询回退节点。")
-                return 1
+                return command_reply("对话在暂停时更新，请重新查询回退节点。", 1)
             snapshot = turn_checkpoints.get(id(target))
             retained_refs = [(index, turn_checkpoints[id(item)][1])
                              for index, item in enumerate(session.messages[:target_index])
                              if id(item) in turn_checkpoints]
             if len(args_text) == 2 and checkpointer is not None and checkpointer.enabled and snapshot is not None:
                 if not await restore_workspace(snapshot[1], rewind_to=target_index):
-                    if not conversation.blocked:
-                        output("文件未恢复，对话保留。")
-                    return 74 if conversation.blocked else 1
+                    return restore_failed("文件未恢复，对话保留。")
                 output("文件已恢复到所选节点。回退前状态已另存。")
             else:
                 await conversation.replace_context(session, session.messages[:target_index])
@@ -2821,79 +2723,70 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 turn_checkpoints[id(message)] = (message, ref)
             if broker is not None:
                 await broker.replace_history(render_value([message for message in session.messages if not isRuntimeContext(message)]))
-            output(f"已回退到第 {args_text[0]} 条用户消息之前。")
-            return 0
+            return command_reply(f"已回退到第 {args_text[0]} 条用户消息之前。")
 
-        async def command(name: str, arguments: str) -> tuple[bool, int]:
+        async def command(name: str, arguments: str) -> int | None:
+            """已在本地处理的命令返回退出码，只有 None 继续提交给模型。"""
             nonlocal active, cancelled, theme_background, long_task, preserve_pause, startup_snapshot, memory_text
             args_text = arguments.split()
             text = f"/{name}" + (f" {arguments}" if arguments else "")
             if name == "sandbox":
+                if args_text == ["check"]:
+                    check_message, check_status = await asyncio.to_thread(checkSandbox)
+                    return command_reply(check_message, check_status)
                 if args_text and args_text not in (["on"], ["off"]):
-                    output("用法：/sandbox [on|off]")
-                    return True, 1
+                    return command_reply("用法：/sandbox [on|off|check]", 1)
                 if args_text:
                     async with permission_commands:
                         await pause_settled()
                         args.sandbox = ctx.sandboxEnabled = args_text == ["on"]
                         await refresh_system_prompt(sanitize=True)
-                output(f"受管 Shell 系统沙箱：{'开启' if ctx.sandboxEnabled else '关闭'}。")
-                return True, 0
+                return command_reply(sandboxStatus(ctx.sandboxEnabled))
+            first_arg = args_text[0] if args_text else ""
             if name == "help":
-                output(files("ruocun").joinpath("resources/help.zh-CN.txt").read_text("utf-8"))
-                return True, 0
+                return command_reply(files("ruocun").joinpath("resources/help.zh-CN.txt").read_text("utf-8"))
             if name == "doctor":
                 import shutil
 
                 from ..tui.wakelock import getWakeLockCapability
 
                 command_path = shutil.which("ruocun")
-                output("ruocun doctor:\n"
+                return command_reply("ruocun doctor:\n"
                        f"  ✓ API key 已配置（来源 {account['source']}）\n"
                        + (f"  ✓ ruocun 在 PATH: {command_path}\n" if command_path else "  · PATH未见ruocun；可用python -m ruocun\n")
                        + f"  · 工作区 {cwd} · 模型 {session.model} · {registry.countMcpTools()} 个MCP工具\n"
                        + f"  · SQLite {runtime.version}\n"
-                       + f"  · 受管 Shell 系统沙箱：{'开启' if args.sandbox else '关闭'}\n"
+                       + f"  · {sandboxStatus(args.sandbox)}\n"
                        + "  · " + str(getWakeLockCapability()["reason"]) + "\n"
                        + ("  · Windows 本轮无系统定时后端；会话内/loop另计。" if os.name == "nt" else "  · 系统定时通过crontab，触发依赖机器开机且清醒。"))
-                return True, 0
             if name == "agents":
                 custom = [definition for definition in agent_definitions.values() if definition.source != "built-in"]
-                output("无自定义子代理类型（默认通用子代理可用）。" if not custom else
+                return command_reply("无自定义子代理类型（默认通用子代理可用）。" if not custom else
                        "可用自定义子代理类型：\n" + "\n".join(f"  {item.agent_type} — {item.when_to_use}" for item in custom))
-                return True, 0
-            if name == "accounts":
-                name = "account"
             if name == "Config":
-                output(f"配置:\n  模型 {session.model} · baseUrl {conversation.redact(account['baseUrl'])}"
+                return command_reply(f"配置:\n  模型 {session.model} · baseUrl {conversation.redact(account['baseUrl'])}"
                        f" · 权限模式 {permissions.getMode()}\n  账户 profile {profile_config.get('activeProfile', '(CLI临时)')}"
                        "（/account 管理账户）\n  设置文件:~/.ruocun/settings.json(用户) · "
                        "<项目>/.ruocun/settings.json · .ruocun/settings.local.json\n"
                        "(编辑这些文件改配置;权限规则见 /permissions,MCP 见 ~/.ruocun/mcp.json)")
-                return True, 0
             if name == "hooks":
-                output(hooksReport(hook_specs))
-                return True, 0
+                return command_reply(hooksReport(hook_specs))
             if name == "audit":
                 from ..commands.audit import auditCommand
 
-                output(auditCommand(args_text, sessionsRoot=sessions_root, currentId=selected, redact=conversation.redact))
-                return True, 0
+                return command_reply(auditCommand(args_text, sessionsRoot=sessions_root, currentId=selected, redact=conversation.redact))
             if name == "mcp":
                 if mcp_manager is None:
-                    output("本次 MCP 已禁用。")
-                    return True, 0
-                operation = args_text[0] if args_text else None
-                if operation in {"reconnect", "toggle", "add"}:
-                    if len(args_text) < (3 if operation == "add" else 2):
-                        output("用法：/mcp reconnect <name> | toggle <name> [on|off] | add <name> <command> [args…]")
-                        return True, 2
+                    return command_reply("本次 MCP 已禁用。")
+                if first_arg in {"reconnect", "toggle", "add"}:
+                    if len(args_text) < (3 if first_arg == "add" else 2):
+                        return command_reply("用法：/mcp reconnect <name> | toggle <name> [on|off] | add <name> <command> [args…]", 2)
                     await pause_settled()
                     try:
                         server_name = args_text[1]
-                        if operation == "reconnect":
+                        if first_arg == "reconnect":
                             await mcp_manager.reconnect(server_name)
-                        elif operation == "toggle":
+                        elif first_arg == "toggle":
                             states = mcp_manager.getServerStatus()
                             disabled = next((item.get("disabled", False) for item in states if item["name"] == server_name), False)
                             enabled = args_text[2] == "on" if len(args_text) > 2 else disabled
@@ -2903,86 +2796,67 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                                                         user_root / "mcp.json")
                         ctx.mcpConfigDigest = mcp_manager.executionConfigDigest
                     except Exception:
-                        output("MCP 操作未确认，请核对原生配置和连接状态后再继续。")
-                        return True, 1
+                        return command_reply("MCP 操作未确认，请核对原生配置和连接状态后再继续。", 1)
                 states = mcp_manager.getServerStatus()
-                output("MCP 服务器：\n" + "\n".join(
+                return command_reply("MCP 服务器：\n" + "\n".join(
                     f"  {'⊘' if item.get('disabled') else '✓' if item['ok'] else '✗'} {item['name']} · {item['tools']} 工具"
                     + (f" · {item['error']}" if item.get("error") else "") for item in states) if states
                     else "未配置 MCP 服务器，可在 ~/.ruocun/mcp.json 或项目 .ruocun/mcp.json 配置。")
-                return True, 0
             if name == "session":
-                output(f"当前会话:{selected}\n  标题:{conversation._title}\n  工作区:{cwd}\n"
+                return command_reply(f"当前会话:{selected}\n  标题:{conversation._title}\n  工作区:{cwd}\n"
                        f"  模型:{session.model} · 模式:{session.mode}\n  消息:{len(session.messages)} 条\n"
                        f"  保存版本:{conversation.revision} · 状态:{scheduler.status().state}")
-                return True, 0
             if name == "resume":
                 if len(args_text) > 1:
-                    output("用法:/resume [会话id]")
-                    return True, 2
+                    return command_reply("用法:/resume [会话id]", 2)
                 if not args_text:
                     metas = await asyncio.to_thread(listSessions, sessions_root, str(cwd), runtime=runtime)
-                    output("历史会话(" + str(len(metas)) + "):\n" + "\n".join(
+                    return command_reply("历史会话(" + str(len(metas)) + "):\n" + "\n".join(
                         f"  {meta['id']} — {meta.get('title') or meta.get('summary', '')}"
                         + (" ·未完成" if not meta["done"] else "") for meta in metas[:15])
                            + "\n用 /resume <会话id> 载入其上下文。" if metas else "本工作区无历史会话。")
-                    return True, 0
-                target_id = args_text[0]
-                if target_id == selected:
-                    output("当前已在此会话。")
-                    return True, 0
-                target_state = await asyncio.to_thread(loadState, sessions_root, target_id, runtime=runtime)
+                if first_arg == selected:
+                    return command_reply("当前已在此会话。")
+                target_state = await asyncio.to_thread(loadState, sessions_root, first_arg, runtime=runtime)
                 if target_state is None:
-                    output(f"未找到会话:{target_id}(/resume 看列表)")
-                    return True, 1
+                    return command_reply(f"未找到会话:{first_arg}(/resume 看列表)", 1)
                 if target_state["ownerAlive"] or os.path.normcase(str(Path(target_state["cwd"]).resolve())) != os.path.normcase(str(cwd)):
-                    output("目标会话有活动所有者或不属于当前工作区，未切换。")
-                    return True, 1
+                    return command_reply("目标会话有活动所有者或不属于当前工作区，未切换。", 1)
                 view = await conversation.background_view()
                 if task_manager.running() or any(run.status not in {"completed", "failed", "canceled"} for run in view.runs):
-                    output("仍有运行或待确认任务，请先停止或恢复后再切换。")
-                    return True, 1
+                    return command_reply("仍有运行或待确认任务，请先停止或恢复后再切换。", 1)
                 await pause_settled()
                 await conversation.save(session)
-                args._next_session = target_id
-                output(f"✓ 已选择会话 {target_id}，旧会话关闭后继续写入原会话。")
-                return True, 0
+                args._next_session = first_arg
+                return command_reply(f"✓ 已选择会话 {first_arg}，旧会话关闭后继续写入原会话。")
             if name in {"rename", "branch", "clear"}:
                 if name == "rename" and not args_text:
-                    output(f"用法:/rename <标题>(当前:{conversation._title})")
-                    return True, 2
+                    return command_reply(f"用法:/rename <标题>(当前:{conversation._title})", 2)
                 if name == "clear" and args_text:
-                    output("用法:/clear")
-                    return True, 2
+                    return command_reply("用法:/clear", 2)
                 await pause_settled()
                 if name == "rename":
                     await conversation.rename(session, " ".join(args_text))
-                    output("会话已命名:" + conversation._title)
-                elif name == "branch":
+                    return command_reply("会话已命名:" + conversation._title)
+                if name == "branch":
                     branch_id = await conversation.branch(session, sessions_root, runtime, cwd, title=" ".join(args_text) or None)
-                    output(f"已把当前会话快照分支为 {branch_id}。\n切到该分支上下文:/resume {branch_id}(当前会话不受影响)")
-                else:
-                    await conversation.clear(session)
-                    permissions.endTask()
-                    await permissions.waitForShellRevocation()
-                    ctx.todos.clear()
-                    if broker is not None:
-                        await broker.replace_history(render_value([message for message in session.messages if not isRuntimeContext(message)]))
-                    output("已清空当前上下文；已接纳输入账本和执行记录保留。")
-                return True, 0
+                    return command_reply(f"已把当前会话快照分支为 {branch_id}。\n切到该分支上下文:/resume {branch_id}(当前会话不受影响)")
+                await conversation.clear(session)
+                await end_task()
+                ctx.todos.clear()
+                if broker is not None:
+                    await broker.replace_history(render_value([message for message in session.messages if not isRuntimeContext(message)]))
+                return command_reply("已清空当前上下文；已接纳输入账本和执行记录保留。")
             if name == "archive":
-                output(conversation.redact(await archiveCommand(conversation.worker, args_text)))
-                return True, 0
+                return command_reply(conversation.redact(await archiveCommand(conversation.worker, args_text)))
             if name == "export":
                 export_args = [arg for arg in args_text if arg not in {"--context", "--json"}]
                 if export_args and export_args != ["--format", "json"]:
-                    output("用法：/export [--context] [--format json]")
-                    return True, 0
+                    return command_reply("用法：/export [--context] [--format json]")
                 await pause_settled()
                 file = await conversation.write_export(session, cwd, context="--context" in args_text,
                     json_format="--json" in args_text or bool(export_args))
-                output(f"会话已导出:{file}")
-                return True, 0
+                return command_reply(f"会话已导出:{file}")
             if name in {"goal", "task", "coordinator"}:
                 has_target = name != "coordinator" and bool(args_text)
                 enabled = name == "coordinator" or has_target or not long_task
@@ -2991,24 +2865,20 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     await persist_goal_mode(enabled)
                     long_task = enabled
                 if has_target:
-                    return False, 0
+                    return None
                 if ctx.lang == "en":
-                    output("Long-task mode enabled." if enabled else "Long-task mode disabled.")
-                else:
-                    output("长任务模式已开启。" if enabled else "长任务模式已关闭。")
-                return True, 0
+                    return command_reply("Long-task mode enabled." if enabled else "Long-task mode disabled.")
+                return command_reply("长任务模式已开启。" if enabled else "长任务模式已关闭。")
             if name == "btw":
                 note = " ".join(args_text)
                 if not note:
-                    output("用法：/btw <随手备注>" if ctx.lang == "zh" else "Usage: /btw <note>")
-                    return True, 0
+                    return command_reply("用法：/btw <随手备注>" if ctx.lang == "zh" else "Usage: /btw <note>")
                 await pause_settled()
                 prefix = "[用户备注]" if ctx.lang == "zh" else "[User note]"
                 await conversation.replace_context(session, [*session.messages, {
                     "role": "system", "content": conversation.redact(f"{prefix} {note}"),
                 }], reset_prompt=False)
-                output("已记入上下文，下次回复时可见。" if ctx.lang == "zh" else "Note saved for the next reply.")
-                return True, 0
+                return command_reply("已记入上下文，下次回复时可见。" if ctx.lang == "zh" else "Note saved for the next reply.")
             if name == "tasks":
                 rows = [f"  {task.id} · {task.status} · {task.description}" for task in task_manager.running()]
                 assert shell_manager is not None
@@ -3016,109 +2886,92 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     f"  {task.run_id} · {task.status} · {shellSandboxLabel(task.sandbox_enabled)} · {task.description}"
                     for task in shell_manager.background_tasks()
                 )
-                output(f"后台任务({len(rows)}):\n" + "\n".join(rows) if rows else "无运行中的后台任务。")
-                return True, 0
+                return command_reply(f"后台任务({len(rows)}):\n" + "\n".join(rows) if rows else "无运行中的后台任务。")
             if name == "copy":
                 last_reply = next((message["content"] for message in reversed(session.messages)
                                    if message.get("role") == "assistant" and isinstance(message.get("content"), str)
                                    and message["content"].strip()), None)
                 if last_reply is None:
-                    output("没有可复制的回答。")
-                    return True, 0
+                    return command_reply("没有可复制的回答。")
                 try:
                     await asyncio.to_thread(_copy_to_clipboard, last_reply)
                 except (OSError, ValueError, subprocess.SubprocessError):
-                    output("复制失败，请检查系统剪贴板是否可用。")
-                    return True, 1
-                output(f"已复制最后一条回答到剪贴板({len(last_reply.encode('utf-16-le')) // 2} 字)。")
-                return True, 0
+                    return command_reply("复制失败，请检查系统剪贴板是否可用。", 1)
+                return command_reply(f"已复制最后一条回答到剪贴板({len(last_reply.encode('utf-16-le')) // 2} 字)。")
             if name == "loop":
                 if broker is None:
-                    output("/loop 需要交互式终端会话。")
-                    return True, 2
-                interval = args_text[0] if args_text else "off"
+                    return command_reply("/loop 需要交互式终端会话。", 2)
+                interval = first_arg or "off"
                 if interval == "off":
-                    output(t("ui.loop.stopped" if await scheduler.stop_loop() else "ui.loop.usageFull"))
-                    return True, 0
+                    return command_reply(t("ui.loop.stopped" if await scheduler.stop_loop() else "ui.loop.usageFull"))
                 match = re.fullmatch(r"([0-9]+)([smh])", interval)
                 prompt = " ".join(args_text[1:])
                 if match is None or not prompt:
-                    output(t("ui.loop.usage"))
-                    return True, 2
+                    return command_reply(t("ui.loop.usage"), 2)
                 digits = match[1].lstrip("0")
                 seconds = int(digits) * {"s": 1, "m": 60, "h": 3600}[match[2]] if 0 < len(digits) <= 7 else 0
                 # 在定时器取值边界沿用原有 setInterval 归一化规则。
                 await scheduler.start_loop(seconds if 0 < seconds <= 2_147_483 else .001, prompt)
-                output(t("ui.loop.started", interval, prompt[:40]))
-                return True, 0
+                return command_reply(t("ui.loop.started", interval, prompt[:40]))
             if name == "diff":
                 try:
                     diff = await asyncio.to_thread(gitDiff, cwd, environ=env)
                 except (GitBoundaryError, OSError, UnicodeError):
                     diff = None
-                output("变更文件：\n" + diff if diff else
-                       "无未提交变更。" if diff == "" else "无法读取工作区的 Git 状态。")
-                return True, 0 if diff is not None else 1
+                if diff is None:
+                    return command_reply("无法读取工作区的 Git 状态。", 1)
+                return command_reply("变更文件：\n" + diff if diff else "无未提交变更。")
             if name == "rewind":
-                return True, await rewind(args_text)
+                return await rewind(args_text)
             if name == "restore":
                 if args_text:
-                    output("用法：/restore")
-                    return True, 2
+                    return command_reply("用法：/restore", 2)
                 if checkpointer is None or not checkpointer.enabled:
-                    output("工作区检查点未开启。可在 settings.json 设置 checkpoint.enabled。")
-                    return True, 1
+                    return command_reply("工作区检查点未开启。可在 settings.json 设置 checkpoint.enabled。", 1)
                 await pause_settled()
                 snapshots = await asyncio.to_thread(checkpointer.list)
                 if not snapshots:
-                    output("暂无可回退的工作区检查点。")
-                    return True, 1
+                    return command_reply("暂无可回退的工作区检查点。", 1)
                 restore_target = snapshots[0] if snapshots[0]["label"] == PRE_RESTORE_LABEL else snapshots[min(1, len(snapshots) - 1)]
                 if await restore_workspace(restore_target["ref"]):
-                    output(f"工作区已恢复到 {restore_target['label']}。回退前状态已另存。")
-                    return True, 0
-                if not conversation.blocked:
-                    output("工作区未恢复。请核对检查点和当前文件状态。")
-                return True, 74 if conversation.blocked else 1
+                    return command_reply(f"工作区已恢复到 {restore_target['label']}。回退前状态已另存。")
+                return restore_failed("工作区未恢复。请核对检查点和当前文件状态。")
             if name == "recovery":
                 if isMutatingRecoveryCommand(text):
                     await pause_settled()
                 try:
                     report = await recovery.command(text)
                 except ValueError as error:
-                    output(str(error))
-                    return True, 2
+                    return command_reply(str(error), 2)
                 await task_manager.bind()
-                output(report or "恢复命令格式无效。")
-                return True, 0
-            if name in {"account", "model"}:
+                return command_reply(report or "恢复命令格式无效。")
+            if name in {"account", "accounts", "model"}:
                 result_text: str | None
-                if not args_text and broker is not None or args_text and args_text[0] not in {"list", "ls"}:
+                picker = broker if not args_text else None
+                listing = first_arg in {"list", "ls"}
+                if picker is not None or args_text and not listing:
                     await pause_settled()
                 try:
-                    if name == "account":
-                        if not args_text and broker is not None:
-                            result_text = await runAccountPicker(broker, account_actions)
-                        elif args_text and args_text[0] == "add":
+                    if name != "model":
+                        if picker is not None:
+                            result_text = await runAccountPicker(picker, account_actions)
+                        elif first_arg == "add":
                             if len(args_text) not in {2, 3, 4} or len(args_text) > 2 and args_text[2] not in DEFAULTS:
-                                output("用法：/account add <key> [provider] [name]")
-                                return True, 2
+                                return command_reply("用法：/account add <key> [provider] [name]", 2)
                             added = await add_account(args_text[1], args_text[3] if len(args_text) > 3 else None,
                                                       cast(Provider, args_text[2]) if len(args_text) > 2 else "deepseek",
                                                       None, None)
                             result_text = "账户已添加并切换。" if added["ok"] else "账户校验失败。"
-                        elif len(args_text) == 2 and args_text[0] == "switch":
-                            result_text = "账户已切换。" if await switch_account(args_text[1]) else "账户不可用。"
-                        elif len(args_text) == 2 and args_text[0] == "rm":
+                        elif (len(args_text) == 2 and first_arg == "switch") or (len(args_text) == 1 and not listing):
+                            result_text = "账户已切换。" if await switch_account(args_text[-1]) else "账户不可用。"
+                        elif len(args_text) == 2 and first_arg == "rm":
                             await remove_account(args_text[1])
                             result_text = "账户已移除。"
-                        elif len(args_text) == 1 and args_text[0] not in {"list", "ls"}:
-                            result_text = "账户已切换。" if await switch_account(args_text[0]) else "账户不可用。"
                         else:
                             result_text = "\n".join(str(row["name"]) + (" *" if row["active"] else "") for row in list_accounts())
-                    elif not args_text and broker is not None:
+                    elif picker is not None:
                         result_text = await runModelPicker(
-                            broker, list_models, switch_model,
+                            picker, list_models, switch_model,
                             (lambda: fetchModels(account["baseUrl"], account["key"]))
                             if account["baseUrl"] != DEFAULTS[account["provider"]]["baseUrl"] else None,
                         )
@@ -3126,94 +2979,79 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         models = [row["model"] for row in list_models()]
                         index = models.index(session.model) if session.model in models else -1
                         result_text = await switch_model(models[(index + 1) % len(models)]) if models else "模型不可用。"
-                    elif len(args_text) == 1 and args_text[0] not in {"list", "ls"}:
-                        result_text = await switch_model(args_text[0]) or "模型不可用。"
+                    elif len(args_text) == 1 and not listing:
+                        result_text = await switch_model(first_arg) or "模型不可用。"
                     else:
                         result_text = "\n".join(str(row["model"]) for row in list_models())
                 except (OSError, ValueError, RuntimeError) as error:
                     output("账户操作未完成，原记录与现场保留。" + f"（{type(error).__name__}）")
-                    return True, 74 if conversation.blocked else 1
-                if result_text:
-                    output(result_text)
-                return True, 0
+                    return 74 if conversation.blocked else 1
+                return command_reply(result_text or None)
             if name == "lang":
                 target = args_text[0] if len(args_text) == 1 else None
                 if len(args_text) > 1 or target is not None and target not in {"zh", "en"}:
-                    output("Usage: /lang [zh|en]" if ctx.lang == "en" else "用法：/lang [zh|en]")
-                    return True, 2
+                    return command_reply("Usage: /lang [zh|en]" if ctx.lang == "en" else "用法：/lang [zh|en]", 2)
                 language: Literal["zh", "en"] = (
                     cast(Literal["zh", "en"], target) if target is not None else
                     "en" if getLang() == "zh" else "zh")
                 try:
                     switchLang(language, userRoot=user_root)
                 except (OSError, ValueError, RuntimeError):
-                    output("Language setting could not be confirmed." if ctx.lang == "en" else "语言设置未确认，原记录已保留。")
-                    return True, 1
+                    return command_reply("Language setting could not be confirmed." if ctx.lang == "en" else "语言设置未确认，原记录已保留。", 1)
                 ctx.lang = language
                 options["tools"] = api_tools()
                 if broker is not None:
                     broker.set_language(language)
-                output("Language switched to English." if language == "en" else "语言已切换为中文。")
-                return True, 0
+                return command_reply("Language switched to English." if language == "en" else "语言已切换为中文。")
             if name == "theme":
                 current_background = broker.background if broker is not None else theme_background
                 theme_background = "light" if current_background == "dark" else "dark"
                 if broker is not None:
                     broker.set_theme(theme_background)
-                output(f"Theme: {theme_background}" if ctx.lang == "en" else f"主题：{theme_background}")
-                return True, 0
+                return command_reply(f"Theme: {theme_background}" if ctx.lang == "en" else f"主题：{theme_background}")
             if name == "files":
                 read_files = ctx.readFiles.copy()
                 ordered = [path for path in tuple(ctx.readMeta) if path in read_files]
                 ordered.extend(sorted(read_files.difference(ordered)))
-                output(filesReport(str(cwd), ordered))
-                return True, 0
+                return command_reply(filesReport(str(cwd), ordered))
             if name == "memory":
-                if (args.prompt and args_text[:1] == ["project"] and isMutatingMemoryCommand(text)
+                mutates_memory = isMutatingMemoryCommand(text)
+                if (args.prompt and args_text[:1] == ["project"] and mutates_memory
                         and args.project_memory_write is None):
-                    output("项目记忆的批处理写入需要显式指定 --project-memory-write 和当前工作区。")
-                    return True, 1
-                if isMutatingMemoryCommand(text):
+                    return command_reply("项目记忆的批处理写入需要显式指定 --project-memory-write 和当前工作区。", 1)
+                if mutates_memory:
                     await pause_settled()
                 try:
                     history_command = args_text[:2] == ["project", "history"]
                     command_root = cwd if history_command else Path(ctx.cwd or ctx.workspaceRoot).resolve()
-                    command_project = project_memory if command_root == cwd else ProjectMemory(
-                        user_root, command_root, source_readable=readable_clue, command_readable=permissions.mayRecallTestCommand)
-                    command_store = memory_store if command_root == cwd else MemoryStore(command_root, user_root, compat.DEFAULT_COMPATIBILITY)
+                    command_project, command_store = workspace_memory(command_root)
                     enabling = args_text == ["project", "enable"] and not command_project.enabled
                     history_enabling = args_text[:3] == ["project", "history", "enable"] and not HistoryStore(command_project).enabled
                     handled = await projectCommand(text, command_project, command_store, runtime,
                                                    redact_query=conversation.redact)
                     if handled is None:
                         handled = await memoryCommand(text, command_store, project=command_project)
-                    if enabling and command_root == cwd and command_project.enabled and not args.no_memory:
+                    project_started = enabling and command_root == cwd and command_project.enabled
+                    if (project_started or history_enabling and command_root == cwd and project_history_store.enabled) and not args.no_memory:
                         register_memory_tools()
                         options["tools"] = api_tools()
-                        startup_snapshot = await buildStartupMemorySnapshot(memory_store, tracked=True, project=project_memory)
-                        memory_text = startup_snapshot.text
-                        await refresh_system_prompt()
-                    elif history_enabling and command_root == cwd and project_history_store.enabled and not args.no_memory:
-                        register_memory_tools()
-                        options["tools"] = api_tools()
+                        if project_started:
+                            startup_snapshot = await buildStartupMemorySnapshot(memory_store, tracked=True, project=project_memory)
+                            memory_text = startup_snapshot.text
+                            await refresh_system_prompt()
                 except Exception:
-                    output("记忆操作结果未确认，现场已保留；请先核对原生记忆目录。")
-                    return True, 1
-                if handled:
-                    output(handled)
-                return True, 0
+                    return command_reply("记忆操作结果未确认，现场已保留；请先核对原生记忆目录。", 1)
+                return command_reply(handled or None)
             if name in {"cost", "usage", "context", "context-window", "status", "effort", "compact"}:
                 if name == "status":
                     observation = obsStatus()
                     output(f"观测：{'开启' if observation['on'] else '请求开启但已降级关闭' if observation['requested'] else '关闭'}"
                            + (f" · {observation['endpoint']}" if observation['endpoint'] else ""))
-                mutating = name == "compact" or name == "effort" and bool(args_text) and args_text[0] in {"low", "medium", "high", "max"}
+                mutating = name == "compact" or name == "effort" and first_arg in {"low", "medium", "high", "max"}
                 if name == "context-window" and args_text:
-                    try:
-                        parseContextWindow(args_text[0])
-                    except ValueError:
-                        pass  # 参数错误只影响本次反馈，已确认的排队输入继续保留。
-                    else:
+                    # 参数错误只影响本次反馈，已确认的排队输入继续保留。
+                    with suppress(ValueError):
+                        parseContextWindow(first_arg)
                         mutating = True
                 try:
                     async with scheduler.preserve_wait() if name == "compact" else nullcontext(False) as waiting:
@@ -3232,7 +3070,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     preserve_pause = True
                     await scheduler.stop_loop()
                     output("压缩未确认，原上下文保留，本轮已停止；可修复后重试。")
-                    return True, 74 if conversation.blocked else 1
+                    return 74 if conversation.blocked else 1
                 if handled:
                     output(handled)
                 if name == "status":
@@ -3240,7 +3078,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     output(f"执行状态：{status.state}；排队输入：{status.queued}")
                     output((f"Long-task mode: {'on' if long_task else 'off'}" if ctx.lang == "en"
                             else f"长任务模式：{'开启' if long_task else '关闭'}"))
-                return True, 0
+                return 0
             if name in {"mode", "plan", "bypass", "yolo", "permissions"}:
                 async with permission_commands:
                     command_text = text
@@ -3248,7 +3086,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         choices = {t("mode." + mode): mode for mode in ("default", "auto", "bypassPermissions", "plan")}
                         selected_mode = await broker.ask_choice(t("cmd.mode"), list(choices))
                         if selected_mode is None or selected_mode not in choices:
-                            return True, 0
+                            return 0
                         command_text = "/mode " + choices[selected_mode]
                     mutating = permissions.isMutatingCommand(command_text)
                     if mutating:
@@ -3258,38 +3096,31 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         output(handled)
                     if mutating:
                         await conversation.save(session)
-                return True, 0
+                return 0
             if name == "skills":
                 if not args_text and broker is not None:
                     await pause_settled()
-                    result = await broker.pick_skills(skill_controls)
-                    if result:
-                        output(result)
-                    return True, 0
-                if len(args_text) >= 2 and args_text[0] in {"on", "off"}:
+                    return command_reply(await broker.pick_skills(skill_controls) or None)
+                if len(args_text) >= 2 and first_arg in {"on", "off"}:
                     await pause_settled()
-                    skill_controls.setSkillEnabled(args_text[1], args_text[0] == "on")
-                    output(f"已{'启用' if args_text[0] == 'on' else '禁用'}技能 {args_text[1]}；重启生效。")
-                elif len(args_text) >= 2 and args_text[0] in {"bundled", "installed", "all"} and args_text[1] in {"on", "off"}:
+                    enabled = first_arg == "on"
+                    skill_controls.setSkillEnabled(args_text[1], enabled)
+                    return command_reply(f"已{'启用' if enabled else '禁用'}技能 {args_text[1]}；重启生效。")
+                if len(args_text) >= 2 and first_arg in {"bundled", "installed", "all"} and args_text[1] in {"on", "off"}:
                     await pause_settled()
-                    skill_controls.batchSkills(args_text[0], args_text[1] == "on")
-                    output("技能设置已保存；重启生效。")
+                    skill_controls.batchSkills(first_arg, args_text[1] == "on")
+                    return command_reply("技能设置已保存；重启生效。")
                 elif args_text:
-                    output("用法：/skills on|off <名>；/skills bundled|installed|all on|off；不带参数查看。")
-                    return True, 2
-                else:
-                    output("启动技能目录（开关重启生效；动态和新安装技能可直接调用）：\n" + "\n".join(
-                        f"{'on' if row['on'] else 'off'} /{row['name']} · {row['source']} · {row['detail']}"
-                        for row in skill_controls.listSkills()))
-                return True, 0
+                    return command_reply("用法：/skills on|off <名>；/skills bundled|installed|all on|off；不带参数查看。", 2)
+                return command_reply("启动技能目录（开关重启生效；动态和新安装技能可直接调用）：\n" + "\n".join(
+                    f"{'on' if row['on'] else 'off'} /{row['name']} · {row['source']} · {row['detail']}"
+                    for row in skill_controls.listSkills()))
             builtin = runBuiltinCommand(name, " ".join(args_text), lang=getLang())
             if builtin is not None and "output" in builtin:
-                output(builtin["output"])
-                return True, 0
-            if projected_input(text) is not None:
-                return False, 0
-            output("未知命令；用 ruocun --help 查看当前支持的命令。")
-            return True, 2
+                return command_reply(builtin["output"])
+            if builtin is not None or findUserInvocableSkill(skills, name) is not None:
+                return None
+            return command_reply("未知命令；用 ruocun --help 查看当前支持的命令。", 2)
 
         first = " ".join(args.prompt)
         if managed_deck:
@@ -3330,19 +3161,16 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     break
                 continue
             if parsed_command is not None:
-                handled, code = await command(*parsed_command)
-                if handled:
+                if (code := await command(*parsed_command)) is not None:
                     update_terminal_status()
-                    if args._next_session is not None:
-                        return code
-                    if args.prompt:
+                    if args._next_session is not None or args.prompt:
                         return code
                     if conversation.blocked:
                         return 74
                     continue
             try:
                 content = await prepareImageInput(text, model=session.model, cwd=cwd, notice=output)
-                item = await scheduler.submit(content, queue_user=queue_terminal_user)
+                item = await scheduler.submit(content, queue_user=queue_human)
             except Exception as exc:
                 cancel_approval()
                 if broker is not None:
@@ -3397,12 +3225,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         finally:
             try:
                 try:
-                    try:
-                        if prepared_continuation is not None:
-                            await closePreparedAgentMcp(prepared_continuation[1])
-                    finally:
-                        if tasks is not None:
-                            await tasks.close()
+                    if tasks is not None:
+                        await tasks.close()
                 finally:
                     try:
                         observer_stop.set()

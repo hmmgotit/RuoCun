@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import json
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Iterator, TypeVar
 
 from .contract import StoreError
 
@@ -24,7 +26,7 @@ class CommitUnconfirmedError(StoreError):
     """提交调用报错，数据库是否已提交仍待确认。"""
 
 
-def connect_database(path: Any, readonly: bool = False) -> "sqlite3.Connection":
+def connect_database(path: Any, readonly: bool = False, *, cache_statements: bool = True) -> "sqlite3.Connection":
     """在调用方已核验的 SQLite 运行库上打开连接。
 
     禁用隐式事务，忙等待三秒。保留 sqlite3 默认的线程检查，由创建连接的存储线程继续使用它。
@@ -32,68 +34,66 @@ def connect_database(path: Any, readonly: bool = False) -> "sqlite3.Connection":
     import sqlite3
 
     target = f"{Path(path).resolve().as_uri()}?mode=ro" if readonly else str(path)
-    con = sqlite3.connect(
+    return sqlite3.connect(
         target,
         timeout=3.0,
         isolation_level=None,
         check_same_thread=True,
         uri=readonly,
+        cached_statements=128 if cache_statements else 0,  # CPython 3.11 的默认值为 128。
     )
-    return con
 
 
 def configure_connection(con: "sqlite3.Connection") -> dict[str, Any]:
     """配置并读回 WAL、FULL 同步、三秒忙等待和外键检查。"""
-    con.execute("PRAGMA busy_timeout=3000")
-    con.execute("PRAGMA foreign_keys=ON")
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA synchronous=FULL")
-    journal = str(con.execute("PRAGMA journal_mode").fetchone()[0])
-    synchronous = int(con.execute("PRAGMA synchronous").fetchone()[0])
-    busy_timeout = int(con.execute("PRAGMA busy_timeout").fetchone()[0])
-    foreign_keys = int(con.execute("PRAGMA foreign_keys").fetchone()[0])
-    config = {
-        "journal_mode": journal,
-        "synchronous": synchronous,
-        "busy_timeout": busy_timeout,
-        "foreign_keys": foreign_keys,
-    }
-    if journal != "wal" or synchronous != 2 or busy_timeout != 3000 or foreign_keys != 1:
+    for setting in ("PRAGMA busy_timeout=3000", "PRAGMA foreign_keys=ON",
+                    "PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL"):
+        con.execute(setting)
+    expected: dict[str, str | int] = {"journal_mode": "wal", "synchronous": 2, "busy_timeout": 3000, "foreign_keys": 1}
+    config = {name: type(value)(con.execute(f"PRAGMA {name}").fetchone()[0]) for name, value in expected.items()}
+    if config != expected:
         raise StoreError("SQLite 持久配置未生效（WAL/FULL/busy3000/foreign_keys）。")
     return config
+
+
+# 会话和原文归档共用元数据表。写入端分别序列化，保留对非有限浮点数的不同约束。
+_UPSERT_META = "INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET json=excluded.json"
+
+
+def _read_meta(con: sqlite3.Connection | sqlite3.Cursor, key: str) -> Any:
+    row = con.execute("SELECT json FROM meta WHERE key=?", (key,)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def transaction(
     con: "sqlite3.Connection", body: Callable[[], _T], *, readonly: bool = False,
 ) -> _T:
+    with _transaction(con, readonly=readonly):
+        return body()
+
+
+@contextmanager
+def _transaction(con: sqlite3.Connection, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
     """显式开启、提交或回滚写事务，并区分各阶段的失败。
 
     事务体抛出异常时先回滚，回滚失败则附带原错抛出 RollbackError。提交阶段报错时抛出 CommitUnconfirmedError，由调用方核查原事务状态。
     """
     con.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
+    committing = False
     try:
-        value = body()
+        yield con
+        committing = True
+        con.execute("COMMIT")
     except BaseException as original:
         try:
             con.execute("ROLLBACK")
         except BaseException as rollback_error:
-            raise RollbackError(
-                f"事务体失败且 ROLLBACK 也失败：{rollback_error}"
-            ) from original
+            if committing:
+                raise CommitUnconfirmedError(f"COMMIT 结果未确认且 ROLLBACK 也失败：{rollback_error}") from original
+            raise RollbackError(f"事务体失败且 ROLLBACK 也失败：{rollback_error}") from original
+        if committing:
+            raise CommitUnconfirmedError("COMMIT 结果未确认：不得推断已提交或已回滚，须用同一操作身份读回。") from original
         raise
-    try:
-        con.execute("COMMIT")
-    except BaseException as commit_error:
-        try:
-            con.execute("ROLLBACK")
-        except BaseException as rollback_error:
-            raise CommitUnconfirmedError(
-                f"COMMIT 结果未确认且 ROLLBACK 也失败：{rollback_error}"
-            ) from commit_error
-        raise CommitUnconfirmedError(
-            "COMMIT 结果未确认：不得推断已提交或已回滚，须用同一操作身份读回。"
-        ) from commit_error
-    return value
 
 
 __all__ = [

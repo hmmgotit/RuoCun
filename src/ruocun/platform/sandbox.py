@@ -217,7 +217,10 @@ def sandboxSpawn(command: str, cwd: str, disableSandbox: bool = False, *,
             return {"error": "找不到 sandbox-exec，受管 Shell 命令未执行。"}
         if privateLoopback:
             return {"error": "macOS Seatbelt 不支持同次运行私有回环，命令未执行。"}
-        private_inputs = tuple(p for item in roots for p in privateWorkspaceInputs(Path(item))) if current == sys.platform else ()
+        try:
+            private_inputs = tuple(p for item in roots for p in privateWorkspaceInputs(Path(item))) if current == sys.platform else ()
+        except OSError:
+            return {"error": "无法完整检查项目凭据，命令未执行。"}
         if any(path.is_symlink() for path in private_inputs):
             return {"error": "项目凭据入口包含符号链接，无法冻结遮蔽目标，命令未执行。"}
         private_inputs += tuple(Path(item).resolve() for item in protectedSettings)
@@ -236,7 +239,9 @@ def sandboxSpawn(command: str, cwd: str, disableSandbox: bool = False, *,
         try:
             masks = {path: directory for item in roots for path, directory in
                      linuxPrivateInputs(Path(item), protectedSettings).items()} if current == sys.platform else {}
-        except (ValueError, OSError) as error:
+        except OSError:
+            return {"error": "无法完整检查项目凭据，命令未执行。"}
+        except ValueError as error:
             return {"error": f"无法保护项目凭据或规则文件，命令未执行：{error}"}
         private = [(str(path), directory) for path, directory in masks.items()]
         mounts = tuple((item, item) for item in roots)
@@ -255,10 +260,11 @@ def sandboxExecutionPlan(plan: ShellExecutionPlan, disableSandbox: bool = False,
         from .windows.wsl import sandboxWslPlan
         return sandboxWslPlan(plan)
     if sys.platform == "win32":
-        from .sandbox_policy import canonical, createSandboxPolicy, sandboxEnvironment
+        from .sandbox_policy import canonical, createSandboxPolicy
         from .windows.sandbox import (
             WindowsSandboxError,
             validateWindowsSandbox,
+            windowsLaunchValues,
             windowsSandboxExecutionPlan,
         )
         if plan.privateLoopback:
@@ -273,7 +279,9 @@ def sandboxExecutionPlan(plan: ShellExecutionPlan, disableSandbox: bool = False,
             roots = sandboxDirectories(plan.workspaceRoot or policy.writableRoots[0], plan.cwd,
                                        plan.additionalWriteDirectories or policy.writableRoots[1:], plan.protectedSettings)
             policy = replace(policy, writableRoots=tuple(map(str, roots)))
-            environment = sandboxEnvironment(dict(plan.environment), policy)
+            environment, _ = windowsLaunchValues(
+                dict(plan.environment), policy.stateRoot, policy.tempRoot, policy.cacheRoot,
+            )
             frozen = replace(plan, environment=tuple(sorted(environment.items())), sandbox=policy)
             return windowsSandboxExecutionPlan(
                 frozen, executable=policy.executable, stateRoot=policy.stateRoot,
@@ -294,3 +302,64 @@ def sandboxExecutionPlan(plan: ShellExecutionPlan, disableSandbox: bool = False,
         return plan
     environment = _posix_environment(dict(plan.environment), temporary)
     return replace(plan, argv=argv, commandLine=None, environment=tuple(sorted(environment.items())))
+
+
+def sandboxStatus(enabled: bool) -> str:
+    location = "获准命令在宿主运行" if not enabled else f"已选择 {_backend()}，可用性待实际启动确认"
+    return f"受管 Shell 系统沙箱：{'开启' if enabled else '关闭'}。{location}。权限审批独立。用 /sandbox check 自检。"
+
+
+def _backend() -> str:
+    return {"win32": "Windows MXC", "darwin": "macOS Seatbelt", "linux": "Linux Bubblewrap"}.get(sys.platform, "未知后端")
+
+
+def checkSandbox() -> tuple[str, int]:
+    """仅在用户要求时，用新建的空项目验证一次真实启动，不改变会话或执行用户命令。"""
+    import threading
+    from contextlib import ExitStack
+
+    from .process_tree import (
+        ShellLaunchRejected,
+        ShellLaunchUnconfirmed,
+        run_foreground_plan,
+    )
+    from .sandbox_policy import createSandboxPolicy
+    from .shell_plan import buildShellPlan
+
+    label = _backend() + " 自检"
+    try:
+        with tempfile.TemporaryDirectory(prefix="ruocun-check-") as home, ExitStack() as cleanup:
+            work = Path(home, "work")
+            work.mkdir()
+            env: dict[str, str] = {}
+            policy = createSandboxPolicy(work)
+            if policy is not None:
+                from .windows import systemDirectory
+
+                binary = systemDirectory()
+                env.update(SYSTEMROOT=str(binary.parent), WINDIR=str(binary.parent), PATH=str(binary),
+                           COMSPEC=str(binary / "cmd.exe"), HOME=home, USERPROFILE=home, RUOCUN_MXC_EXEC=policy.executable)
+            elif sys.platform == "darwin":
+                cleanup.callback(Path(_mac_temporary(str(work.resolve()))).rmdir)
+            raw = buildShellPlan("echo ruocun_sandbox_ok", str(work), environ=env, analyze=False)
+            plan = sandboxExecutionPlan(replace(raw, workspaceRoot=raw.cwd, timeoutMs=10000))
+            result = run_foreground_plan(plan, threading.Event())
+    except ShellLaunchUnconfirmed as error:
+        if error.mxc_psec_denied:
+            return f"{label}启动未确认。策略探测通过，Windows 拒绝创建进程隔离环境（0x80070005）。未回退到宿主。", 1
+        return f"{label}启动未确认。未回退到宿主。", 1
+    except ShellLaunchRejected:
+        return f"{label}被拒绝，检查命令未启动。", 1
+    except (OSError, ValueError, RuntimeError) as error:
+        if sys.platform == "win32":
+            from .windows.sandbox import MXC_VERSION, MXCExecutableError
+
+            if isinstance(error.__cause__, MXCExecutableError):
+                return (f"{label}未通过。请用 RUOCUN_MXC_EXEC 指定微软官方 {MXC_VERSION} x64 "
+                        "wxc-exec.exe 的绝对路径并核对 SHA256。"), 1
+        return f"{label}未通过，请检查后端安装和临时目录权限。", 1
+    if result.aborted or result.timedOut:
+        return f"{label}超时或已取消。", 1
+    if result.code or result.stdout.rstrip("\r\n") != "ruocun_sandbox_ok":
+        return f"{label}未通过，退出状态或回显异常。", 1
+    return f"{label}通过。仅验证了空目录中的隔离启动，具体项目仍需单独校验。", 0

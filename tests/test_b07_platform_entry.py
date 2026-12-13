@@ -69,6 +69,7 @@ def _exercise_turn_locks(tmp_path, patch, sandbox_option):
         "provider": "deepseek", "model": "synthetic-power-model", "key": "synthetic-power-key",
         "baseUrl": "http://127.0.0.1:1/v1"}}}), encoding="utf-8")
     locks, entered = [], []
+    patch.setattr(runtime, "checkSandbox", lambda: ("synthetic-isolation-check", 1))
 
     class Lock:
         status = "requested"
@@ -139,6 +140,8 @@ def _exercise_turn_locks(tmp_path, patch, sandbox_option):
                 await until(lambda: "RuoCun ·" in "".join(output.parts))
                 pipe.send_text("/doctor\r")
                 await until(lambda: f"受管 Shell 系统沙箱：{sandbox_status}" in "".join(output.parts))
+                pipe.send_text("/sandbox check\r")
+                await until(lambda: "synthetic-isolation-check" in "".join(output.parts))
                 assert not locks  # Idle REPL must not acquire a session-long lock.
                 for index in range(3):
                     if index == 1:

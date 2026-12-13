@@ -7,19 +7,16 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 import math
+from bisect import bisect_left
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, NotRequired, TypedDict
 
 from ..client.types import ChatMessage, ContentPart
+from ..json_codec import sortedJson
+from ..utf16 import utf16_length
 from .compaction_policy import estimateRequestTokens
-
-
-def _jsLength(text: str) -> int:
-    """按 UTF-16 代码单元计数，与 JavaScript 的 String.length 一致。"""
-    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
 def estimateTokens(messages: list[ChatMessage]) -> int:
@@ -28,14 +25,14 @@ def estimateTokens(messages: list[ChatMessage]) -> int:
     for message in messages:
         content = message.get("content")
         if isinstance(content, str):
-            chars += _jsLength(content)
+            chars += utf16_length(content)
         elif isinstance(content, list):
             for part in content:
-                chars += _jsLength(part["text"]) if part["type"] == "text" else 100
+                chars += utf16_length(part["text"]) if part["type"] == "text" else 100
         if message["role"] == "assistant" and message.get("tool_calls"):
             for call in message["tool_calls"]:
-                chars += _jsLength(call["function"]["name"])
-                chars += _jsLength(call["function"]["arguments"])
+                chars += utf16_length(call["function"]["name"])
+                chars += utf16_length(call["function"]["arguments"])
     return math.ceil(chars / 3)
 
 
@@ -71,21 +68,13 @@ class CompactionCandidate:
     status: Literal["unchanged", "pruned", "summarized"]
 
 
+def _system_prefix(message: ChatMessage, prefix: str | tuple[str, ...]) -> bool:
+    content = message.get("content")
+    return message.get("role") == "system" and isinstance(content, str) and content.startswith(prefix)
+
+
 def _isSummary(message: ChatMessage) -> bool:
-    content = message.get("content")
-    return (message.get("role") == "system" and isinstance(content, str)
-            and content.startswith(("[早期对话摘要", "<compacted-summary>")))
-
-
-def _isTodo(message: ChatMessage) -> bool:
-    content = message.get("content")
-    return message.get("role") == "system" and isinstance(content, str) and content.startswith("[当前任务清单]")
-
-
-def _isHook(message: ChatMessage) -> bool:
-    content = message.get("content")
-    return (message.get("role") == "system" and isinstance(content, str)
-            and content.startswith("[[ruocun:session-start-hook]]\n"))
+    return _system_prefix(message, ("[早期对话摘要", "<compacted-summary>"))
 
 
 def _balancedCuts(messages: list[ChatMessage]) -> list[bool]:
@@ -115,8 +104,7 @@ def _archiveId(messages: list[ChatMessage], indices: tuple[int, ...], kind: str,
     callback = opts.get("archiveIdForRange")
     if callback is not None:
         return callback(indices, kind)
-    raw = json.dumps({"kind": kind, "indices": indices, "messages": [messages[i] for i in indices]},
-                     ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    raw = sortedJson({"kind": kind, "indices": indices, "messages": [messages[i] for i in indices]})
     return hashlib.sha256(raw.encode("utf-8", errors="backslashreplace")).hexdigest()[:16]
 
 
@@ -196,24 +184,35 @@ async def buildCompaction(
     threshold = opts.get("thresholdTokens")
     working, pruned = _pruneTools(messages, opts) if threshold is None or before >= threshold else (messages, {})
 
-    def pruned_candidate() -> CompactionCandidate:
-        kept = [index for index, message in enumerate(working) if not _isTodo(message)]
-        result = [working[index] for index in kept]
-        origins: list[int | None] = [None if index in pruned else index for index in kept]
-        replacements = tuple(CompactionReplacement("prune", new_index, (old_index,), pruned[old_index])
-                             for new_index, old_index in enumerate(kept) if old_index in pruned)
+    result: list[ChatMessage] = []
+    origins: list[int | None] = []
+    replacements: list[CompactionReplacement] = []
+
+    def append_tail(indices: list[int]) -> None:
+        for index in indices:
+            if index in pruned:
+                replacements.append(CompactionReplacement("prune", len(result), (index,), pruned[index]))
+                origins.append(None)
+            else:
+                origins.append(index)
+            result.append(working[index])
         if pinned and pinned.strip():
             result.append({"role": "system", "content": f"[当前任务清单]\n{pinned}"})
             origins.append(None)
+
+    def pruned_candidate() -> CompactionCandidate:
+        append_tail([i for i, msg in enumerate(working) if not _system_prefix(msg, "[当前任务清单]")])
         after = price(result)
         if after >= before:
             raise CompactionError("工具裁剪未降低请求压力，原上下文保留。")
-        return CompactionCandidate(result, tuple(origins), replacements, before, after, "pruned")
+        return CompactionCandidate(result, tuple(origins), tuple(replacements), before, after, "pruned")
 
     if pruned and (threshold is None or price(working) < threshold):
         return pruned_candidate()
-    anchors = [0, *(i for i, item in enumerate(messages[1:], 1) if _isHook(item))]
-    history = [i for i, item in enumerate(messages) if i not in anchors and not _isTodo(item)]
+    anchors = {i: None for i, msg in enumerate(messages)
+               if i == 0 or _system_prefix(msg, "[[ruocun:session-start-hook]]\n")}
+    history = [i for i, msg in enumerate(messages)
+               if i not in anchors and not _system_prefix(msg, "[当前任务清单]")]
     if not history or len(history) == 1 and _isSummary(messages[history[0]]):
         return unchanged()
     retain = opts.get("retainTokens", max(1, math.floor(before * .16)))
@@ -232,13 +231,9 @@ async def buildCompaction(
             cut = min(cut, index)
     while cut > 0 and not balanced[cut]:
         cut -= 1
-    selected = tuple(index for index in history if index < cut)
-    if not selected:
-        if pruned:
-            return pruned_candidate()
-        if "thresholdTokens" in opts and before >= opts["thresholdTokens"]:
-            raise CompactionError("没有可安全压缩的旧区段，原上下文保留。")
-        return unchanged()
+    keep_from = bisect_left(history, cut)
+    if not keep_from:
+        return pruned_candidate() if pruned else unchanged()
     # 摘要请求沿用原始的连续前缀，让模型服务有机会命中缓存。
     # 裁剪旧消息和移动控制锚点只应用到压缩后的模型上下文。
     summary_sources = tuple(range(cut))
@@ -250,18 +245,15 @@ async def buildCompaction(
     archive_id = _archiveId(messages, summary_sources, "summary", opts)
     checkpoint: ChatMessage = {"role": "system", "content":
         f"[早期对话摘要]\n{summary}\n[原文归档:{archive_id}；需要细节时用 ArchiveRead。]"}
-    if price([checkpoint]) >= price([messages[index] for index in selected]):
+    if price([checkpoint]) >= price([messages[index] for index in history[:keep_from]]):
         raise CompactionError("摘要未严格缩小被替换区段，原上下文保留。")
-    tail = [index for index in history if index >= cut]
-    result = [*[working[index] for index in anchors], checkpoint, *[working[index] for index in tail]]
-    origins: list[int | None] = [*anchors, None, *[None if index in pruned else index for index in tail]]
-    if pinned and pinned.strip():
-        result.append({"role": "system", "content": f"[当前任务清单]\n{pinned}"})
-        origins.append(None)
+    result.extend(working[index] for index in anchors)
+    result.append(checkpoint)
+    origins.extend(anchors)
+    origins.append(None)
+    replacements.append(CompactionReplacement("summary", len(anchors), summary_sources, archive_id))
+    append_tail(history[keep_from:])
     after = price(result)
     if after >= before:
         raise CompactionError("压缩候选未降低请求压力，原上下文保留。")
-    replacements = [CompactionReplacement("summary", len(anchors), summary_sources, archive_id)]
-    replacements.extend(CompactionReplacement("prune", len(anchors) + 1 + tail_index, (index,), pruned[index])
-                        for tail_index, index in enumerate(tail) if index in pruned)
     return CompactionCandidate(result, tuple(origins), tuple(replacements), before, after, "summarized")

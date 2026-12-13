@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
-
-from .schema import objectSchema
-from .types import Tool, ToolContext
+from .schema import parameter
+from .types import ToolArgs, ToolContext, builtinTool
 
 _CAPABILITY_NOTE = (
     "\n[当前能力] 支持启动加载、动态发现、安装后调用、按需正文适配和完整终端交互。"
@@ -20,7 +18,7 @@ _FOLLOW = (
 )
 
 
-async def _skill(args: dict[str, Any], ctx: ToolContext) -> str:
+async def _skill(args: ToolArgs, ctx: ToolContext) -> str:
     want = args["name"].strip().lower()
     model_skills = [item for item in ctx.skills if item.get("modelInvokable") is not False]
     skill = next((item for item in model_skills
@@ -44,22 +42,16 @@ async def _skill(args: dict[str, Any], ctx: ToolContext) -> str:
     return f"# Skill: {skill['name']}\n{location}\n{argsNote}{text}{_FOLLOW}{_CAPABILITY_NOTE}"
 
 
-skillTool = Tool(
-    name="Skill",
-    description=(
-        "任务符合可用技能时，先按 name 加载完整步骤，再采取行动。遵循加载出的流程和用户要求，按需用 args "
-        "传参。同一份已加载的技能可直接使用。技能指定需要用户决定时，在可用的问答工具中征询。"
-    ) + _CAPABILITY_NOTE,
-    descriptionEn=(
-        "Load the full instructions by name before acting on a task that matches an "
-        "available skill. Follow the procedure within the user’s instructions and pass args "
-        "if needed. Reuse a skill that is already loaded. When its procedure calls for a "
-        "user decision, use the available question tool."
-    ),
-    capability="read",
-    schema=objectSchema({
-        "name": {"type": "string", "minLength": 1, "description": "要加载的 skill 名"},
-        "args": {"type": "string", "description": "传给技能的可选参数(如 '-m \"Fix bug\"' 或 '123')"},
-    }, ["name"]),
-    handler=_skill,
+skillTool = builtinTool(
+    "Skill", "read", _skill,
+    "任务符合可用技能时，先按 name 加载完整步骤，再采取行动。遵循加载出的流程和用户要求，按需用 args "
+    "传参。同一份已加载的技能可直接使用。技能指定需要用户决定时，在可用的问答工具中征询。" + _CAPABILITY_NOTE,
+    "Load the full instructions by name before acting on a task that matches an "
+    "available skill. Follow the procedure within the user’s instructions and pass args "
+    "if needed. Reuse a skill that is already loaded. When its procedure calls for a "
+    "user decision, use the available question tool.",
+    {
+        "name": parameter("string", "要加载的 skill 名", minLength=1),
+        "args": parameter("string", "传给技能的可选参数(如 '-m \"Fix bug\"' 或 '123')"),
+    }, required=["name"],
 )

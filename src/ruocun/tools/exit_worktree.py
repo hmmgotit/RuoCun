@@ -6,7 +6,7 @@ import asyncio
 from typing import Any
 
 from ..agent.worktree import ActiveWorktree, GitBoundaryError, WorktreeChanges
-from .schema import objectSchema
+from .schema import objectSchema, parameter
 from .types import Tool, ToolContext, ToolRejected
 
 DESCRIPTION = (
@@ -44,8 +44,6 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
 exitWorktreeTool = Tool(
     name="ExitWorktree", description=DESCRIPTION, descriptionEn=DESCRIPTION_EN,
     capability="write", shouldDefer=True, persistentEffect=True, handler=_handler,
-    schema=objectSchema({"action": {"type": "string", "enum": ["keep", "remove"],
-                                    "description": "keep=保留目录和分支;remove=删除目录和分支"},
-                         "discard_changes": {"type": "boolean",
-                                             "description": "action=remove 且有未提交改动时,传 true 才会真正丢弃并删除"}}, ["action"]),
+    schema=objectSchema({"action": parameter("string", "keep=保留目录和分支;remove=删除目录和分支", enum=["keep", "remove"]),
+                         "discard_changes": parameter("boolean", "action=remove 且有未提交改动时,传 true 才会真正丢弃并删除")}, ["action"]),
 )

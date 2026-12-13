@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
-
-from .schema import objectSchema
-from .types import Tool, ToolContext
+from .schema import parameter
+from .types import ToolArgs, ToolContext, builtinTool
 
 DESCRIPTION = (
     "给子代理追加任务要求。仍在运行时，子代理会在安全边界取消息。符合恢复条件的已结束子代理可从存档接续。回执只确认提交。"
@@ -19,7 +17,7 @@ DESCRIPTION_EN = (
 )
 
 
-async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
+async def _handler(args: ToolArgs, ctx: ToolContext) -> str:
     send = ctx.sendToTask
     if send is None:
         return "当前环境不支持后台任务消息。"
@@ -52,10 +50,10 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
             f"{task_id} 不存在或已结束,无法发送。")
 
 
-taskSendTool = Tool(
-    name="TaskSend", description=DESCRIPTION, descriptionEn=DESCRIPTION_EN, capability="plan",
-    handler=_handler, schema=objectSchema({
-        "id": {"type": "string", "description": "后台任务 id(如 task-3)"},
-        "message": {"type": "string", "minLength": 1, "description": "要追加给该任务的指令"},
-    }, ["id", "message"]), persistentEffect=True,
+taskSendTool = builtinTool(
+    "TaskSend", "plan", _handler, DESCRIPTION, DESCRIPTION_EN,
+    {
+        "id": parameter("string", "后台任务 id(如 task-3)"),
+        "message": parameter("string", "要追加给该任务的指令", minLength=1),
+    }, required=["id", "message"], persistentEffect=True,
 )

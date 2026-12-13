@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import copy
-import json
 import threading
 from collections.abc import Mapping, Sequence
 
 from ..client.types import ChatMessage, StreamChatOptions
+from ..json_codec import compactJson
 from ..memory.distill import ModelCall, isCatalogNoise
 from ..memory.secrets import findSecrets
+from ..utf16 import utf16_tail
 from .experience_memory import EXPERIENCE_TAIL
 from .reflect_result import ReflectResult, parseReflectResult
 from .reflect_tail import REFLECT_TAIL
@@ -27,12 +28,13 @@ def buildTail(existing: Sequence[Mapping[str, str]] = ()) -> str:
 def _transcript(messages: Sequence[ChatMessage]) -> str:
     lines = []
     for message in messages:
-        if message.get("role") == "system":
+        role = message.get("role", "undefined")
+        if role == "system":
             continue
         value = message.get("content")
-        content = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":")) if value else ""
-        lines.append(str(message.get("role", "undefined")) + ": " + content)
-    return "\n".join(lines).encode("utf-16-le", errors="surrogatepass")[-48000:].decode("utf-16-le", errors="surrogatepass")
+        content = value if isinstance(value, str) else compactJson(value) if value else ""
+        lines.append(f"{role!s}: {content[-24000:]}")
+    return utf16_tail("\n".join(lines), 24000)
 
 
 async def reflect(
@@ -49,14 +51,13 @@ async def reflect(
     if fork:
         request["messages"] = [*copy.deepcopy(messages), {"role": "user", "content": tail}]
         request["extra"] = {"reasoning_effort": reasoningEffort}
-        if request.get("tools"):
-            request["parallelToolCalls"] = True
-        else:
-            request.pop("tools", None)
     else:
-        request.pop("tools", None)
         request["messages"] = [{"role": "system", "content": tail}, {"role": "user", "content": _transcript(messages)}]
         request["extra"] = {"thinking": {"type": "disabled"}, "temperature": 0}
+    if fork and request.get("tools"):
+        request["parallelToolCalls"] = True
+    else:
+        request.pop("tools", None)
     parsed = parseReflectResult(await call(request) or "", taskAware=taskAware)
     if signal is not None and signal.is_set():
         raise InterruptedError("反思已取消，结果未应用。")

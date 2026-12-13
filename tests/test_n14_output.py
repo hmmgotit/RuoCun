@@ -162,3 +162,33 @@ def test_cmd_batch_pipe_preserves_env_and_literal_arguments(tmp_path, monkeypatc
         ]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 进程管道所有权")
+@pytest.mark.parametrize("redirect", [False, True])
+def test_failed_reader_start_releases_pipes_and_preserves_caller_handle(tmp_path, monkeypatch, redirect):
+    from ruocun.platform.windows.process_tree import run_managed
+
+    descriptors = []
+    pipe = os.pipe
+
+    def track():
+        pair = pipe()
+        descriptors.extend(pair)
+        return pair
+
+    def unavailable(_thread):
+        raise RuntimeError("reader unavailable")
+
+    with (tmp_path / "result").open("wb") as output, monkeypatch.context() as patch:
+        os.set_inheritable(output.fileno(), True)
+        patch.setattr(os, "pipe", track)
+        patch.setattr(threading.Thread, "start", unavailable)
+        with pytest.raises(RuntimeError, match="reader unavailable"):
+            run_managed([sys.executable, "-I", "-S", "-c", "pass"], str(tmp_path),
+                        {"SystemRoot": os.environ["SystemRoot"]}, threading.Event(), 100,
+                        stdoutStream=output if redirect else None)
+        assert os.get_inheritable(output.fileno())
+        for fd in descriptors:
+            with pytest.raises(OSError):
+                os.fstat(fd)

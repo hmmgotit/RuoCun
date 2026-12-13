@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, TypedDict
 
 ContentPart = dict[str, Any]
@@ -43,3 +43,28 @@ class StreamChatOptions(TypedDict, total=False):
     onUsage: Callable[[Usage], None]
     onFinishReason: Callable[[str], None]
     onEmptyTruncation: Callable[[], None]
+
+
+def _object(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _objects(value: object) -> Iterable[dict[str, Any]]:
+    """顺序消费时跳过无效项，保留迭代过程中追加的有效项。"""
+    if not isinstance(value, list):
+        return ()
+    return (item for item in value if isinstance(item, dict))
+
+
+def _function_call(call_id: object, name: object, arguments: object) -> ToolCall:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+def textContent(value: object, separator: str = "\n") -> str:
+    """只提取消息中的纯文本片段，保留空片段与顺序。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return separator.join(part["text"] for part in value if isinstance(part, dict)
+                              and part.get("type") == "text" and isinstance(part.get("text"), str))
+    return ""

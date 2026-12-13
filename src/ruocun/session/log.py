@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import stat
@@ -15,6 +14,7 @@ from typing import Any, TypedDict
 
 from ..agent.compact import _isSummary
 from ..agent.runtime_context import isRuntimeContext
+from ..json_codec import prettyJson, textJson
 from ..platform.windows.durable_file import atomic_publish, ensure_private_dir
 from .contract import RuntimeRecord, StoreError
 from .durable_store import inspect_durable_session
@@ -115,41 +115,54 @@ def listSessions(baseDir: Path, cwd: str | None = None, *, runtime: RuntimeRecor
 
 
 def findResumable(baseDir: Path, cwd: str, *, runtime: RuntimeRecord) -> dict[str, Any] | None:
-    for meta in listSessions(baseDir, cwd, runtime=runtime):
+    selected = _resumable_id(listSessions(baseDir, cwd, runtime=runtime))
+    return loadState(baseDir, selected, runtime=runtime) if selected is not None else None
+
+
+def findResumableId(baseDir: Path, cwd: str, *, runtime: RuntimeRecord) -> str | None:
+    return _resumable_id(listSessions(baseDir, cwd, runtime=runtime))
+
+
+def _resumable_id(sessions: list[SessionMeta]) -> str | None:
+    for meta in sessions:
         # 只剩摘要的任务也仍可恢复。
         # 标题和已接纳输入会在回退或清空后留下，不能用它们代替当前上下文。
         if not meta["done"] and not meta["ownerAlive"] and (meta["userMessageCount"] or meta.get("hasSummary")):
-            return loadState(baseDir, meta["id"], runtime=runtime)
+            return meta["id"]
     return None
 
 
 def exportSessionMarkdown(state: Mapping[str, Any]) -> str:
     def block(message: Mapping[str, Any]) -> str:
         content = message.get("content")
-        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, indent=2)
+        text = content if isinstance(content, str) else prettyJson(content)
         metadata = {key: value for key, value in message.items() if key not in {"role", "content"}}
-        detail = "\n\n```json\n" + json.dumps(metadata, ensure_ascii=False, indent=2) + "\n```" if metadata else ""
+        detail = "\n\n```json\n" + prettyJson(metadata) + "\n```" if metadata else ""
         return f"## {message.get('role', '')}\n\n{text}{detail}"
     blocks = [block(message) for message in state["messages"]]
     if state.get("legacy_gap"):
         blocks.insert(0, "> 旧摘要缺少已遗失原文：本导出仅包含当时实际保存的材料。")
     if state.get("boundaries"):
         blocks.append("## 历史投影边界（不重新执行）\n\n```json\n" +
-                      json.dumps(state["boundaries"], ensure_ascii=False, indent=2) + "\n```")
+                      prettyJson(state["boundaries"]) + "\n```")
     return "\n\n---\n\n".join(blocks)
 
 
-def writeSessionExport(workspaceRoot: Path, state: Mapping[str, Any], *, json_format: bool = False) -> Path:
+def _export_path(workspace: Path, json_format: bool) -> Path:
     import uuid
     from datetime import datetime, timezone
 
-    directory = Path(workspaceRoot) / ".ruocun" / "exports"
+    directory = Path(workspace) / ".ruocun" / "exports"
     if not directory.parent.exists():
         ensure_private_dir(directory.parent)
     ensure_private_dir(directory)
     timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(":", "-").replace(".", "-")
-    file = directory / f"session-{timestamp}-{uuid.uuid4().hex[:8]}.{'json' if json_format else 'md'}"
-    content = json.dumps(state, ensure_ascii=False, indent=2) if json_format else exportSessionMarkdown(state)
+    return directory / f"session-{timestamp}-{uuid.uuid4().hex[:8]}.{'json' if json_format else 'md'}"
+
+
+def writeSessionExport(workspaceRoot: Path, state: Mapping[str, Any], *, json_format: bool = False) -> Path:
+    file = _export_path(workspaceRoot, json_format)
+    content = prettyJson(state) if json_format else exportSessionMarkdown(state)
     atomic_publish(file, content.encode("utf-8"))
     return file
 
@@ -157,17 +170,10 @@ def writeSessionExport(workspaceRoot: Path, state: Mapping[str, Any], *, json_fo
 def writeArchiveExport(workspaceRoot: Path, session_id: str, scopes: list[str],
                        page: Callable[[str, int], dict[str, Any]], *, json_format: bool = False) -> Path:
     """分页读取归档，再通过同一个私有文件发布接口原子写出。"""
-    import uuid
-    from datetime import datetime, timezone
+    file = _export_path(workspaceRoot, json_format)
 
-    directory = Path(workspaceRoot) / ".ruocun" / "exports"
-    if not directory.parent.exists():
-        ensure_private_dir(directory.parent)
-    ensure_private_dir(directory)
-    timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace(":", "-").replace(".", "-")
-    file = directory / f"session-{timestamp}-{uuid.uuid4().hex[:8]}.{'json' if json_format else 'md'}"
     def encoded(value: Any) -> bytes:
-        return json.dumps(value, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
+        return textJson(value).encode("utf-8", errors="backslashreplace")
     revisions: dict[str, int] = {}
     def checked_page(scope: str, offset: int) -> dict[str, Any]:
         result = page(scope, offset)
@@ -176,6 +182,13 @@ def writeArchiveExport(workspaceRoot: Path, session_id: str, scopes: list[str],
             raise StoreError("导出期间执行范围发生变化，停止发布；请待后台稳定后重试。")
         revisions[scope] = revision
         return result
+
+    def pages(scope: str, current: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        yield current
+        while (offset := current["next_offset"]) is not None:
+            current = checked_page(scope, offset)
+            yield current
+
     def chunks() -> Iterator[bytes]:
         if json_format:
             yield b'{"view":"full","session_id":' + encoded(session_id) + b',"scopes":['
@@ -188,31 +201,21 @@ def writeArchiveExport(workspaceRoot: Path, session_id: str, scopes: list[str],
                 yield b',"projection":' + encoded(first.get("projection"))
                 for field in ("messages", "records", "derived", "attachments"):
                     yield b',"' + field.encode() + b'":['
-                    offset = 0
                     started = False
-                    current = first
-                    while True:
+                    for current in pages(scope, first):
                         for item in current.get(field, []):
                             yield (b"," if started else b"") + encoded(item)
                             started = True
-                        if current["next_offset"] is None:
-                            break
-                        offset = current["next_offset"]
-                        current = checked_page(scope, offset)
                     yield b"]"
                 if "attachment_aliases" in first:
                     yield b',"attachment_aliases":' + encoded(first["attachment_aliases"])
                 yield b"}"
             else:
                 yield (f"# 执行范围 {scope}\n\n").encode("utf-8")
-                current = first
-                while True:
+                for current in pages(scope, first):
                     yield exportSessionMarkdown({"messages": current["messages"],
                         "legacy_gap": first["legacy_gap"] if current is first else False}).encode("utf-8", errors="backslashreplace")
                     yield b"\n\n---\n\n"
-                    if current["next_offset"] is None:
-                        break
-                    current = checked_page(scope, current["next_offset"])
                 yield exportSessionMarkdown({"messages": [], "boundaries": first["boundaries"]}).encode("utf-8")
         for scope in revisions:
             checked_page(scope, 0)

@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import json
 from copy import deepcopy
-from importlib.resources import files
-from typing import Any
 
-from .schema import objectSchema
+from .schema import objectSchema, parameter, toolText
 from .todo_store import formatTodos
-from .types import Tool, ToolContext, ToolRejected
+from .types import ToolArgs, ToolContext, ToolRejected, builtinTool
 
-_METADATA = json.loads(files("ruocun.tools").joinpath("resources/todo-write.json").read_text("utf-8"))
+_METADATA = toolText("todo-write")
 
 
-async def _todo(args: dict[str, Any], ctx: ToolContext) -> str:
+async def _todo(args: ToolArgs, ctx: ToolContext) -> str:
     todos = args["todos"]
     count = sum(todo["status"] == "in_progress" for todo in todos)
     if count > 1:
@@ -29,11 +26,13 @@ async def _todo(args: dict[str, Any], ctx: ToolContext) -> str:
     return out
 
 
-todoWriteTool = Tool(
-    name="TodoWrite", description=_METADATA["description"], descriptionEn=_METADATA["descriptionEn"],
-    schema=objectSchema({"todos": {"type": "array", "description": "完整任务列表", "items": objectSchema({
-        "content": {"type": "string", "description": "祈使式描述,如 'Run tests'"},
-        "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
-        "activeForm": {"type": "string", "description": "进行式描述(参考),如 'Running tests';省略时用 content"},
-    }, ["content", "status"]) }}, ["todos"]), capability="plan", handler=_todo,
+_ITEM = objectSchema({
+    "content": parameter("string", "祈使式描述,如 'Run tests'"),
+    "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+    "activeForm": parameter("string", "进行式描述(参考),如 'Running tests';省略时用 content"),
+}, ["content", "status"])
+todoWriteTool = builtinTool(
+    "TodoWrite", "plan", _todo, _METADATA["description"], _METADATA["descriptionEn"],
+    {"todos": {"type": "array", "description": "完整任务列表", "items": _ITEM}},
+    required=["todos"],
 )

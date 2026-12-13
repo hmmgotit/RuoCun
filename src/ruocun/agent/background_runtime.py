@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -14,11 +13,14 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from ..json_codec import textJson
 from ..session.contract import ArchiveImport, OutboxEvent, RunRecord, RunRef
 from ..session.usage_scope import owner_fields, task_usage_owners
 from ..tools.spill import spillOutput
 from .background_types import (
+    _SETTLED,
     BackgroundEvent,
+    EventType,
     ExecutionEvent,
     ExecutionSnapshot,
     WaitHandle,
@@ -30,9 +32,18 @@ from .background_types import (
 if TYPE_CHECKING:
     from ..session.conversation import Conversation
 
+_WAKE_STATUSES = frozenset({"failed", "canceled", "interrupted", "unknown"})
+
 
 def decode_snapshot(value: dict[str, Any]) -> ExecutionSnapshot:
     return ExecutionSnapshot(**value)
+
+
+def _bound_snapshot(value: dict[str, Any], ref: RunRef, source: str) -> ExecutionSnapshot:
+    snapshot = decode_snapshot(value)
+    if snapshot.runId != ref.run_id or snapshot.taskId != ref.task_id:
+        raise ValueError(f"后台{source}执行身份不匹配。")
+    return snapshot
 
 
 def decode_wait(value: dict[str, Any]) -> WaitHandle:
@@ -60,10 +71,10 @@ class BackgroundRuntime:
         self._inbox: dict[str, BackgroundEvent] = {}
         self._waits: dict[str, WaitHandle] = {}
         self._ready: set[str] = set()
-        self._readyResults: dict[str, tuple[str, tuple[tuple[str, int], ...]]] = {}
+        self._readyResults: dict[str, tuple[str, dict[str, int]]] = {}
         self._consumed: set[str] = set()
         self._listeners: set[Callable[[], None]] = set()
-        self._activated: dict[str, float] = {}
+        self._activated: set[str] = set()
         self._attachments: dict[str, str] = {}
         self._delivery: dict[str, tuple[str, ...]] = {}
         self.recoveredWait: WaitHandle | None = None
@@ -79,52 +90,42 @@ class BackgroundRuntime:
             0,
         )
 
-    async def bind(self) -> dict[str, Any] | None:
-        if self.store is None:
-            return None
-        view = await self.store.background_view()
-        if view.missing_attachments:
-            self._materialFault = RuntimeError("后台结果附件缺失或变化，保留现场。")
-            self.fault = self._materialFault
-            return None
-        if self.fault is self._materialFault:
-            self.fault = None
-            self._materialFault = None
+    def _clear_runs(self) -> None:
         self._runs.clear()
         self._usage_turns.clear()
         self._latest.clear()
         self._inbox.clear()
         self._waits.clear()
+
+    def _receive(self, event: BackgroundEvent, *, delivered: bool = False) -> None:
+        if not delivered:
+            self._inbox[event.eventId] = event
+        self._seq = max(self._seq, event.seq)
+
+    async def bind(self) -> dict[str, Any] | None:
+        if self.store is None:
+            return None
+        view = await self.store.background_view()
+        if view.missing_attachments:
+            self._materialFault = self.fault = RuntimeError("后台结果附件缺失或变化，保留现场。")
+            return None
+        if self.fault is self._materialFault:
+            self.fault = self._materialFault = None
+        self._clear_runs()
         for record in view.runs:
             raw = record.snapshot.get("background_execution")
             if isinstance(raw, dict):
-                snapshot = decode_snapshot(raw)
-                if (
-                    snapshot.runId != record.run_ref.run_id
-                    or snapshot.taskId != record.run_ref.task_id
-                ):
-                    raise ValueError("后台检查点执行身份不匹配。")
+                snapshot = _bound_snapshot(raw, record.run_ref, "检查点")
                 self._runs[snapshot.runId] = snapshot
                 self._usage_turns[snapshot.runId] = task_usage_owners(record.snapshot)
                 self._latest[snapshot.taskId] = snapshot.runId
         for event in view.pending_events:
             raw = event.snapshot
-            snapshot = decode_snapshot(raw["execution"])
-            if (
-                snapshot.runId != event.run_ref.run_id
-                or snapshot.taskId != event.run_ref.task_id
-            ):
-                raise ValueError("后台事件执行身份不匹配。")
-            self._inbox[event.event_id] = BackgroundEvent(
-                self.sessionId,
-                event.event_id,
-                event.seq,
-                cast(Any, event.event_type),
-                snapshot,
-                raw.get("message"),
-                bool(raw.get("requiresAttention")),
-            )
-            self._seq = max(self._seq, event.seq)
+            snapshot = _bound_snapshot(raw["execution"], event.run_ref, "事件")
+            self._receive(BackgroundEvent(
+                self.sessionId, event.event_id, event.seq, cast(EventType, event.event_type),
+                snapshot, raw.get("message"), bool(raw.get("requiresAttention")),
+            ))
         saved = view.checkpoint.background if view.checkpoint is not None else None
         if saved:
             self._state = saved["state"]
@@ -173,6 +174,8 @@ class BackgroundRuntime:
         if not self._consumed:
             return ()
         represented: set[str] = set()
+        # 先核对暂存的完整正文，避免重复解析此前已经交付的等待结果。
+        pending = {body for body, _ in self._readyResults.values()} if self._readyResults else ()
         names = {
             call["id"]: call.get("function", {}).get("name")
             for message in messages
@@ -184,28 +187,19 @@ class BackgroundRuntime:
                 continue
             if message.get("role") == "user":
                 represented.update(self._delivery.get(content, ()))
-            elif (
-                message.get("role") == "tool"
-                and names.get(message.get("tool_call_id")) == "TaskWait"
-            ):
+            elif (message.get("role") == "tool" and names.get(message.get("tool_call_id")) == "TaskWait"
+                  and content in pending):
                 try:
                     result = json.loads(content)
-                    handle = self._waits.get(result.get("waitId"))
-                    if (
-                        handle is not None
-                        and handle.waitId in self._ready
-                        and result.get("status") == "ready"
-                        and [target.get("runId") for target in result["targets"]]
-                        == [target.runId for target in handle.targets]
-                    ):
-                        expected = self._readyResults.get(handle.waitId)
-                        if expected is not None and content == expected[0]:
-                            represented.update(
-                                event_id
-                                for event_id, seq in expected[1]
-                                if event_id in self._inbox
-                                and self._inbox[event_id].seq == seq
-                            )
+                    wait_id = result["waitId"]
+                    body, events = self._readyResults[wait_id]
+                    if wait_id not in self._ready or content != body or result["status"] != "ready":
+                        continue
+                    targets = self._waits[wait_id].targets
+                    if [target["runId"] for target in result["targets"]] != [target.runId for target in targets]:
+                        continue
+                    represented.update(key for key, seq in events.items()
+                                       if key in self._inbox and self._inbox[key].seq == seq)
                 except (TypeError, ValueError, KeyError, AttributeError):
                     continue
         return tuple(sorted(represented & self._consumed))
@@ -280,7 +274,8 @@ class BackgroundRuntime:
                 raise RuntimeError("后台事件通道不可用，未确认运行变更。")
             return
         snapshot = event.snapshot
-        old = self._runs.get(snapshot.runId)
+        run_id = snapshot.runId
+        old = self._runs.get(run_id)
         if import_receipt and (
             record is None
             or record.kind != "shell"
@@ -294,13 +289,7 @@ class BackgroundRuntime:
             if require_commit:
                 raise RuntimeError("后台事件缺少已登记的同一运行。")
             return
-        if (
-            old
-            and isTerminal(old.status)
-            and old.status != "interrupted"
-            and event.type != "unknown"
-            and not import_receipt
-        ):
+        if old and old.status in _SETTLED and event.type != "unknown" and not import_receipt:
             self.counters["eventsDeduplicated"] += 1
             if require_commit:
                 raise RuntimeError("后台运行已结算，拒绝新变更。")
@@ -311,68 +300,42 @@ class BackgroundRuntime:
             event.type != "message" or event.requiresAttention
         )
         try:
-            snapshot = replace(
-                snapshot,
-                result=self.renderResult(snapshot.result)
-                if snapshot.result is not None
-                else None,
-            )
-            message = (
-                self.renderResult(event.message) if event.message is not None else None
-            )
+            snapshot = replace(snapshot, result=self.renderResult(snapshot.result) if snapshot.result is not None else None)
+            message = self.renderResult(event.message) if event.message is not None else None
             seq = self._seq + 1
-            event_id = event.eventId or (
-                snapshot.runId + ":terminal"
-                if event.type in {"completed", "failed", "canceled"}
-                else snapshot.runId + ":" + event.type + ":" + uuid.uuid4().hex
-            )
-            output = OutboxEvent(
-                event_id,
-                self.sessionId,
-                RunRef(snapshot.taskId, snapshot.runId),
-                event.type,
-                {
-                    "execution": asdict(snapshot),
-                    "message": message,
-                    "requiresAttention": event.requiresAttention,
-                },
-                self.store.owner_epoch if self.store is not None else 0,
-            )
-            run = record or RunRecord(
-                output.run_ref, snapshot.kind, snapshot.status, False, {}
-            )
-            owners = self._usage_turns.get(snapshot.runId, task_usage_owners(run.snapshot))
+            data = record.snapshot if record is not None else {}
+            owners = self._usage_turns.get(run_id, task_usage_owners(data))
             if not owners and event.type == "started":
                 owners = task_usage_owners()
-            run = replace(
-                run, snapshot={**run.snapshot, "background_execution": asdict(snapshot), **owner_fields(owners)}
-            )
-            if self.store is not None:
-                await self.flushAttachments()
-                if archive_import is None:
-                    saved = await self.store.publish_background(run, output if produces else None)
-                else:
-                    saved = await self.store.publish_background(run, output if produces else None,
-                                                                archive_import=archive_import)
-                if saved is not None:
-                    output = saved
-                    seq = output.seq
-            self._runs[snapshot.runId] = snapshot
-            self._usage_turns[snapshot.runId] = owners
-            if event.type == "started" or snapshot.taskId not in self._latest:
-                self._latest[snapshot.taskId] = snapshot.runId
             if produces:
-                self._seq = max(self._seq, seq)
-                if output.delivered_revision is None:
-                    self._inbox[event_id] = BackgroundEvent(
-                        self.sessionId,
-                        event_id,
-                        seq,
-                        event.type,
-                        snapshot,
-                        message,
-                        event.requiresAttention,
-                    )
+                event_id = event.eventId or (
+                    run_id + ":terminal"
+                    if event.type in _SETTLED
+                    else run_id + ":" + event.type + ":" + uuid.uuid4().hex
+                )
+            saved = None
+            if self.store is not None:
+                execution = snapshot._projection()
+                ref = RunRef(snapshot.taskId, run_id)
+                output = OutboxEvent(
+                    event_id, self.sessionId, ref, event.type,
+                    {"execution": execution.copy(), "message": message, "requiresAttention": event.requiresAttention},
+                    self.store.owner_epoch,
+                ) if produces else None
+                data = {**data, "background_execution": execution, **owner_fields(owners)}
+                run = (replace(record, snapshot=data) if record is not None
+                       else RunRecord(ref, snapshot.kind, snapshot.status, False, data))
+                await self.flushAttachments()
+                saved = await self.store.publish_background(run, output, archive_import=archive_import)
+            self._runs[run_id] = snapshot
+            self._usage_turns[run_id] = owners
+            if event.type == "started" or snapshot.taskId not in self._latest:
+                self._latest[snapshot.taskId] = run_id
+            if produces:
+                self._receive(BackgroundEvent(
+                    self.sessionId, event_id, saved.seq if saved is not None else seq,
+                    event.type, snapshot, message, event.requiresAttention,
+                ), delivered=saved is not None and saved.delivered_revision is not None)
             self._gc()
             self._notify()
         except BaseException as error:
@@ -381,18 +344,13 @@ class BackgroundRuntime:
                 raise
 
     def snapshot(self, task_id: str) -> ExecutionSnapshot | None:
-        snapshot = self._runs.get(self._latest.get(task_id, ""))
+        if (snapshot := self._runs.get(self._latest.get(task_id, ""))) is not None:
+            return snapshot
         alias = self._runs.get(task_id)
-        return snapshot or (
-            alias if alias is not None and alias.kind == "shell" else None
-        )
+        return alias if alias is not None and alias.kind == "shell" else None
 
     def snapshots(self) -> list[ExecutionSnapshot]:
-        return [
-            self._runs[run_id]
-            for run_id in self._latest.values()
-            if run_id in self._runs
-        ]
+        return [snapshot for key in self._latest.values() if (snapshot := self._runs.get(key)) is not None]
 
     def running(self) -> list[ExecutionSnapshot]:
         return [
@@ -409,31 +367,29 @@ class BackgroundRuntime:
                                    for owner in self._usage_turns.get(event.snapshot.runId, ()) or (None,)))
 
     def acknowledge(self, ids: list[str]) -> None:
-        self._consumed.difference_update(ids)
+        self.unstageConsumed(ids)
         for event_id in ids:
             if self._inbox.pop(event_id, None) is not None:
                 self.counters["eventsDelivered"] += 1
         self._delivery = {
             message: ids
             for message, ids in self._delivery.items()
-            if any(event_id in self._consumed for event_id in ids)
+            if not self._consumed.isdisjoint(ids)
         }
         self._gc()
 
     def prepare(self, request: WaitRequest) -> tuple[WaitHandle, bool]:
-        ids = list(dict.fromkeys(request["ids"]))
+        ids = dict.fromkeys(request["ids"])
         if not ids or len(ids) > 32 or request["mode"] not in {"any", "all"}:
             raise ValueError("TaskWait 需要 1–32 个不同任务 ID及any/all模式。")
-        targets = []
+        targets: dict[WaitTarget, None] = {}
         for task_id in ids:
             snapshot = self.snapshot(task_id)
             if snapshot is None or not snapshot.background:
                 raise ValueError(f"不可等待任务 {task_id}:不是当前会话的后台执行。")
             if snapshot.status in {"unknown", "interrupted"}:
                 raise ValueError(f"任务 {task_id} 需要恢复核实，不能等待未知执行。")
-            target = WaitTarget(snapshot.taskId, snapshot.runId)
-            if target not in targets:
-                targets.append(target)
+            targets[WaitTarget(snapshot.taskId, snapshot.runId)] = None
         handle = WaitHandle(
             str(uuid.uuid4()),
             self.sessionId,
@@ -448,36 +404,28 @@ class BackgroundRuntime:
     def ready(self, handle: WaitHandle) -> bool:
         if handle.waitId not in self._waits or handle.sessionId != self.sessionId:
             raise ValueError("等待已失效。")
-        targets = [self._runs.get(target.runId) for target in handle.targets]
-        if any(snapshot is None for snapshot in targets):
-            raise ValueError("等待目标已失效。")
-        if any(
-            snapshot is not None
-            and snapshot.status in {"failed", "canceled", "interrupted", "unknown"}
-            for snapshot in targets
-        ):
+        # 先核对所有运行身份。即使一个目标已失败，也不能跳过后续失效的目标。
+        try:
+            statuses = {self._runs[target.runId].status for target in handle.targets}
+        except KeyError:
+            raise ValueError("等待目标已失效。") from None
+        if not statuses.isdisjoint(_WAKE_STATUSES):
             return True
-        if any(
-            event.requiresAttention or event.type in {"failed", "canceled"}
-            for event in self.events()
-        ):
-            return True
-        completed = [
-            snapshot is not None and snapshot.status == "completed"
-            for snapshot in targets
-        ]
-        return all(completed) if handle.mode == "all" else any(completed)
+        for event in self._inbox.values():
+            if event.requiresAttention or event.type in {"failed", "canceled"}:
+                return True
+        return statuses <= {"completed"} if handle.mode == "all" else "completed" in statuses
 
     def result(self, handle: WaitHandle) -> list[ExecutionSnapshot]:
         return [self._runs[target.runId] for target in handle.targets]
 
     def resultEventIds(self, handle: WaitHandle) -> list[str]:
-        return [
-            event.eventId
-            for event in self.events()
-            if event.type != "message"
-            and any(target.runId == event.snapshot.runId for target in handle.targets)
-        ]
+        if not self._inbox:
+            return []
+        targets = ((handle.targets[0].runId,) if len(handle.targets) == 1
+                   else {target.runId for target in handle.targets})
+        return [event.eventId for event in self._inbox.values()
+                if event.type != "message" and event.snapshot.runId in targets]
 
     def markReady(self, handle: WaitHandle) -> None:
         self._ready.add(handle.waitId)
@@ -487,13 +435,13 @@ class BackgroundRuntime:
     ) -> None:
         self._readyResults[handle.waitId] = (
             body,
-            tuple((event_id, self._inbox[event_id].seq) for event_id in ids),
+            {event_id: self._inbox[event_id].seq for event_id in ids},
         )
 
     def activate(self, handle: WaitHandle) -> None:
         if handle.waitId not in self._waits:
             raise ValueError("等待已失效。")
-        self._activated[handle.waitId] = time.monotonic()
+        self._activated.add(handle.waitId)
 
     def modelRequested(self) -> None:
         self.counters["modelRequests"] += 1
@@ -503,7 +451,7 @@ class BackgroundRuntime:
     def release(self, handle: WaitHandle) -> None:
         self._ready.discard(handle.waitId)
         self._readyResults.pop(handle.waitId, None)
-        self._activated.pop(handle.waitId, None)
+        self._activated.discard(handle.waitId)
         if self._waits.pop(handle.waitId, None) is not None:
             self.counters["waitsReleased"] += 1
         self._gc()
@@ -513,31 +461,30 @@ class BackgroundRuntime:
         return len(self._waits)
 
     def _gc(self) -> None:
+        if len(self._runs) <= 200:
+            return
         pinned = {
             target.runId for wait in self._waits.values() for target in wait.targets
         }
-        pinned.update(event.snapshot.runId for event in self.events())
+        pinned.update(event.snapshot.runId for event in self._inbox.values())
         finished = [
             snapshot
             for snapshot in self._runs.values()
             if isTerminal(snapshot.status) and snapshot.runId not in pinned
         ]
-        for snapshot in finished[: max(0, len(finished) - 200)]:
+        for snapshot in finished[:-200]:
             self._runs.pop(snapshot.runId, None)
             if self._latest.get(snapshot.taskId) == snapshot.runId:
                 self._latest.pop(snapshot.taskId, None)
 
     def reset(self) -> None:
-        for handle in tuple(self._waits.values()):
-            self.release(handle)
+        # 后面会清空所有运行，不需要为每个等待都重新筛选可回收任务。
+        self.counters["waitsReleased"] += len(self._waits)
+        self._readyResults.clear()
         self._consumed.clear()
         self._ready.clear()
         self._activated.clear()
-        self._waits.clear()
-        self._inbox.clear()
-        self._runs.clear()
-        self._usage_turns.clear()
-        self._latest.clear()
+        self._clear_runs()
         self._notify()
 
     def dispose(self) -> None:
@@ -556,29 +503,24 @@ class WaitControl:
     def request(self, request: WaitRequest) -> str:
         self.rollback()
         self.handle, self._ready = self.runtime.prepare(request)
-        self._consumed = self.runtime.resultEventIds(self.handle) if self._ready else []
         if self._ready:
+            self._consumed = self.runtime.resultEventIds(self.handle)
             self.runtime.markReady(self.handle)
-        self.runtime.stageConsumed(self._consumed)
-        body = json.dumps(
-            {
-                "status": "ready" if self._ready else "waiting",
-                "waitId": self.handle.waitId,
-                "mode": self.handle.mode,
-                "targets": [
-                    asdict(snapshot) for snapshot in self.runtime.result(self.handle)
-                ],
-            },
-            ensure_ascii=False,
-        )
+            self.runtime.stageConsumed(self._consumed)
+        body = textJson({
+            "status": "ready" if self._ready else "waiting",
+            "waitId": self.handle.waitId,
+            "mode": self.handle.mode,
+            "targets": [
+                snapshot._projection() for snapshot in self.runtime.result(self.handle)
+            ],
+        })
         if self._ready:
             self.runtime.rememberReadyResult(self.handle, body, self._consumed)
         return body
 
     def commit(self) -> WaitHandle | None:
-        if self.runtime.store is not None and any(
-            event.eventId in self._consumed for event in self.runtime.events()
-        ):
+        if self.runtime.store is not None and not self.runtime._inbox.keys().isdisjoint(self._consumed):
             raise RuntimeError("TaskWait结果尚未获得已保存消息确认。")
         handle, self.handle = self.handle, None
         self.runtime.acknowledge(self._consumed)

@@ -9,11 +9,15 @@ import asyncio
 import math
 import os
 import sys
+import weakref
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
+from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from prompt_toolkit import Application
 from prompt_toolkit.application import run_in_terminal
@@ -65,9 +69,29 @@ from ..tui.width import displayWidth
 if TYPE_CHECKING:
     from .tasks import BgTask
 
+_STATUS_ZH = {"idle": "就绪", "running": "运行中", "waiting": "等待中", "paused": "已暂停",
+              "recovering": "恢复中", "closed": "已结束"}
+_STATUS_EN = {"idle": "Ready", "running": "Running", "waiting": "Waiting", "paused": "Paused",
+              "recovering": "Recovering", "closed": "Closed"}
 _OUTPUT_STYLE = Style([])
 _RenderFormat = bool | Literal["control", "notification"]
-_RenderEntry = tuple[str, _RenderFormat, asyncio.Future[None] | None, Callable[[], bool] | None, TranscriptItem | None]
+_RenderEntry = tuple[str, _RenderFormat, asyncio.Future[bool] | None, Callable[[], bool] | None, TranscriptItem | None]
+_T = TypeVar("_T")
+
+
+def _complete(future: asyncio.Future[_T] | None, value: _T, error: Exception | None = None) -> None:
+    if future is not None and not future.done():
+        if error is None:
+            future.set_result(value)
+        else:
+            future.set_exception(error)
+
+
+async def _stop_helper(task: asyncio.Task[None] | None) -> None:
+    if task is not None:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 def _hard_wrap_row(cells: Mapping[int, Char], end: int, columns: int) -> Point:
@@ -125,6 +149,11 @@ class _SharedViewportRenderer(Renderer):
         super().erase(leave_alternate_screen)
 
 
+def _input_style(ink: str, panel: str, jade: str, frame: str, dialog: str) -> Style:
+    return Style.from_dict({"input-frame": frame, "input": f"{ink} bg:{panel}",
+                            "permission-status": f"{jade} bold", "usage-status": ink, "dialog-frame": dialog})
+
+
 class InputBroker:
     def __init__(
         self, *, on_pause: Callable[[], Awaitable[None]],
@@ -167,18 +196,14 @@ class InputBroker:
         self._owned_viewport = False
         self._viewport_entries: list[str | TranscriptItem] = []
         self._resize_timer: asyncio.TimerHandle | None = None
-        self._resize_task: asyncio.Task[None] | None = None
         self._resize_tasks: set[asyncio.Task[None]] = set()
         self._resize_epoch = 0
-        self._columns = self._output.get_size().columns
-        self._rows = self._output.get_size().rows
-        self._view = App(self._commit_render, caps=detectCapabilities(os.environ, True, self._columns),
-                         commit_item=self._commit_item)
+        self._size = self._output.get_size()
+        self._view = App(self._commit_render, caps=detectCapabilities(os.environ, True, self._size.columns),
+                         commit_item=self._commit_render)
         self._status_info: dict[str, object] = {}
         self._background_env = dict(os.environ)
-        self._background_future: asyncio.Future[str | None] | None = None
         self._background_task: asyncio.Task[None] | None = None
-        self._reports: Reports | None = None
         self._queries: TerminalQueries | None = None
         self._motion: WelcomeMotion | None = None
         self._motion_state: dict[str, object] | None = None
@@ -196,41 +221,41 @@ class InputBroker:
         self._image_lock = asyncio.Lock()
         self._clipboard_active = False
         self.buffer = Buffer(multiline=True)
-        self._control = BufferControl(self.buffer)
-        self._panel_control = FormattedTextControl(self._panel_text, focusable=True)
+        self._draft_window = Window(BufferControl(self.buffer), height=Dimension(min=1, max=6), wrap_lines=True,
+                                    style="class:input", get_line_prefix=lambda line, wrap: "› ", dont_extend_height=True)
+        self._panel_window = Window(FormattedTextControl(self._panel_text, focusable=True),
+                                    style="class:input", dont_extend_height=True)
         self._answer = Buffer()
-        self._answer_control = BufferControl(self._answer, input_processors=[
+        answer = BufferControl(self._answer, input_processors=[
             ConditionalProcessor(PasswordProcessor(char="•"), Condition(lambda: isinstance(self._modal, SecretValidationModal))),
             ConditionalProcessor(PasswordProcessor(), Condition(lambda: self._secret_answer and not isinstance(self._modal, SecretValidationModal)))])
+        self._answer_window = Window(answer, height=1, style="class:input", get_line_prefix=lambda line, wrap: "› ")
+        self._input_style = lru_cache(maxsize=4)(_input_style)
         self.app: Application[None] = Application(
             layout=Layout(HSplit([
                 ConditionalContainer(Window(FormattedTextControl(self._live_text),
                                             height=Dimension(min=0, max=12), wrap_lines=True, dont_extend_height=True),
-                                     filter=Condition(lambda: self._approval is None and self._panel is None and
+                                     filter=Condition(lambda: self._draft_active() and
                                          bool(self._state == "running" or self._view.live.content or
                                               self._view.live.reasoning or self._view.live.tools or self._view.live.shell_tail))),
-                ConditionalContainer(
-                    Frame(Window(self._control, height=Dimension(min=1, max=6), wrap_lines=True,
-                                 style="class:input", get_line_prefix=lambda line, wrap: "› ", dont_extend_height=True),
-                          style="class:input-frame"),
-                    filter=Condition(lambda: self._approval is None and self._panel is None)),
-                ConditionalContainer(Frame(Window(self._panel_control, style="class:input", dont_extend_height=True),
-                                           style="class:input-frame"), filter=Condition(self._panel_active)),
+                ConditionalContainer(Frame(self._draft_window, style="class:input-frame"),
+                                     filter=Condition(self._draft_active)),
+                ConditionalContainer(Frame(self._panel_window, style="class:input-frame"),
+                                     filter=Condition(self._panel_active)),
                 ConditionalContainer(HSplit([
                     Frame(Window(FormattedTextControl(self._dialog_text), wrap_lines=True, dont_extend_height=True),
                           style="class:dialog-frame"),
-                    Window(self._answer_control, height=1, style="class:input",
-                           get_line_prefix=lambda line, wrap: "› "),
+                    self._answer_window,
                 ]), filter=Condition(lambda: self._approval is not None)),
                 Window(FormattedTextControl(self._status_text), height=1),
                 ConditionalContainer(Window(FormattedTextControl(self._status_bar), height=Dimension(min=1, max=4),
                                             wrap_lines=True, dont_extend_height=True),
                                      filter=Condition(lambda: bool(self._status_info))),
-            ]), focused_element=self._control),
+            ]), focused_element=self._draft_window),
             key_bindings=self._bindings(), input=self._input, output=self._output,
             full_screen=False, mouse_support=False, erase_when_done=True,
             style=DynamicStyle(self._style), before_render=self._before_render,
-            after_render=self._after_render,
+            after_render=lambda _: self._update_motion(),
             refresh_interval=.1,
         )
         self.app.ttimeoutlen = self.app.timeoutlen = 0.08
@@ -238,7 +263,8 @@ class InputBroker:
 
     def _bindings(self) -> KeyBindings:
         keys = KeyBindings()
-        draft = Condition(lambda: self._approval is None and self._panel is None and not self._closing)
+        ready = Condition(lambda: self._approval is None and not self._closing)
+        draft = ready & Condition(lambda: self._panel is None)
 
         @keys.add("s-tab", filter=draft & Condition(lambda: self.on_cycle_mode is not None))
         def cycle_mode(event: KeyPressEvent) -> None:
@@ -255,36 +281,23 @@ class InputBroker:
                     else:
                         self.emit_event("notice", text=mode)
                 except Exception as error:
-                    self._error = error
-                    self._request_exit()
+                    self._request_exit(error)
             self._mode_task = asyncio.create_task(cycle())
 
-        @keys.add("c-o", filter=Condition(lambda: self._approval is None and not self._closing and
-                                          (self._panel is None or isinstance(self._panel, TurnDetailsPanel))))
-        def expand(event: KeyPressEvent) -> None:
-            self._set_panel(None if self._panel is not None else TurnDetailsPanel(self._view))
-
-        @keys.add("c-t", filter=Condition(lambda: self._approval is None and self._list_agent_tasks is not None and not self._closing))
-        def task_panel(event: KeyPressEvent) -> None:
-            if self._list_agent_tasks is not None:
-                self._set_panel(None if isinstance(self._panel, AgentTasksPanel) else AgentTasksPanel(self._list_agent_tasks))
-
-        @keys.add("c-g", filter=Condition(lambda: self._approval is None and not self._closing))
-        def history_panel(event: KeyPressEvent) -> None:
-            if isinstance(self._panel, HistoryPanel):
+        @keys.add("c-g", filter=ready)
+        @keys.add("c-t", filter=ready & Condition(lambda: self._list_agent_tasks is not None))
+        @keys.add("c-o", filter=ready & Condition(lambda: self._panel is None or isinstance(self._panel, TurnDetailsPanel)))
+        def toggle_panel(event: KeyPressEvent) -> None:
+            key, panel = event.key_sequence[-1].key, self._panel
+            if key == Keys.ControlO:
+                self._set_panel(None if panel is not None else TurnDetailsPanel(self._view))
+            elif key == Keys.ControlT:
+                if self._list_agent_tasks is not None:
+                    self._set_panel(None if isinstance(panel, AgentTasksPanel) else AgentTasksPanel(self._list_agent_tasks))
+            elif isinstance(panel, HistoryPanel):
                 self._set_panel(None)
-            elif self._panel is None:
-                panel = HistoryPanel(self._view)
-                if panel.users:
-                    self._set_panel(panel)
-
-        @keys.add("up", filter=Condition(self._panel_active))
-        @keys.add("down", filter=Condition(self._panel_active))
-        @keys.add("pageup", filter=Condition(self._panel_active))
-        @keys.add("pagedown", filter=Condition(self._panel_active))
-        def panel_move(event: KeyPressEvent) -> None:
-            key = event.key_sequence[-1].key
-            self._handle_panel(key.value if isinstance(key, Keys) else key)
+            elif panel is None and (history := HistoryPanel(self._view)).users:
+                self._set_panel(history)
 
         @keys.add("c-b", filter=draft & Condition(lambda: self._state == "running" and self.on_background is not None))
         def transfer(event: KeyPressEvent) -> None:
@@ -295,16 +308,14 @@ class InputBroker:
         def attach_clipboard(event: KeyPressEvent) -> None:
             if not self._clipboard_active:
                 self._clipboard_active = True
-                self._start_image_task(self._attach_clipboard())
+                self._start_image_task()
 
         @keys.add("enter", eager=True)
         def submit(event: KeyPressEvent) -> None:
-            if self._handle_modal("enter"):
+            if self._handle_modal("enter") or self._handle_panel("enter"):
                 return
             if self._approval is not None:
                 self._finish_approval(self._answer.text)
-                return
-            if self._handle_panel("enter"):
                 return
             text = self.buffer.text.strip()
             if text:
@@ -320,13 +331,17 @@ class InputBroker:
             self.buffer.reset()
             self._restored_last = False
 
-        @keys.add("up", filter=Condition(lambda: self._modal is not None))
-        @keys.add("down", filter=Condition(lambda: self._modal is not None))
-        @keys.add("pageup", filter=Condition(lambda: self._modal is not None and self._modal.kind == "approval"))
-        @keys.add("pagedown", filter=Condition(lambda: self._modal is not None and self._modal.kind == "approval"))
-        def move_modal(event: KeyPressEvent) -> None:
+        vertical = Condition(lambda: self._modal is not None or self._panel_active())
+        paging = Condition(lambda: self._panel_active() or self._modal is not None and self._modal.kind == "approval")
+
+        @keys.add("up", filter=vertical)
+        @keys.add("down", filter=vertical)
+        @keys.add("pageup", filter=paging)
+        @keys.add("pagedown", filter=paging)
+        def navigate(event: KeyPressEvent) -> None:
             key = event.key_sequence[-1].key
-            self._handle_modal(key.value if isinstance(key, Keys) else key)
+            move = self._handle_modal if self._modal is not None else self._handle_panel
+            move(key.value if isinstance(key, Keys) else key)
 
         @keys.add(Keys.Any, filter=Condition(lambda: self._modal is not None))
         def modal_text(event: KeyPressEvent) -> None:
@@ -338,18 +353,15 @@ class InputBroker:
 
         @keys.add(Keys.BracketedPaste)
         def paste(event: KeyPressEvent) -> None:
-            if self._closing or self._panel_active():
-                return
-            if self._modal is not None and not self._modal.typing:
+            if self._closing or self._panel_active() or (self._modal is not None and not self._modal.typing):
                 return
             text = event.data.replace("\r\n", "\n").replace("\r", "\n")
             if self._approval is None:
                 path = pastedImagePath(text)
                 if path is not None:
-                    self._start_image_task(self._paste_image_path(text, path))
+                    self._start_image_task((text, path))
                 elif not text and sys.platform == "darwin" and not self._clipboard_active:
-                    self._clipboard_active = True
-                    self._start_image_task(self._attach_clipboard())
+                    attach_clipboard(event)
                 else:
                     event.current_buffer.insert_text(self._pastes.insert(text))
             else:
@@ -362,20 +374,19 @@ class InputBroker:
         @keys.add("backspace")
         @keys.add("delete")
         def edit_grapheme(event: KeyPressEvent) -> None:
-            if self._handle_modal(str(event.key_sequence[-1].key)) or self._panel_active():
+            key = event.key_sequence[-1].key
+            if self._handle_modal(str(key)) or self._panel_active():
                 return
             buffer = event.current_buffer
             cursor, text = buffer.cursor_position, buffer.text
-            key = event.key_sequence[-1].key
-            before, after = previous_grapheme(text, cursor), next_grapheme(text, cursor)
             if key == Keys.Left:
-                buffer.cursor_position = before
+                buffer.cursor_position = previous_grapheme(text, cursor)
             elif key == Keys.Right:
-                buffer.cursor_position = after
+                buffer.cursor_position = next_grapheme(text, cursor)
             elif key == Keys.ControlH:
-                buffer.delete_before_cursor(cursor - before)
+                buffer.delete_before_cursor(cursor - previous_grapheme(text, cursor))
             elif key == Keys.Delete:
-                buffer.delete(after - cursor)
+                buffer.delete(next_grapheme(text, cursor) - cursor)
 
         @keys.add("escape", "enter", filter=draft)
         def newline(event: KeyPressEvent) -> None:
@@ -383,54 +394,49 @@ class InputBroker:
                 event.current_buffer.insert_text("\n")
 
         @keys.add("escape")
-        def interrupt(event: KeyPressEvent) -> None:
-            if self._handle_modal("escape"):
-                return
-            if self._approval is not None:
-                self._finish_approval(None)
-            elif self._handle_panel("escape"):
-                return
-            elif self._pause_task is None or self._pause_task.done():
-                self._pause_task = asyncio.create_task(self._pause())
-
         @keys.add("c-c")
-        def control_c(event: KeyPressEvent) -> None:
-            if self._modal is not None:
-                self._handle_modal("ctrl-c" if isinstance(self._modal, (SecretValidationModal, TrustModal)) else "escape")
-                return
-            if self._approval is not None:
-                self._finish_approval(None)
-                return
-            now = monotonic()
-            if self._exit_armed_at is not None and 0 <= now - self._exit_armed_at <= 2:
-                self._request_exit()
-            else:
-                self._exit_armed_at = now
-                if self._exit_timer is not None:
-                    self._exit_timer.cancel()
-                self._exit_timer = asyncio.get_running_loop().call_later(2, self._disarm_exit)
-                self.app.invalidate()
-
         @keys.add("c-d")
-        def eof(event: KeyPressEvent) -> None:
-            if isinstance(self._modal, (SecretValidationModal, TrustModal)):
+        def interrupt(event: KeyPressEvent) -> None:
+            key = event.key_sequence[-1].key
+            if key == Keys.ControlC and self._modal is not None:
+                self._handle_modal("ctrl-c" if isinstance(self._modal, (SecretValidationModal, TrustModal)) else "escape")
+            elif key == Keys.ControlD and isinstance(self._modal, (SecretValidationModal, TrustModal)):
                 self._handle_modal("ctrl-d")
+            elif key == Keys.Escape and self._handle_modal("escape"):
+                return
             elif self._approval is not None:
                 self._finish_approval(None)
-            elif not self._panel_active() and not self.buffer.text:
-                self._request_exit()
+            elif key == Keys.Escape:
+                if not self._handle_panel("escape") and (self._pause_task is None or self._pause_task.done()):
+                    self._pause_task = asyncio.create_task(self._pause())
+            elif key == Keys.ControlD:
+                if not self._panel_active() and not self.buffer.text:
+                    self._request_exit()
+            else:
+                now = monotonic()
+                if self._exit_armed_at is not None and 0 <= now - self._exit_armed_at <= 2:
+                    self._request_exit()
+                else:
+                    self._exit_armed_at = now
+                    if self._exit_timer is not None:
+                        self._exit_timer.cancel()
+                    self._exit_timer = asyncio.get_running_loop().call_later(2, self._disarm_exit)
+                    self.app.invalidate()
 
         return keys
 
     def configure_panels(self, *, tasks: Callable[[], Sequence[BgTask]]) -> None:
         self._list_agent_tasks = tasks
 
+    def _draft_active(self) -> bool:
+        return self._approval is None and self._panel is None
+
     def _panel_active(self) -> bool:
         return self._panel is not None and self._approval is None
 
     def _set_panel(self, panel: AgentTasksPanel | HistoryPanel | TurnDetailsPanel | None) -> None:
         self._panel = panel
-        self.app.layout.focus(self._panel_control if panel is not None else self._control)
+        self.app.layout.focus(self._panel_window if panel is not None else self._draft_window)
         self.app.invalidate()
 
     def _panel_text(self) -> str:
@@ -449,7 +455,7 @@ class InputBroker:
 
     async def _transfer_background(self) -> None:
         callback = self.on_background
-        if callback is None or self._closing or self._state != "running" or self._approval is not None or self._panel is not None:
+        if callback is None or self._closing or self._state != "running" or not self._draft_active():
             return
         try:
             count = await callback()
@@ -472,8 +478,7 @@ class InputBroker:
             else:
                 await self._on_pause()
         except Exception as exc:
-            self._error = exc
-            self._request_exit()
+            self._request_exit(exc)
 
     def _disarm_exit(self) -> None:
         self._exit_armed_at = None
@@ -569,8 +574,7 @@ class InputBroker:
         if key != self._static_rows_key:
             if owned_replay:
                 # 历史回放须按原顺序插入普通通知和渲染后的消息。
-                replay = "".join(self._view.transcript_text(entry) if isinstance(entry, TranscriptItem) else entry
-                                 for entry in self._viewport_entries)
+                replay = "".join(text for _, text in self._viewport_chunks())
             else:
                 replay = self._view.replay()
             raw = clean_text(replay)
@@ -580,7 +584,7 @@ class InputBroker:
         extra = self._static_rows
         state: dict[str, object] = {"epoch": self._welcome_epoch, "home": not self._view.items,
                                    "inputEmpty": not self.buffer.text, "busy": self._state == "running",
-                                   "modalOpen": self._approval is not None or self._panel is not None or self._exit_armed_at is not None,
+                                   "modalOpen": not self._draft_active() or self._exit_armed_at is not None,
                                    "backgroundRunning": self._state == "waiting" or self._queued > 0 or bool(self._status_info.get("backgroundRunning")),
                                    "enabled": self.background == "dark" and not self._closing and not self._welcome_untracked,
                                    "dynamicRows": self._dynamic_rows(), "extraStaticRows": extra,
@@ -613,25 +617,23 @@ class InputBroker:
     async def show_welcome(self, info: Mapping[str, str], *, skip_footer: bool = False) -> None:
         if self._closed or self._closing:
             return
-        if self._task is None or self._reports is None:
+        if self._task is None or self._queries is None:
             raise RuntimeError("请先启动输入owner。")
         if self._motion is not None:
             await self._motion.dispose()
         self._welcome_info = dict(info)
         self._welcome_skip_footer = skip_footer
         self._welcome_still_presented = False
-        self._queries = TerminalQueries(self._reports, self._write_control,
+        self._queries = TerminalQueries(self._queries.reports, self._send,
                                         isTTY=(not isinstance(self._output, PlainTextOutput)
                                                and self._background_env.get("TERM") != "dumb" and self._view.caps.tier != "none"),
                                         cursor_offset=self._dynamic_rows)
         cell = await self._queries.probe() if self.background == "dark" else None
-        self._motion = createWelcomeMotion(reports=self._queries, write=self._write_control,
+        self._motion = createWelcomeMotion(reports=self._queries, write=self._send,
                                            dimensions=lambda: (self._output.get_size().columns, self._output.get_size().rows),
                                            waitUntilRenderFlush=self._wait_render_flush, cell=cell)
         self._motion_state = None
-        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._enqueue_output(self._welcome_text(), True, future)
-        await future
+        await self._send(self._welcome_text(), formatted=True)
         self._update_motion()
         self.app.invalidate()
         # 调用方可能在返回后立即追加启动文字。
@@ -641,42 +643,39 @@ class InputBroker:
     def configure_images(self, *, clipboard: Callable[[], ClipboardPayload] | None = None) -> None:
         self._clipboard_port = clipboard
 
-    def _start_image_task(self, action: Coroutine[Any, Any, None]) -> None:
-        task = asyncio.create_task(action)
+    def _start_image_task(self, pasted: tuple[str, Path] | None = None) -> None:
+        task = asyncio.create_task(self._paste_images(pasted))
         self._image_tasks.add(task)
         def done(future: asyncio.Task[None]) -> None:
             self._image_tasks.discard(future)
             if not future.cancelled():
                 error = future.exception()
                 if error is not None:
-                    self._error = error if isinstance(error, Exception) else RuntimeError("图片读取已中断，草稿保留。")
-                    self._request_exit()
+                    self._request_exit(error if isinstance(error, Exception) else RuntimeError("图片读取已中断，草稿保留。"))
         task.add_done_callback(done)
 
-    async def _attach_clipboard(self) -> None:
+    async def _paste_images(self, pasted: tuple[str, Path] | None) -> None:
         try:
             async with self._image_lock:
-                images = await getClipboardImages(self._clipboard_port)
+                if pasted is None:
+                    images = await getClipboardImages(self._clipboard_port)
+                else:
+                    image = await asyncio.to_thread(imageFromPath, pasted[1])
+                    images = [image] if image is not None else []
                 if self._closed or self._closing:
                     return
-                if not images:
-                    from ..i18n.i18n import getLang
-                    self._input_notice = ("剪贴板没有可用图片或读取失败，原草稿保留。" if getLang() == "zh" else
-                                          "No supported clipboard image or read failed; draft preserved.")
-                else:
-                    self._input_notice = ""
-                    self.buffer.insert_text("".join(self._pastes.insert_image(image) for image in images))
+                if pasted is None:
+                    self._input_notice = "" if images else (
+                        "剪贴板没有可用图片或读取失败，原草稿保留。" if getLang() == "zh" else
+                        "No supported clipboard image or read failed; draft preserved.")
+                if images:
+                    self.buffer.insert_text("".join(self._pastes.insert_image(item) for item in images))
+                elif pasted is not None:
+                    self.buffer.insert_text(self._pastes.insert(pasted[0]))
                 self.app.invalidate()
         finally:
-            self._clipboard_active = False
-
-    async def _paste_image_path(self, original: str, path: Path) -> None:
-        async with self._image_lock:
-            image = await asyncio.to_thread(imageFromPath, path)
-            if self._closed or self._closing:
-                return
-            self.buffer.insert_text(self._pastes.insert_image(image) if image is not None else self._pastes.insert(original))
-            self.app.invalidate()
+            if pasted is None:
+                self._clipboard_active = False
 
     def emit_event(self, kind: str, **payload: Any) -> None:
         if self._closed:
@@ -699,12 +698,10 @@ class InputBroker:
 
     def _style(self) -> Style:
         background = self.background
-        return Style.from_dict({"input-frame": semHex("dim" if self._state == "running" else "jade", background),
-                                "input": f"{semHex('ink', background)} bg:{semHex('panel', background)}",
-                                "permission-status": f"{semHex('jade', background)} bold",
-                                "usage-status": semHex("ink", background),
-                                "dialog-frame": (f"{semHex('gold', background)} bold" if self._modal and self._modal.kind == "approval"
-                                                 else semHex("jade", background))})
+        jade = semHex("jade", background)
+        frame = semHex("dim", background) if self._state == "running" else jade
+        dialog = f"{semHex('gold', background)} bold" if self._modal and self._modal.kind == "approval" else jade
+        return self._input_style(semHex("ink", background), semHex("panel", background), jade, frame, dialog)
 
     def _live_text(self) -> ANSI:
         size = self._output.get_size()
@@ -715,12 +712,11 @@ class InputBroker:
 
     def _before_render(self, app: Application[None]) -> None:
         size = self._output.get_size()
-        if size.columns == self._columns and size.rows == self._rows:
+        if size == self._size:
             return
         if self._motion is not None:
             self._motion.resized()
-        self._columns = size.columns
-        self._rows = size.rows
+        self._size = size
         self._view.caps = Capabilities(self._view.caps.tier, True, size.columns)
         self._resize_epoch += 1
         if self._resize_timer is not None:
@@ -729,16 +725,18 @@ class InputBroker:
             epoch = self._resize_epoch
             self._resize_timer = asyncio.get_running_loop().call_later(.2, self._start_rebuild, epoch)
 
-    def _after_render(self, app: Application[None]) -> None:
-        self._update_motion()
-
     def _start_rebuild(self, epoch: int) -> None:
         if self._resize_timer is not None:
             self._resize_timer.cancel()
         self._resize_timer = None
-        self._resize_task = asyncio.create_task(self._rebuild_viewport(epoch))
-        self._resize_tasks.add(self._resize_task)
-        self._resize_task.add_done_callback(self._resize_tasks.discard)
+        task = asyncio.create_task(self._rebuild_viewport(epoch))
+        self._resize_tasks.add(task)
+        task.add_done_callback(self._resize_tasks.discard)
+
+    def _viewport_chunks(self) -> Iterator[tuple[bool, str]]:
+        """测量和重绘共用同一转录顺序，通知始终按原文显示。"""
+        for entry in self._viewport_entries:
+            yield (True, self._view.transcript_text(entry)) if isinstance(entry, TranscriptItem) else (False, entry)
 
     async def _rebuild_viewport(self, epoch: int) -> None:
         if self._closing or self._closed or epoch != self._resize_epoch or not self._owned_viewport:
@@ -748,12 +746,10 @@ class InputBroker:
         async with self._output_lock:
             if self._closing or self._closed or epoch != self._resize_epoch or not self._owned_viewport:
                 return
-            emitted = False
-            still_presented = False
-            def emit() -> None:
-                nonlocal emitted, still_presented
+            def emit() -> bool | None:
                 if self._closing or epoch != self._resize_epoch:
-                    return
+                    return None
+                still_presented = False
                 size = self._output.get_size()
                 self._output.write_raw("\x1b[0m\x1b[2J\x1b[3J\x1b[H")
                 welcome = self._welcome_text(size)
@@ -762,44 +758,40 @@ class InputBroker:
                     if self.background == "dark" and self._motion is not None:
                         frame = self._motion.still_at_viewport_top(size.columns, size.rows)
                         if frame is not None:
-                            try:
+                            # 文本降级已经显示，定位失败时仍可以继续回放历史。
+                            with suppress(Exception):
                                 # 清屏先确立锚点，再回放会话，避免把锚点滚出屏幕。
                                 self._output.write_raw(frame)
-                            except Exception:
-                                pass  # 文本降级已经显示，可以继续回放历史。
-                            else:
                                 still_presented = True
-                formatted: list[str] = []
-                for entry in self._viewport_entries:
-                    if isinstance(entry, TranscriptItem):
-                        formatted.append(self._view.transcript_text(entry))
+                for formatted, entries in groupby(self._viewport_chunks(), key=lambda pair: pair[0]):
+                    if formatted:
+                        print_formatted_text(self._output, ANSI("".join(text for _, text in entries)), _OUTPUT_STYLE)
                     else:
-                        if formatted:
-                            print_formatted_text(self._output, ANSI("".join(formatted)), _OUTPUT_STYLE)
-                            formatted.clear()
-                        self._output.write(entry)
-                if formatted:
-                    print_formatted_text(self._output, ANSI("".join(formatted)), _OUTPUT_STYLE)
+                        for _, text in entries:
+                            self._output.write(text)
                 self._output.flush()
-                emitted = True
+                return still_presented
             with set_app(self.app):
-                await run_in_terminal(emit)
-            if emitted:
+                still_presented = await run_in_terminal(emit)
+            if still_presented is not None:
                 self._welcome_epoch += 1
                 self._welcome_untracked = False
                 self._welcome_still_presented = still_presented
                 self.app.invalidate()
 
-    def _commit_item(self, item: TranscriptItem) -> None:
-        if text := self._view.transcript_text(item):
-            self._commit_render(text, item=item)
+    def _commit_render(self, entry: str | TranscriptItem) -> None:
+        text = self._view.transcript_text(entry) if isinstance(entry, TranscriptItem) else entry
+        if text:
+            if self._motion is not None:
+                self._motion.pause()
+            self._enqueue_output(text, True, item=entry if isinstance(entry, TranscriptItem) else None)
 
-    def _commit_render(self, text: str, *, item: TranscriptItem | None = None) -> None:
-        if self._motion is not None:
-            self._motion.pause()
-        self._enqueue_output(text, True, item=item)
+    async def _send(self, text: str, guard: Callable[[], bool] | None = None, *, formatted: bool = False) -> bool:
+        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self._enqueue_output(text, "control" if guard is not None else formatted, future, guard)
+        return await future
 
-    def _enqueue_output(self, text: str, formatted: _RenderFormat, future: asyncio.Future[None] | None = None,
+    def _enqueue_output(self, text: str, formatted: _RenderFormat, future: asyncio.Future[bool] | None = None,
                         guard: Callable[[], bool] | None = None, *, item: TranscriptItem | None = None) -> None:
         self._render_queue.append((text, formatted, future, guard, item))
         if self._render_task is None or self._render_task.done():
@@ -810,52 +802,33 @@ class InputBroker:
             while self._render_queue:
                 text, formatted, future, guard, item = self._render_queue.popleft()
                 try:
-                    def emit() -> None:
-                        if guard is not None and not guard():
-                            return
-                        if formatted == "control":
-                            self._output.write_raw(text)
-                            self._output.flush()
-                        elif formatted is True:
+                    def emit() -> bool:
+                        if guard is not None and (self._closed or self._closing or not guard()):
+                            return False
+                        if formatted is True:
                             # 当前写入由 run_in_terminal 接管，须在这次操作返回之前完成绘制。
                             print_formatted_text(self._output, ANSI(text), _OUTPUT_STYLE)
                         else:
-                            self._output.write(text)
+                            write = self._output.write_raw if formatted == "control" else self._output.write
+                            write(text)
                             self._output.flush()
                         if self._owned_viewport and (item is not None or formatted in {False, "notification"}):
                             self._viewport_entries.append(item if item is not None else text)
+                        return True
                     with set_app(self.app):
-                        await run_in_terminal(emit)
-                    if future is not None and not future.done():
-                        future.set_result(None)
+                        emitted = await run_in_terminal(emit)
+                    _complete(future, emitted)
                 except Exception as error:
                     if formatted in {"control", "notification"}:
-                        if future is not None and not future.done():
-                            future.set_exception(error)
+                        _complete(future, False)
                         continue  # 次要提示或标题更新失败后，后续业务输出和任务仍继续。
                     self._render_error = error
-                    if future is not None and not future.done():
-                        future.set_exception(error)
+                    _complete(future, False, error)
                     while self._render_queue:
-                        _, _, pending, _, _ = self._render_queue.popleft()
-                        if pending is not None and not pending.done():
-                            pending.set_exception(error)
+                        _, kind, pending, _, _ = self._render_queue.popleft()
+                        _complete(pending, False, None if kind == "control" else error)
                     self._request_exit()
                     return
-
-    async def _write_control(self, text: str, guard: Callable[[], bool]) -> bool:
-        emitted = False
-        def fresh() -> bool:
-            nonlocal emitted
-            emitted = not self._closed and not self._closing and guard()
-            return emitted
-        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._enqueue_output(text, "control", future, fresh)
-        try:
-            await future
-            return emitted
-        except Exception:
-            return False
 
     async def drain_render(self) -> None:
         self._view.flush_live()
@@ -869,12 +842,7 @@ class InputBroker:
             return t("ui.turn.needsApproval")
         if self._exit_armed_at is not None and 0 <= monotonic() - self._exit_armed_at <= 2:
             return t("ui.hint.ctrlcExit")
-        labels = {"idle": "就绪", "running": "运行中", "waiting": "等待中", "paused": "已暂停",
-                  "recovering": "恢复中", "closed": "已结束"}
-        english = {"idle": "Ready", "running": "Running", "waiting": "Waiting", "paused": "Paused",
-                   "recovering": "Recovering", "closed": "Closed"}
-        from ..i18n.i18n import getLang
-        status = (labels if getLang() == "zh" else english).get(self._state, self._state)
+        status = (_STATUS_ZH if getLang() == "zh" else _STATUS_EN).get(self._state, self._state)
         if self._input_notice:
             return self._input_notice
         hint = "Ctrl+O " + t("ui.turn.details")
@@ -884,54 +852,43 @@ class InputBroker:
     def _protocol_event(self, kind: str, **data: object) -> None:
         if self._queries is not None:
             self._queries.on_event(kind, **data)
-        if kind == "focus" and self._motion is not None:
-            self._motion.setFocused(data.get("focused") is True)
-        if kind == "focus" and data.get("focused") is True:
-            self.clear_attention()
-        elif kind == "query-ended" and data.get("query") == "background":
-            future = self._background_future
-            result = data.get("result")
-            if future is not None and not future.done():
-                color = None
-                if isinstance(result, dict) and all(isinstance(result.get(key), int) for key in ("red", "green", "blue")):
-                    color = fromRGB(result["red"], result["green"], result["blue"])
-                future.set_result(color)
-        elif kind == "paste-rejected":
-            self._input_notice = "此次粘贴超过 8 MiB，已整段拒收，原草稿保留。"
-            self.app.invalidate()
-        elif kind == "paste-accepted":
-            self._input_notice = ""
+        if kind == "focus":
+            focused = data.get("focused") is True
+            if self._motion is not None:
+                self._motion.setFocused(focused)
+            if focused:
+                self.clear_attention()
+        elif kind in {"paste-rejected", "paste-accepted"}:
+            self._input_notice = "此次粘贴超过 8 MiB，已整段拒收，原草稿保留。" if kind == "paste-rejected" else ""
             self.app.invalidate()
 
-    def _request_exit(self) -> None:
+    def _request_exit(self, error: Exception | None = None) -> None:
+        if error is not None:
+            self._error = error
         self._closing = True
         if self._motion is not None:
             self._motion.pause()
         if self._queries is not None:
             self._queries.dispose()
         self._resize_epoch += 1
-        if self._resize_timer is not None:
-            self._resize_timer.cancel()
-            self._resize_timer = None
-        if self._exit_timer is not None:
-            self._exit_timer.cancel()
-            self._exit_timer = None
+        for timer in (self._resize_timer, self._exit_timer):
+            if timer is not None:
+                timer.cancel()
+        self._resize_timer = self._exit_timer = None
         self._finish_approval(None)
         if self.app.is_running and not self.app.is_done:
             self.app.exit()
 
-    def _finish_approval(self, text: str | None) -> None:
+    def _finish_approval(self, text: str | None, owner: Modal | None = None) -> None:
         future = self._approval
-        if future is not None:
+        if future is not None and (owner is None or self._modal is owner):
             self._approval = None
             self._approval_prompt = ""
             self._modal = None
             self._secret_answer = False
             self._answer.reset()
-            self.app.layout.focus(self._panel_control if self._panel is not None else self._control)
-            self.app.invalidate()
-            if not future.done():
-                future.set_result(text)
+            self._set_panel(self._panel)
+            _complete(future, text)
 
     def _dialog_text(self) -> str:
         size = self._output.get_size()
@@ -946,8 +903,7 @@ class InputBroker:
         try:
             handled = modal.handle(key, text, self._answer)
         except Exception as error:
-            self._error = error
-            self._request_exit()
+            self._request_exit(error)
             return True
         if modal.finished:
             if modal.cancelled and modal.kind == "approval":
@@ -957,12 +913,17 @@ class InputBroker:
                 self._pause_task = asyncio.create_task(pause_only())
             if modal.kind == "choice" and modal.value is not None:
                 self.emit_event("user_message", text=modal.value)
-            def finish_current() -> None:
-                if self._modal is modal:
-                    self._finish_approval(modal.value)
-            asyncio.get_running_loop().call_soon(finish_current)
+            asyncio.get_running_loop().call_soon(self._finish_approval, modal.value, modal)
         self.app.invalidate()
         return handled
+
+    async def _watch_cancel(self, future: asyncio.Future[str | None], cancelled: Callable[[], bool]) -> None:
+        while not future.done():
+            if cancelled():
+                if self._approval is future:
+                    self._finish_approval(None)
+                return
+            await asyncio.sleep(.05)
 
     async def _open_modal(
         self, prompt: str, *, modal: Modal | None = None, secret: bool = False,
@@ -977,27 +938,15 @@ class InputBroker:
         self._approval_prompt = prompt
         self._secret_answer = secret
         self._answer.reset()
-        self.app.layout.focus(self._answer_control)
+        self.app.layout.focus(self._answer_window)
         self.app.invalidate()
         self.mark_attention()
-        async def watch_cancel() -> None:
-            while not future.done():
-                if cancelled is not None and cancelled():
-                    if self._approval is future:
-                        self._finish_approval(None)
-                    return
-                await asyncio.sleep(.05)
-        watcher = asyncio.create_task(watch_cancel()) if cancelled is not None else None
+        watcher = asyncio.create_task(self._watch_cancel(future, cancelled)) if cancelled is not None else None
         try:
             answer = await future
             return None if cancelled is not None and cancelled() else answer
         finally:
-            if watcher is not None:
-                watcher.cancel()
-                try:
-                    await watcher
-                except asyncio.CancelledError:
-                    pass
+            await _stop_helper(watcher)
             if self._approval is future:
                 self._finish_approval(None)
 
@@ -1010,25 +959,25 @@ class InputBroker:
         async with self._approval_lock:
             task: asyncio.Task[None] | None = None
 
-            async def attempt(value: str) -> None:
+            async def attempt(modal: SecretValidationModal, value: str) -> None:
                 try:
                     accepted = await submit(value)
                 except (Exception, asyncio.CancelledError):
-                    if self._modal is modal:
-                        self._finish_approval(None)
+                    self._finish_approval(None, modal)
                     raise
-                if self._modal is modal:
-                    if accepted:
-                        self._finish_approval(value)
-                    else:
-                        modal.busy = False
-                        self.app.invalidate()
+                if accepted:
+                    self._finish_approval(value, modal)
+                elif self._modal is modal:
+                    modal.busy = False
+                    self.app.invalidate()
 
             def begin(value: str) -> None:
                 nonlocal task
-                task = asyncio.create_task(attempt(value))
+                if (current := owner()) is not None:
+                    task = asyncio.create_task(attempt(current, value))
 
             modal = SecretValidationModal(prompt, validating, begin)
+            owner = weakref.ref(modal)  # 提交回调不持有已关闭的密钥弹窗。
             try:
                 return await self._open_modal(prompt, modal=modal, secret=True)
             finally:
@@ -1049,27 +998,20 @@ class InputBroker:
         async with self._approval_lock:
             modal = Modal(title, items, initial=initial_index, wrap=wrap)
             original = modal.selection.value
-            async def update() -> None:
-                if refresh is None:
-                    return
+            async def update(fetch: Callable[[], Awaitable[Sequence[SelectItem]]]) -> None:
                 try:
-                    fresh = await refresh()
+                    fresh = await fetch()
                 except Exception:
                     return  # 模型列表读取失败时，保留当前模型。
                 if fresh and self._modal is modal and not modal.finished:
                     modal.selection.items = list(fresh)
                     modal.selection.index = next((index for index, item in enumerate(fresh) if item["value"] == original), 0)
                     self.app.invalidate()
-            updater = asyncio.create_task(update()) if refresh is not None else None
+            updater = asyncio.create_task(update(refresh)) if refresh is not None else None
             try:
                 return await self._open_modal(title, modal=modal)
             finally:
-                if updater is not None:
-                    updater.cancel()
-                    try:
-                        await updater
-                    except asyncio.CancelledError:
-                        pass
+                await _stop_helper(updater)
 
     async def ask_choice(self, question: str, options: Sequence[str], multi: bool = False,
                          *, cancelled: Callable[[], bool] | None = None) -> str | None:
@@ -1093,12 +1035,10 @@ class InputBroker:
         async with self._approval_lock:
             modal = Modal.skills(controls)
             await self._open_modal("", modal=modal)
-            from ..i18n.i18n import getLang
             return ("技能设置已保存，重启生效。" if getLang() == "zh" else "Skill settings saved; restart to apply.") if modal.changed else ""
 
     async def ask_selection(self, prompt: str, *, cancelled: Callable[[], bool] | None = None) -> str | None:
-        async with self._approval_lock:
-            return await self._open_modal(prompt, cancelled=cancelled)
+        return await self.ask_text(prompt, cancelled=cancelled)
 
     def restore_submission(self, text: Content) -> None:
         """把未确认的提交放回草稿，并保留用户正在编辑的内容与相对光标位置。"""
@@ -1132,7 +1072,7 @@ class InputBroker:
         try:
             reports = Reports(self._protocol_event,
                               cpr_pending=lambda: self.app.renderer.waiting_for_cpr)
-            self._reports = reports
+            self._queries = TerminalQueries(reports, self._send, isTTY=True)
             gate = ParserGate(self._input, reports, monotonic)
             expiry = asyncio.create_task(expire_reports())
             await self.app.run_async(pre_run=started, set_exception_handler=False,
@@ -1141,8 +1081,7 @@ class InputBroker:
             pass
         except Exception as exc:
             self._error = exc
-            if not ready.done():
-                ready.set_exception(exc)
+            _complete(ready, None, exc)
         finally:
             if self._queries is not None:
                 self._queries.dispose()
@@ -1153,27 +1092,13 @@ class InputBroker:
                 if self._render_task is not None:
                     await self._render_task
             if self._background_task is not None and not self._background_task.done():
-                self._background_task.cancel()
-                try:
-                    await self._background_task
-                except asyncio.CancelledError:
-                    pass
-            if expiry is not None:
-                expiry.cancel()
-                try:
-                    await expiry
-                except asyncio.CancelledError:
-                    pass
+                await _stop_helper(self._background_task)
+            await _stop_helper(expiry)
             if gate is not None:
                 gate.restore()
-            self._reports = None
-            self._closed = True
-            self._finish_approval(None)
-            self._submissions.put_nowait(None)
-            if self._owns_input:
-                self._input.close()
-            if not ready.done():
-                ready.set_result(None)
+            self._queries = None
+            self._close_input()
+            _complete(ready, None)
 
     async def _initialize_background(self, ready: asyncio.Future[None]) -> None:
         try:
@@ -1183,25 +1108,11 @@ class InputBroker:
         except Exception:
             pass  # 显示探测失败时，以深色方案继续，业务循环不受影响。
         finally:
-            if not ready.done():
-                ready.set_result(None)
+            _complete(ready, None)
 
     async def _probe_background(self) -> str | None:
-        reports = self._reports
-        if reports is None:
-            return None
-        self._background_future = asyncio.get_running_loop().create_future()
-        reports.begin("background", monotonic())
-        reports.deadline = monotonic() + .25
-        await self._write_control("\x1b]11;?\x07", lambda: reports.kind == "background")
-        try:
-            return await asyncio.wait_for(asyncio.shield(self._background_future), .3)
-        except TimeoutError:
-            if reports.kind == "background":
-                reports.settle("timeout")
-            return None
-        finally:
-            self._background_future = None
+        rgb = await self._queries.background() if self._queries is not None else None
+        return fromRGB(rgb["red"], rgb["green"], rgb["blue"]) if rgb and rgb.keys() >= {"red", "green", "blue"} else None
 
     async def start(self) -> None:
         if self._closed:
@@ -1214,12 +1125,11 @@ class InputBroker:
 
     async def next_submission(self) -> Content | None:
         if self._closed and self._submissions.empty():
-            if self._error is not None:
-                raise self._error
-            return None
-        if self._task is None:
+            text = None
+        elif self._task is None:
             raise RuntimeError("请先启动输入owner。")
-        text = await self._submissions.get()
+        else:
+            text = await self._submissions.get()
         if text is None and self._error is not None:
             raise self._error
         return text
@@ -1229,9 +1139,14 @@ class InputBroker:
             self._welcome_untracked = True
             if self._motion is not None:
                 self._motion.resized()
-        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._enqueue_output(text + end, False, future)
-        await future
+        await self._send(text + end)
+
+    def _close_input(self) -> None:
+        self._closed = True
+        self._finish_approval(None)
+        self._submissions.put_nowait(None)
+        if self._owns_input:
+            self._input.close()
 
     async def close(self) -> None:
         self._closing = True
@@ -1245,10 +1160,7 @@ class InputBroker:
             await asyncio.gather(*tuple(self._image_tasks))
         if self._task is None:
             if not self._closed:
-                self._closed = True
-                self._submissions.put_nowait(None)
-                if self._owns_input:
-                    self._input.close()
+                self._close_input()
             return
         self._request_exit()
         await self._task

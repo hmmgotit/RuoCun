@@ -16,19 +16,27 @@ class SSEParseResult:
 
 
 def parseSSEChunk(buffer: str) -> SSEParseResult:
+    return SSEParseResult(*_split(buffer))
+
+
+def _split(buffer: str) -> tuple[list[str], str]:
     normalized = buffer.replace("\r\n", "\n")
-    parts = normalized.split("\n\n")
-    rest = parts.pop() if parts else ""
-    payloads: list[str] = []
-    for event in parts:
-        for line in event.split("\n"):
-            if line.startswith("data:"):
-                payloads.append(line[len("data:"):].strip())
-    return SSEParseResult(payloads=payloads, rest=rest)
+    events = normalized.split("\n\n")
+    rest = events.pop()
+    # 常见的单行帧直接复用列表。多行事件和注释统一按行读取完整区间。
+    for i, event in enumerate(events):
+        if "\n" in event or not event.startswith("data: "):
+            events.clear()
+            lines = normalized[:len(normalized) - len(rest)].split("\n")
+            return [line[5:].strip() for line in lines if line.startswith("data:")], rest
+        events[i] = event[6:].strip()
+    return events, rest
 
 
 class SSEByteDecoder:
     """缓存尚未收齐的 UTF-8 字节。流关闭时仍无法完成解码则报告错误。"""
+
+    __slots__ = ("_decoder",)
 
     def __init__(self) -> None:
         self._decoder = codecs.getincrementaldecoder("utf-8")("strict")
@@ -43,20 +51,23 @@ class SSEByteDecoder:
 class SSEStreamParser:
     """串联增量解码、换行归一和分帧，产出各事件中的数据。"""
 
+    __slots__ = ("_decoder", "_buffer", "_renormalize")
+
     def __init__(self) -> None:
         self._decoder = SSEByteDecoder()
         self._buffer = ""
+        self._renormalize = False
 
     def feed(self, chunk: bytes) -> list[str]:
-        self._buffer += self._decoder.feed(chunk)
-        result = parseSSEChunk(self._buffer)
-        self._buffer = result.rest
-        return result.payloads
+        text = self._decoder.feed(chunk)
+        self._buffer += text
+        # 不完整的行无需再分帧。畸形 CRCRLF 仍按原规则逐块归一。
+        if "\n" not in text and not self._renormalize:
+            return []
+        payloads, self._buffer = _split(self._buffer)
+        self._renormalize = "\r\n" in self._buffer
+        return payloads
 
     def flush(self) -> list[str]:
         self._buffer += self._decoder.flush()
-        if not self._buffer.strip():
-            return []
-        # 流结束时仍解析最后一个未以空行收尾的事件。
-        buf = self._buffer if self._buffer.endswith("\n\n") else self._buffer + "\n\n"
-        return parseSSEChunk(buf).payloads
+        return _split(self._buffer + "\n\n")[0]

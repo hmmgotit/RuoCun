@@ -7,8 +7,7 @@ import os
 from collections.abc import Mapping
 from typing import Any, Literal
 
-from ..client.resilient import _jsNumber
-from ..config.compat import resolve_env
+from ..config.compat import js_number_or, resolve_env
 
 TAGS_KEY = "lmnr.association.properties.tags"
 
@@ -33,16 +32,11 @@ def cacheTag(usage: Mapping[str, Any] | None = None) -> Literal["cache_hit", "ca
     return None
 
 
-def _number(value: str | None, fallback: float) -> float:
-    number = _jsNumber(value or "")
-    return fallback if not number or math.isnan(number) else number
-
-
 def cacheLow(usage: Mapping[str, Any] | None = None, floor: float | None = None,
              rate: float | None = None, *, environ: Mapping[str, str] | None = None) -> dict[str, Any] | None:
     env = os.environ if environ is None else environ
-    floor = _number(resolve_env("OBS_CACHE_LOW_FLOOR", env), 10000) if floor is None else floor
-    rate = _number(resolve_env("OBS_CACHE_LOW_RATE", env), 0.5) if rate is None else rate
+    floor = js_number_or(resolve_env("OBS_CACHE_LOW_FLOOR", env), 10000) if floor is None else floor
+    rate = js_number_or(resolve_env("OBS_CACHE_LOW_RATE", env), 0.5) if rate is None else rate
     prompt = usage.get("prompt_tokens", 0) if usage else 0
     if not prompt or prompt < floor:
         return None

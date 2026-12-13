@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
@@ -12,13 +13,17 @@ import signal
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
+from ..json_codec import canonical as canonical
 from ..platform.process_tree import (
     ForegroundResult,
     ShellLaunchRejected,
+    ShellLaunchUnconfirmed,
     ShellOutputDenied,
     run_foreground_plan,
 )
@@ -42,11 +47,10 @@ if TYPE_CHECKING:
     from ..platform.windows.ipc import PeerIdentity, PipeServer
 
 PROTOCOL_VERSION = 1
+LOG_BLOCK = 65536
+CONTROL_FIELDS = ("version", "session_id", "run_id", "launch_id", "plan_digest")
+EXECUTION_FIELDS = ("version", "session_id", "task_id", "run_id", "launch_id", "plan_digest")
 TERMINAL = {"completed", "failed", "canceled"}
-
-
-def canonical(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
 def digest(value: Any) -> str:
@@ -73,19 +77,39 @@ def write_signed(path: Path, payload: dict[str, Any], capability: bytes) -> None
             time.sleep(.02)
 
 
-def read_signed(path: Path, capability: bytes) -> dict[str, Any]:
+def read_document(path: Path) -> bytes:
+    """有界读取，保留签名文件的原始字节，包括非规范化的空格与编码。"""
+    try:
+        stream = path.open("rb", buffering=0)
+    except PermissionError as error:
+        # Windows 替换状态文件后，旧句柄有时尚未释放。CRT 可能只返回 EACCES。
+        # 只重新核验并打开一次状态文件，不重发执行许可或命令。
+        if (os.name != "nt" or path.name != "runner-state.json" or error.errno != errno.EACCES
+                or getattr(error, "winerror", None) not in (None, 32)):
+            raise
+        verify_private_file(path)
+        stream = path.open("rb", buffering=0)
+    with stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > 2 * 1024 * 1024:
+            raise ValueError("runner收据或清单超过允许大小。")
+        raw = stream.read(size + 1)
+        if len(raw) != size:
+            raise ValueError("runner收据或清单在读取时发生变化。")
+        return raw
+
+
+def read_signed(path: Path, capability: bytes, *, capture: Callable[[bytes], None] | None = None) -> dict[str, Any]:
     verify_private_file(path)
-    limit = 2 * 1024 * 1024
-    with path.open("rb") as stream:
-        raw = stream.read(limit + 1)
-    if len(raw) > limit:
-        raise ValueError("runner收据或清单超过允许大小。")
+    raw = read_document(path)
     value = json.loads(raw)
     if not isinstance(value, dict) or not isinstance(value.get("payload"), dict) or not isinstance(value.get("mac"), str):
         raise ValueError("runner收据格式无效。")
     expected = hmac.new(capability, canonical(value["payload"]), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(value["mac"], expected):
         raise ValueError("runner收据认证失败。")
+    if capture is not None:
+        capture(raw)
     return cast(dict[str, Any], value["payload"])
 
 
@@ -98,12 +122,16 @@ def identity(value: Any) -> ProcessIdentity:
 
 
 def package_files() -> dict[str, str]:
-    root = Path(__file__).resolve().parents[1]
+    root = os.fspath(Path(__file__).resolve().parents[1])
     names = ("tools/shell_runner.py", "platform/process_tree.py", "platform/windows/process_tree.py",
              "platform/windows/ipc.py", "platform/shell_output.py", "platform/sandbox.py",
              "platform/sandbox_policy.py", "platform/windows/sandbox.py", "platform/windows/mxc_bridge.py",
-             "platform/windows/durable_file.py", "platform/shell_plan.py", "version.py")
-    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
+             "platform/windows/durable_file.py", "platform/shell_plan.py", "json_codec.py", "version.py")
+    digests = {}
+    for name in names:
+        with open(os.path.join(root, name.replace("/", os.sep)), "rb", buffering=0) as source:
+            digests[name] = hashlib.sha256(source.read()).hexdigest()
+    return digests
 
 
 def plan_payload(plan: ShellExecutionPlan) -> dict[str, Any]:
@@ -118,15 +146,12 @@ def parse_plan(value: dict[str, Any]) -> ShellExecutionPlan:
     data["analysis"] = ShellAnalysis(**raw_analysis)
     data["argv"] = tuple(data["argv"])
     data["environment"] = tuple(tuple(pair) for pair in data["environment"])
-    settings = data.get("protectedSettings", ())
-    if not isinstance(settings, (tuple, list)) or not all(isinstance(item, str) and Path(item).is_absolute() for item in settings):
-        raise ValueError("runner执行计划中的规则文件无效。")
-    data["protectedSettings"] = tuple(settings)
-    roots = data.get("additionalWriteDirectories", ())
-    if (not isinstance(roots, (tuple, list)) or len(roots) > 8
-            or not all(isinstance(root, str) and Path(root).is_absolute() for root in roots)):
-        raise ValueError("runner执行计划中的额外目录无效。")
-    data["additionalWriteDirectories"] = tuple(roots)
+    for key, label in (("protectedSettings", "规则文件"), ("additionalWriteDirectories", "额外目录")):
+        paths = data.get(key, ())
+        if (not isinstance(paths, (tuple, list)) or key == "additionalWriteDirectories" and len(paths) > 8
+                or not all(isinstance(path, str) and Path(path).is_absolute() for path in paths)):
+            raise ValueError(f"runner执行计划中的{label}无效。")
+        data[key] = tuple(paths)
     stdout = data.get("stdoutFile")
     parent = data.get("stdoutParentIdentity")
     if stdout is not None and (not isinstance(stdout, str) or not Path(stdout).is_absolute()):
@@ -154,30 +179,41 @@ def validate_manifest(manifest: dict[str, Any], *, session_id: str, run_id: str,
         raise ValueError("runner清单执行计划摘要不匹配。")
 
 
-def log_facts(directory: Path) -> dict[str, dict[str, Any]]:
+def log_facts(directory: Path, blocks: dict[str, bytes] | None = None) -> dict[str, dict[str, Any]]:
     facts: dict[str, dict[str, Any]] = {}
+    block = memoryview(bytearray(LOG_BLOCK))
     for name in LOGS:
         file = directory / name
         verify_private_file(file)
         sha = hashlib.sha256()
         count = 0
+        checks = bytearray() if blocks is not None and name.endswith(".txt") else None
         with file.open("rb") as data:
-            while chunk := data.read(65536):
+            while used := data.readinto(block):
+                chunk = block[:used]
                 sha.update(chunk)
-                count += len(chunk)
+                if checks is not None:
+                    checks.extend(hashlib.sha256(chunk).digest())
+                count += used
+        if checks is not None and blocks is not None:
+            blocks[name] = bytes(checks)
         facts[name] = {"bytes": count, "sha256": sha.hexdigest()}
     return facts
 
 
+def require_match(actual: dict[str, Any], expected: dict[str, Any], fields: tuple[str, ...], message: str) -> None:
+    for name in fields:
+        if actual.get(name) != expected.get(name):
+            raise ValueError(message)
+
+
 def validate_terminal(receipt: dict[str, Any], manifest: dict[str, Any], directory: Path,
-                      runner_identity: dict[str, Any]) -> None:
-    for name in ("version", "session_id", "task_id", "run_id", "launch_id", "plan_digest"):
-        if receipt.get(name) != manifest.get(name):
-            raise ValueError("runner终态收据身份不匹配。")
+                      runner_identity: dict[str, Any], blocks: dict[str, bytes] | None = None) -> None:
+    require_match(receipt, manifest, EXECUTION_FIELDS, "runner终态收据身份不匹配。")
     if (receipt.get("phase") != "terminal" or receipt.get("status") not in TERMINAL
             or receipt.get("runner_identity") != runner_identity):
         raise ValueError("runner终态缺少原执行器身份或真实终态。")
-    if receipt.get("logs") != log_facts(directory):
+    if receipt.get("logs") != log_facts(directory, blocks):
         raise ValueError("runner终态输出附件缺失或摘要不匹配。")
     if receipt.get("closed") is not True:
         raise ValueError("runner终态尚未确认进程树和输出关闭。")
@@ -228,7 +264,7 @@ class Runner:
         self.server: PipeServer | None = None
         self.transport_poisoned = False
         self.state: dict[str, Any] = {
-            **{name: self.manifest[name] for name in ("version", "session_id", "task_id", "run_id", "launch_id", "plan_digest")},
+            **{name: self.manifest[name] for name in EXECUTION_FIELDS},
             "runner_identity": asdict(current), "owner_identity": self.manifest["owner_identity"],
             "control_epoch": 0, "endpoint": self.manifest["endpoint"], "server_helper_identity": None,
             "phase": "bootstrap", "status": "launching", "started": False, "cancel_requested": False,
@@ -260,25 +296,23 @@ class Runner:
             raise RuntimeError("runner输出持久关闭未确认。") from errors[0]
         sync_directory(self.directory)
 
-    def raw_output(self, index: int, chunk: bytes) -> None:
+    def _write_log(self, index: int, chunk: bytes, failure: str) -> None:
         view = memoryview(chunk)
         while view:
             count = self.files[index].write(view)
             if count is None or count <= 0:
-                raise OSError("runner输出写入未完成。")
+                raise OSError(failure)
+            if count == len(view):
+                return
             view = view[count:]
 
+    def raw_output(self, index: int, chunk: bytes) -> None:
+        self._write_log(index, chunk, "runner输出写入未完成。")
+
     def text_output(self, stream: str, text: str) -> None:
-        if not text:
-            return
-        index = 2 if stream == "stdout" else 3
-        data = text.encode("utf-8", errors="backslashreplace")
-        view = memoryview(data)
-        while view:
-            count = self.files[index].write(view)
-            if count is None or count <= 0:
-                raise OSError("runner解码输出写入未完成。")
-            view = view[count:]
+        if text:
+            data = text.encode("utf-8", errors="backslashreplace")
+            self._write_log(2 if stream == "stdout" else 3, data, "runner解码输出写入未完成。")
 
     def finish(self, result: ForegroundResult, *, launch_rejected: bool = False, output_denied: bool = False) -> None:
         self.close_logs()
@@ -314,16 +348,14 @@ class Runner:
             else:
                 self.finish(result)
         except BaseException as error:
-            try:
+            with suppress(BaseException):
                 self.close_logs()
-            except BaseException:
-                pass
             with self.lock:
                 self.state.update(status="unknown", phase="execution-unconfirmed", error_type=type(error).__name__)
-                try:
+                if type(error) is ShellLaunchUnconfirmed and error.mxc_psec_denied is True:
+                    self.state["mxc_psec_denied"] = True
+                with suppress(BaseException):
                     self.persist()
-                except BaseException:
-                    pass
             self.done.set()
 
     def confirm_start(self) -> None:
@@ -338,14 +370,11 @@ class Runner:
         if self.worker is not None or self.state["started"] or self.done.is_set():
             return
         grant = read_signed(self.directory / "grant.json", self.capability)
-        for name in ("version", "session_id", "task_id", "run_id", "launch_id", "plan_digest", "control_epoch", "owner_identity"):
-            if grant.get(name) != self.state.get(name):
-                raise ValueError("runner启动许可已经过期或身份不匹配。")
+        require_match(grant, self.state, (*EXECUTION_FIELDS, "control_epoch", "owner_identity"), "runner启动许可已经过期或身份不匹配。")
         # 以独占方式认领启动。即使已写出认领、尚未更新签名状态，也能挡住重复执行。
         claim = self.directory / "start.claim"
         with claim.open("xb") as data:
-            payload = {"run_id": self.state["run_id"], "launch_id": self.state["launch_id"],
-                       "plan_digest": self.state["plan_digest"], "control_epoch": self.state["control_epoch"]}
+            payload = {k: self.state[k] for k in ("run_id", "launch_id", "plan_digest", "control_epoch")}
             data.write(canonical(payload))
             data.flush()
             os.fsync(data.fileno())
@@ -363,9 +392,7 @@ class Runner:
 
     def control(self, payload: dict[str, Any], owner: ProcessIdentity) -> dict[str, Any]:
         with self.lock:
-            for name in ("version", "session_id", "run_id", "launch_id", "plan_digest"):
-                if payload.get(name) != self.state.get(name):
-                    raise ValueError("runner控制身份不匹配。")
+            require_match(payload, self.state, CONTROL_FIELDS, "runner控制身份不匹配。")
             claimed = identity(payload.get("owner_identity"))
             if owner != claimed:
                 raise ValueError("runner控制方OS身份与声明不匹配。")
@@ -466,10 +493,8 @@ class Runner:
                             self.transport_poisoned = True
                             with self.lock:
                                 self.state["transport_error"] = type(error).__name__
-                                try:
+                                with suppress(BaseException):
                                     self.persist()
-                                except BaseException:
-                                    pass
                 if self.worker is not None:
                     self.worker.join()
             finally:

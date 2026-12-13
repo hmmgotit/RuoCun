@@ -17,6 +17,7 @@
   --allow 规则 / --ask 规则 / --deny 规则  追加本次权限规则
   --add-dir 目录  允许访问的额外工作目录
   --sandbox     为本次运行启用系统沙箱。默认关闭。/sandbox [on|off] 查看或切换，与权限模式独立。
+  --sandbox-check  在临时空目录自检原生沙箱启动，不需要 API key，不会改变开关。
   --yolo        免审批模式；deny 规则与危险调用边界仍有效
   --goal、--task、--coordinator  启用同一长任务模式，保留权限边界
   --continue, -c [会话ID]  恢复本目录会话，省略ID选最近未完成会话
@@ -88,7 +89,8 @@ ruocun --cwd <原工作区> --upgrade-session <ID>：先停止使用旧会话的
 /plan 切换只读规划；/mode plan 也可进入；/permissions [list] 查看规则。
 /permissions add|remove <allow|ask|deny> <规则> 管理规则；托管及显式兼容来源只读。
 /permissions review 查看项目免审批范围变更；逐项核对后，输入显示的 /permissions approve 命令认可本批。
-/sandbox 查看当前执行位置；/sandbox on 开启受管 Shell 沙箱，/sandbox off 切换回宿主。
+/sandbox 查看执行位置，/sandbox on 开启受管 Shell 沙箱，/sandbox off 切换回宿主。
+/sandbox check 在空目录执行一次固定回显，检查原生沙箱能否启动。
 ruocun trust [--cwd 目录] 明确信任项目配置，不连接模型；显式兼容来源保持只读。
 ruocun Skill add <本地路径|Git地址> [--user|--project] 安装完整Skills资源，不连接模型。
 操作员入口 Skill 保留大写，默认用户级，--project选择当前项目；没有参数会显示用法。

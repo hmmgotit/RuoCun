@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, field
-from typing import Any, Literal, Protocol
+from dataclasses import asdict, dataclass, field, replace
+from typing import Any, Literal, Protocol, TypedDict, Unpack
 
 from ..platform.file_contract import (
     AtomicFileError,
@@ -177,6 +177,20 @@ class RunRecord:
     cancel_requested: bool
     snapshot: dict[str, Any]
 
+    def _renamed_snapshot(self, description: str) -> dict[str, Any]:
+        snapshot = {**self.snapshot, "description": description}
+        if isinstance(execution := snapshot.get("background_execution"), dict):
+            snapshot["background_execution"] = {**execution, "description": description}
+        return snapshot
+
+    def _archive_messages(self) -> list[dict[str, Any]] | None:
+        """实时写入和旧库升级均优先归档运行快照，旧记录可回落到恢复材料。"""
+        messages = self.snapshot.get("messages")
+        material = self.snapshot.get("recovery_material")
+        if not isinstance(messages, list) and isinstance(material, dict):
+            messages = material.get("messages")
+        return messages if isinstance(messages, list) and self.kind in {"agent", "fork"} else None
+
 
 def task_inbox_messages(inbox: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"role": "user", "content": "[追加指令] " + entry["message"]} for entry in inbox]
@@ -229,6 +243,12 @@ class Checkpoint:
     task_title: str | None = None
     reflection_state: dict[str, Any] | None = None
 
+    def _payload(self) -> dict[str, Any]:
+        """摘要与落盘复用字段布局。消息是原生 JSON，编码前无需再复制整段转录。"""
+        fields = asdict(replace(self, messages=()))
+        fields["messages"] = self.messages
+        return fields
+
 
 @dataclass(frozen=True)
 class ArchiveDerivation:
@@ -260,6 +280,15 @@ class ArchiveImport:
     attachment_sources: dict[str, str] = field(default_factory=dict)
 
 
+class _ArchiveOptions(TypedDict, total=False):
+    archive_rewrite: ArchiveRewrite | None
+    archive_import: ArchiveImport | None
+
+
+class _WriteOptions(_ArchiveOptions, total=False):
+    operation_id: str | None
+
+
 @dataclass(frozen=True)
 class ArchiveOperation:
     operation_id: str
@@ -268,17 +297,40 @@ class ArchiveOperation:
     revision: int
 
 
+_encode = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode
+_encode_sql = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode
+
+
+def _json_bytes(value: Any, *, sqlite: bool = False) -> bytes:
+    """转义孤立代理项。仅旧有 SQLite 记录允许非有限数，归档和摘要仍然拒绝。"""
+    return (_encode_sql if sqlite else _encode)(value).encode("utf-8", errors="backslashreplace")
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(_json_bytes(value)).hexdigest()
+
+
 def archive_request_digest(run: RunRecord | None, event: OutboxEvent | None, *,
                            tool_ref: ToolRef | None = None, result: ToolResult | None = None,
                            archive_rewrite: ArchiveRewrite | None = None,
                            archive_import: ArchiveImport | None = None) -> str:
-    value = {"format": 1, "run": asdict(run) if run is not None else None,
-             "event": asdict(event) if event is not None else None,
-             "tool_ref": asdict(tool_ref) if tool_ref is not None else None, "result": result,
-             "rewrite": asdict(archive_rewrite) if archive_rewrite is not None else None,
-             "import": asdict(archive_import) if archive_import is not None else None}
-    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(raw.encode("utf-8", errors="backslashreplace")).hexdigest()
+    # 归档协议保留空字段，检查点则省略未提供的可选项。
+    value: dict[str, Any] = {"format": 1, "result": result}
+    for key, item in (("run", run), ("event", event), ("tool_ref", tool_ref),
+                      ("rewrite", archive_rewrite), ("import", archive_import)):
+        value[key] = asdict(item) if item is not None else None
+    return _digest(value)
+
+
+def _plain_messages(value: Any, depth: int = 12) -> bool:
+    """常规消息可直接交给 JSON。对自定义对象、环或很深的输入仍使用原有数据类转换。"""
+    if type(value) in (str, int, bool, float, type(None)):
+        return True
+    if not depth:
+        return False
+    if type(value) is dict:
+        return all(type(k) is str and _plain_messages(v, depth - 1) for k, v in value.items())
+    return type(value) in (list, tuple) and all(_plain_messages(v, depth - 1) for v in value)
 
 
 def checkpoint_request_digest(
@@ -286,36 +338,36 @@ def checkpoint_request_digest(
     archive_rewrite: ArchiveRewrite | None = None, archive_import: ArchiveImport | None = None,
 ) -> str:
     """按固定版本和序列化口径为检查点请求计算摘要，会话身份也是摘要输入。"""
-    request = {
+    payload = checkpoint._payload() if _plain_messages(checkpoint.messages) else asdict(checkpoint)
+    for field_name in ("background", "task_title", "reflection_state"):
+        if payload[field_name] is None:
+            payload.pop(field_name, None)
+    request: dict[str, Any] = {
         "version": 1,
         "expected_revision": expected_revision,
-        "checkpoint": asdict(checkpoint),
+        "checkpoint": payload,
         "consumed_event_ids": list(consumed_event_ids),
     }
-    if archive_rewrite is not None:
-        request["archive_rewrite"] = asdict(archive_rewrite)
-    if archive_import is not None:
-        request["archive_import"] = asdict(archive_import)
-    if checkpoint.background is None:
-        request["checkpoint"].pop("background", None)  # type: ignore[attr-defined]
-    if checkpoint.task_title is None:
-        request["checkpoint"].pop("task_title", None)  # type: ignore[attr-defined]
-    if checkpoint.reflection_state is None:
-        request["checkpoint"].pop("reflection_state", None)  # type: ignore[attr-defined]
-    encoded = json.dumps(
-        request, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8", errors="backslashreplace")
-    return hashlib.sha256(encoded).hexdigest()
+    for key, item in (("archive_rewrite", archive_rewrite), ("archive_import", archive_import)):
+        if item is not None:
+            request[key] = asdict(item)
+    return _digest(request)
+
+
+def _checkpoint_id(operation_id: str | None, digest: str) -> str:
+    # 队列和数据库各自校验内容，同一层的默认操作 ID 直接复用已计算的摘要。
+    op_id = operation_id if operation_id is not None else "checkpoint-v1:" + digest
+    if not op_id or len(op_id) > 256:
+        raise StoreError("检查点操作身份不能为空或超过 256 字符。")
+    return op_id
 
 
 def checkpoint_operation_id(
-    expected_revision: int, checkpoint: Checkpoint, consumed_event_ids: tuple[str, ...], *,
-    archive_rewrite: ArchiveRewrite | None = None, archive_import: ArchiveImport | None = None,
+    expected_revision: int, checkpoint: Checkpoint, consumed_event_ids: tuple[str, ...],
+    **options: Unpack[_ArchiveOptions],
 ) -> str:
-    return "checkpoint-v1:" + checkpoint_request_digest(
-        expected_revision, checkpoint, consumed_event_ids,
-        archive_rewrite=archive_rewrite, archive_import=archive_import,
-    )
+    digest = checkpoint_request_digest(expected_revision, checkpoint, consumed_event_ids, **options)
+    return _checkpoint_id(None, digest)
 
 
 @dataclass(frozen=True)
@@ -438,16 +490,14 @@ class StoragePort(Protocol):
         result: ToolResult,
         run_update: RunRecord | None,
         event: OutboxEvent | None,
-        *, operation_id: str | None = None, archive_rewrite: ArchiveRewrite | None = None,
-        archive_import: ArchiveImport | None = None,
+        **options: Unpack[_WriteOptions],
     ) -> None:
         """在同一事务内提交工具结果、关联运行状态和待投递事件。"""
         ...
 
     def commit_run_event(
-        self, owner: DbOwner, run_update: RunRecord, event: OutboxEvent | None, *,
-        operation_id: str | None = None, archive_rewrite: ArchiveRewrite | None = None,
-        archive_import: ArchiveImport | None = None,
+        self, owner: DbOwner, run_update: RunRecord, event: OutboxEvent | None,
+        **options: Unpack[_WriteOptions],
     ) -> OutboxEvent | None:
         """无需提交工具结果时，可单独保存后台进展和关联事件。"""
         ...
@@ -474,10 +524,7 @@ class StoragePort(Protocol):
         expected_revision: int,
         checkpoint: Checkpoint,
         consumed_event_ids: tuple[str, ...],
-        *,
-        operation_id: str | None = None,
-        archive_rewrite: ArchiveRewrite | None = None,
-        archive_import: ArchiveImport | None = None,
+        **options: Unpack[_WriteOptions],
     ) -> int:
         """同事务提交消息、后台状态和投递确认，返回新版本后才更新内存。"""
         ...

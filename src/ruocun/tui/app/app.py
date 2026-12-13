@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Protocol, cast
@@ -19,11 +18,12 @@ from ..capabilities import Capabilities
 from ..input_text import normalizeSurrogates
 from ..markdown import renderMarkdown
 from ..onboarding.select import SelectItem
-from ..theme import PALETTES, paint
-from ..width import displayWidth, padEnd
+from ..theme import PALETTES, colorPrefix, paint
+from ..width import clip_columns, displayWidth, padEnd
 from .format import parseTodoResult
 from .types import AccountActions, LiveState, TranscriptItem
 
+_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]+")
 _SGR = re.compile(r"\x1b\[[0-9;]*m")
 _VT = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b.")
 _VERBS = {"Read": "readFile", "ListDir": "listDir", "Grep": "grepFiles", "Glob": "fileSearch", "Bash": "execShell",
@@ -35,8 +35,10 @@ _SHELL_STATUS = re.compile(r"^\[(?:exit (?P<code>-?\d+)|超时|已中断)(?:\]|[
 
 def clean_text(value: str) -> str:
     """清除原文中的终端控制序列，只有渲染器生成的样式可以控制终端。"""
-    return "".join(char for char in _VT.sub("", normalizeSurrogates(value))
-                   if char in "\n\t" or ord(char) >= 32 and ord(char) != 127)
+    if value.isprintable():
+        return value
+    text = normalizeSurrogates(value)
+    return _CONTROLS.sub("", _VT.sub("", text))
 
 
 def wrap_panel_text(text: str, columns: int) -> list[str]:
@@ -54,24 +56,26 @@ def wrap_panel_text(text: str, columns: int) -> list[str]:
 
 
 def panel_line(text: str, columns: int) -> str:
-    width = 0
     line = clean_text(text).replace("\n", " ").replace("\t", " ")
-    for index, char in enumerate(line):
-        width += get_cwidth(char)
-        if width > max(1, columns - 4):
-            return line[:index]
-    return line
+    return clip_columns(line, max(1, columns - 4), get_cwidth)
+
+
+def scroll_offset(key: str, offset: int, page: int, maximum: int) -> int:
+    delta = {"up": -1, "down": 1, "pageup": -page, "pagedown": page}.get(key, 0)
+    return max(0, min(maximum, offset + delta))
 
 
 def tail(text: str, maximum: int, cols: int = 80) -> str:
-    rows, index, lines = 0, len(text.split("\n")), text.split("\n")
-    while index > 0:
-        following = rows + max(1, math.ceil(displayWidth(lines[index - 1]) / max(1, cols)))
-        if following > maximum:
-            break
-        rows = following
-        index -= 1
-    return text if index <= 0 else "…\n" + "\n".join(lines[index:])
+    end = len(text)
+    width = max(1, cols)
+    while True:
+        start = text.rfind("\n", 0, end) + 1
+        maximum -= max(1, (displayWidth(text[start:end]) + width - 1) // width)
+        if maximum < 0:
+            return "…\n" + text[end + 1:]
+        if not start:
+            return text
+        end = start - 1
 
 
 def _verb(name: str) -> str:
@@ -80,9 +84,8 @@ def _verb(name: str) -> str:
 
 def activityLabel(name: str, raw: str) -> str:
     try:
-        args = json.loads(raw)
-        if not isinstance(args, dict):
-            args = {}
+        parsed = json.loads(raw)
+        args = parsed if isinstance(parsed, dict) else {}
     except (ValueError, TypeError):
         args = {}
     def text(key: str) -> str:
@@ -94,14 +97,12 @@ def activityLabel(name: str, raw: str) -> str:
     if name in {"Grep", "WebSearch"}:
         value = json.dumps(text("pattern" if name == "Grep" else "query"), ensure_ascii=False)
         return f"{_verb(name)} {value}" + (f" ({text('glob')})" if name == "Grep" and text("glob") else "")
-    if name == "Glob":
-        return f"{_verb(name)} {text('glob')}"
+    if name in {"Glob", "WebFetch"}:
+        return f"{_verb(name)} {text('glob' if name == 'Glob' else 'url')}"
     if name == "Bash":
-        return "$ " + text("command").split("\n")[0][:80]
+        return "$ " + text("command")[:80].partition("\n")[0]
     if name in {"BashOutput", "KillShell", "TodoWrite"}:
-        return t("ui.tool." + {"BashOutput": "execPoll", "KillShell": "execKill", "TodoWrite": "todoWrite"}[name])
-    if name == "WebFetch":
-        return f"{_verb(name)} {text('url')}"
+        return t("ui.tool." + _VERBS[name])
     if name == "MemoryWrite":
         return f"{_verb(name)} {text('text')[:50]}"
     if name == "Skill":
@@ -111,28 +112,27 @@ def activityLabel(name: str, raw: str) -> str:
     return _verb(name)
 
 
+_DETAIL = {"Read": "lines", "ListDir": "items", "Grep": "matches", "Glob": "found", "WebSearch": "results"}
+
+
 def resultDetail(name: str, ok: bool, content: str, shell_status: str = "") -> str:
-    lines = content.split("\n")
-    if not ok:
-        return (shell_status or lines[0])[:120]
+    if not ok or name == "WebSearch" and content.startswith(("订阅源补充 · ", "Publisher feed · ")):
+        return shell_status[:120] if not ok and shell_status else content[:120].partition("\n")[0]
+    if name in _DETAIL:
+        if name != "Read" and content.startswith("("):
+            return content
+        return t("ui.detail." + _DETAIL[name], content.count("\n\n" if name == "WebSearch" else "\n") + 1)
     if name == "Write":
-        count = re.search(r"[(（](\d+) (?:行|lines?)[)）]", lines[0])
+        end = content.find("\n")
+        count = re.search(r"[(（](\d+) (?:行|lines?)[)）]", content if end < 0 else content[:end])
         return t("ui.detail.lines", int(count[1])) if count else ""
-    if name == "Read":
-        return t("ui.detail.lines", len(lines))
-    if name in {"ListDir", "Grep", "Glob"}:
-        return content if content.startswith("(") else t("ui.detail." + {"ListDir": "items", "Grep": "matches", "Glob": "found"}[name], len(lines))
-    if name == "WebSearch" and content.startswith(("订阅源补充 · ", "Publisher feed · ")):
-        return lines[0][:120]
-    if name == "WebSearch":
-        return content if content.startswith("(") else t("ui.detail.results", len(content.split("\n\n")))
     if name == "WebFetch":
-        if len(lines) > 1 and re.fullmatch(r"https?://\S+ \(HTTP \d{3}\)", lines[1]):
-            return lines[0][:120]
+        if re.match(r"[^\n]*\nhttps?://\S+ \(HTTP \d{3}\)(?:\n|\Z)", content):
+            return content[:120].partition("\n")[0]
         return t("ui.detail.chars", len(content))
     if name == "Skill":
         if content.startswith("未找到"):
-            return lines[0][:80]
+            return content[:80].partition("\n")[0]
         match = re.search(r"^# Skill:\s*(.+)$", content, re.M)
         return t("ui.tool.skillLoaded", " " + match[1].strip() if match else "")
     return ""
@@ -156,9 +156,7 @@ class App:
     def _panel(self, text: str) -> str:
         if self.caps.tier == "none":
             return text
-        rgb, ansi256, ansi16 = PALETTES[self.background]["panel"]
-        prefix = (f"\x1b[48;2;{rgb[0]};{rgb[1]};{rgb[2]}m" if self.caps.tier == "truecolor" else
-                  f"\x1b[48;5;{ansi256}m" if self.caps.tier == "ansi256" else f"\x1b[{ansi16}m")
+        prefix = colorPrefix(PALETTES[self.background]["panel"], self.caps.tier, 48)
         return prefix + self._paint(text, "ink") + "\x1b[49m"
 
     def _push(self, kind: str, **data: Any) -> None:
@@ -213,21 +211,20 @@ class App:
                     shell_status, ok = line, marker["code"] == "0"
                     break
         try:
-            args = json.loads(raw)
-            if not isinstance(args, dict):
-                raise ValueError("arguments")
-            if ok and name in {"Edit", "MultiEdit"}:
-                rows = [line for block in re.findall(r"```diff\n([\s\S]*?)\n```", content) for line in block.split("\n")]
-                edits = args.get("edits", []) if name == "MultiEdit" else []
-                removed = [""] * len(edits) if edits else clean_text(str(args.get("old_string", ""))).removesuffix("\n").split("\n")
-                added = [""] * len(edits) if edits else clean_text(str(args.get("new_string", ""))).removesuffix("\n").split("\n")
-                self._push("diff", path=clean_text(str(args.get("path", ""))), rows=rows, removed=removed, added=added)
-            elif ok and name == "TodoWrite":
-                self._push("todo", items=parseTodoResult(content))
-            else:
-                raise ValueError("ordinary tool")
+            args = json.loads(raw) if ok and name in {"Edit", "MultiEdit", "TodoWrite"} else None
+            if isinstance(args, dict):
+                if name == "TodoWrite":
+                    self._push("todo", items=parseTodoResult(content))
+                else:
+                    rows = [line for block in re.findall(r"```diff\n([\s\S]*?)\n```", content) for line in block.split("\n")]
+                    edits = args.get("edits", []) if name == "MultiEdit" else []
+                    removed = [""] * len(edits) if edits else clean_text(str(args.get("old_string", ""))).removesuffix("\n").split("\n")
+                    added = [""] * len(edits) if edits else clean_text(str(args.get("new_string", ""))).removesuffix("\n").split("\n")
+                    self._push("diff", path=clean_text(str(args.get("path", ""))), rows=rows, removed=removed, added=added)
         except (ValueError, TypeError):
-            displayed = content.removesuffix("\n[exit 0]") if name == "Bash" and content.split("\n")[-1].strip() == "[exit 0]" else content
+            args = None
+        if not isinstance(args, dict):
+            displayed = content.removesuffix("\n[exit 0]") if name == "Bash" else content
             self._push("tool", name=name, label=clean_text(activityLabel(name, raw)), detail=resultDetail(name, ok, displayed, shell_status), ok=ok,
                        output=displayed.split("\n") if displayed.strip() else [], rawArgs=raw)
         if name in self.live.tools:
@@ -245,16 +242,15 @@ class App:
         self._push("user", text=clean_text(text))
 
     def emit(self, kind: str, **payload: Any) -> None:
-        if kind in {"reasoning", "content", "notice", "user_message"}:
-            {"reasoning": self.reasoning, "content": self.content, "notice": self.notice,
-             "user_message": self.userMessage}[kind](str(payload["text"]))
+        if kind in ("content", "reasoning"):
+            (self.content if kind == "content" else self.reasoning)(str(payload["text"]))
+        elif kind in ("notice", "user_message"):
+            (self.notice if kind == "notice" else self.userMessage)(str(payload["text"]))
         elif kind == "assistant_done":
             self.assistantDone(payload["message"])
         elif kind == "shell_output":
             self.shell_output(str(payload["stream"]), str(payload["text"]))
-        elif kind == "error":
-            self._push(kind, text=clean_text(str(payload["text"])))
-        elif kind == "permission_mode":
+        elif kind in {"error", "permission_mode"}:
             self._push(kind, text=clean_text(str(payload["text"])))
         elif kind == "tool_start":
             self.toolStart(payload)
@@ -321,9 +317,9 @@ class App:
                 header = self._paint((label if expanded else panel_line(label, self.caps.columns)) +
                                      ("\n  " + detail if detail else ""), "vermilion")
             lines = [header]
-            if expanded and data["rawArgs"]:
-                lines.append(self._paint("  ⎿ " + t("ui.row.args") + " " + data["rawArgs"], "dim"))
             if expanded:
+                if data["rawArgs"]:
+                    lines.append(self._paint("  ⎿ " + t("ui.row.args") + " " + data["rawArgs"], "dim"))
                 lines.extend(self._paint(("  ⎿ " if index == 0 else "    ") + line, "dim") for index, line in enumerate(output))
             return "\n".join(lines)
         return ""
@@ -346,14 +342,11 @@ class App:
         parts = []
         if self.expanded and text:
             parts.append(tail(text, max(1, maximum - 2), columns))
-        if self.live.tools:
-            label = t("ui.activity.toolRequest", _verb(self.live.tools[-1]))
-        elif self.live.shell_tail:
-            label = t("ui.activity.toolRequest", _verb("Bash"))
-        elif self.live.content:
-            label = t("ui.activity.replying")
-        elif self.live.reasoning:
-            label = t("ui.activity.thinking")
+        if self.live.tools or self.live.shell_tail:
+            tool = self.live.tools[-1] if self.live.tools else "Bash"
+            label = t("ui.activity.toolRequest", _verb(tool))
+        elif text:
+            label = t("ui.activity.replying" if self.live.content else "ui.activity.thinking")
         elif working:
             label = t("ui.activity.working")
         else:
@@ -386,13 +379,12 @@ class App:
         self.turn_start = 0
         self.live = LiveState()
         # 重建内部展示记录时暂时关闭终端提交，由调用方决定何时重绘。
-        commit, commit_item = self._commit, self._commit_item
-        self._commit = lambda _text: None
-        self._commit_item = None
+        commit_item = self._commit_item
+        self._commit_item = lambda _item: None
         try:
             self.restore_history(messages)
         finally:
-            self._commit, self._commit_item = commit, commit_item
+            self._commit_item = commit_item
 
 
 class HistoryPanel:
@@ -411,14 +403,13 @@ class HistoryPanel:
     def handle(self, key: str, rows: int) -> None:
         if self.review is not None:
             page = max(1, rows - 6)
-            moves = {"up": -1, "down": 1, "pageup": -page, "pagedown": page}
-            self.offset = max(0, min(len(self._lines) - page, self.offset + moves.get(key, 0)))
+            self.offset = scroll_offset(key, self.offset, page, len(self._lines) - page)
         elif key == "enter" and self.index >= 0:
             start = self.users[self.index]
             end = self.users[self.index + 1] if self.index + 1 < len(self.users) else len(self.items)
             self.review = self.items[start:end]
         elif key in {"up", "down"}:
-            self.index = max(0, min(len(self.users) - 1, self.index + (1 if key == "down" else -1)))
+            self.index = scroll_offset(key, self.index, 1, len(self.users) - 1)
 
     def render(self, columns: int, rows: int) -> str:
         zh = getLang() == "zh"

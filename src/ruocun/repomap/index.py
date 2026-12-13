@@ -16,7 +16,7 @@ from pathlib import Path
 
 from ..config.compat import resolve_env
 from ..tools.glob import walkFiles
-from .extract import FileExtract, extractFileSync
+from .extract import FileExtract, _check_cancelled, extractFileSync
 from .graph import FileEntry, buildGraph
 from .languages import langForFile
 from .render import RenderedFile, renderRepoMap
@@ -49,8 +49,7 @@ def repoMapTokenBudget(environ: Mapping[str, str] | None = None) -> int:
 def _build(root: str, budget: int, signal: threading.Event | None, *, refresh: bool) -> RepoMapResult:
     files: list[tuple[str, str]] = []
     for absolute, relative in walkFiles(root):
-        if signal is not None and signal.is_set():
-            raise InterruptedError("代码地图构建已取消。")
+        _check_cancelled(signal)
         if langForFile(relative) is None or re.search(r"\.min\.|\.d\.ts$", relative):
             continue
         files.append((absolute, relative))
@@ -58,8 +57,7 @@ def _build(root: str, budget: int, signal: threading.Event | None, *, refresh: b
             break
     entries = []
     for absolute, relative in files:
-        if signal is not None and signal.is_set():
-            raise InterruptedError("代码地图构建已取消。")
+        _check_cancelled(signal)
         try:
             stat = Path(absolute).stat()
             if not Path(absolute).is_file() or stat.st_size == 0 or stat.st_size > MAX_FILE_BYTES:
@@ -80,11 +78,10 @@ def _build(root: str, budget: int, signal: threading.Event | None, *, refresh: b
     truncated = len(files) >= MAX_FILES
     if not entries:
         return RepoMapResult("", 0, truncated)
-    if signal is not None and signal.is_set():
-        raise InterruptedError("代码地图构建已取消。")
+    _check_cancelled(signal)
     ranks = buildGraph(entries, signal=signal).ranks
-    ranked = sorted(entries, key=lambda entry: (-ranks.get(entry.rel, 0), entry.rel))
-    text = renderRepoMap([RenderedFile(entry.rel, entry.extract.defs) for entry in ranked], budget)
+    entries.sort(key=lambda entry: (-ranks.get(entry.rel, 0), entry.rel))
+    text = renderRepoMap([RenderedFile(entry.rel, entry.extract.defs) for entry in entries], budget)
     return RepoMapResult(text, len(entries), truncated)
 
 

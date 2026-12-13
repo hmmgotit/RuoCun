@@ -1,16 +1,14 @@
 """从受管 Shell 控制器读取新增输出或最近的日志。同一后台命令没有新输出时节流。"""
 from __future__ import annotations
 
-import json
 import time
-from importlib.resources import files
 from typing import Any
 
 from .sandbox import shellSandboxLabel
-from .schema import objectSchema
+from .schema import objectSchema, parameter, toolText
 from .types import Tool, ToolContext
 
-_TEXT: dict[str, Any] = json.loads(files("ruocun.tools").joinpath("resources/exec-shell-poll.json").read_text("utf-8"))
+_TEXT = toolText("exec-shell-poll")
 
 _lastPollAt: dict[str, float] = {}
 
@@ -55,6 +53,6 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
 
 execShellPollTool = Tool(
     name="BashOutput", description=_TEXT["description"], descriptionEn=_TEXT["descriptionEn"],
-    schema=objectSchema({"id": {"type": "string", "description": _TEXT["parameters"]["id"]}}, ["id"]),
+    schema=objectSchema({"id": parameter("string", _TEXT["parameters"]["id"])}, ["id"]),
     capability="read", handler=_handler,
 )

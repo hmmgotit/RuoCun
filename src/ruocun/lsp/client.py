@@ -15,8 +15,10 @@ import subprocess
 import threading
 from collections.abc import Mapping
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
+
+from ..json_codec import compactJson, strictJson
 
 MAX_HEADER_BYTES = 16 * 1024
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
@@ -90,7 +92,7 @@ class LspClient:
             raise ConnectionError("LSP 协议连接不可用。") from self._failure
         if process is None or process.stdin is None or process.returncode is not None:
             raise ConnectionError("LSP server 已退出或尚未启动。")
-        payload = json.dumps(message, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        payload = strictJson(message).encode("utf-8")
         if len(payload) > MAX_MESSAGE_BYTES:
             raise ValueError("LSP 消息超过16MiB边界，未发送。")
         async with self._write_lock:
@@ -108,22 +110,23 @@ class LspClient:
         if len(self._pending) >= 128:
             raise RuntimeError("LSP 并发请求达到上限。")
         request_id = self._next_id
-        future = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
         self._pending[request_id] = future
         try:
-            deadline = asyncio.get_running_loop().time() + (self.request_timeout if timeout is None else timeout)
+            deadline = loop.time() + (self.request_timeout if timeout is None else timeout)
             await asyncio.wait_for(self._write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}),
-                                   max(.001, deadline - asyncio.get_running_loop().time()))
+                                   max(.001, deadline - loop.time()))
             while not future.done():
                 if signal is not None and signal.is_set():
                     raise InterruptedError("LSP 请求已取消。")
-                remaining = deadline - asyncio.get_running_loop().time()
+                remaining = deadline - loop.time()
                 if remaining <= 0:
                     raise TimeoutError("LSP 请求超过等待期限。")
                 await asyncio.wait({future}, timeout=min(.05, remaining))
             return future.result()
         except (InterruptedError, TimeoutError, asyncio.CancelledError):
-            with contextlib.suppress(OSError, ValueError, ConnectionError, TimeoutError):
+            with contextlib.suppress(OSError, ValueError):
                 await asyncio.wait_for(self._notify("$/cancelRequest", {"id": request_id}), 1)
             raise
         finally:
@@ -169,19 +172,16 @@ class LspClient:
                         await self._write({"jsonrpc": "2.0", "id": identity,
                                            "error": {"code": -32601, "message": "Method not found"}})
                     continue  # 客户端没有注册服务端主动调用的扩展处理器。
-                if type(identity) is not int:
-                    continue
-                future = self._pending.get(identity)
+                future = self._pending.get(identity) if type(identity) is int else None
                 if future is None or future.done():
                     continue  # 迟到的响应按原请求编号匹配，已取消的编号没有等待方。
                 if "error" in message:
-                    error = message["error"]
-                    future.set_exception(RuntimeError("LSP server error: " + str(error)))
+                    future.set_exception(RuntimeError("LSP server error: " + str(message["error"])))
                 elif "result" in message:
                     future.set_result(message["result"])
                 else:
                     raise ValueError("LSP response 缺少result/error。")
-        except (OSError, ValueError, ConnectionError, asyncio.IncompleteReadError) as error:
+        except (OSError, ValueError, asyncio.IncompleteReadError) as error:
             self._failure = error
             for future in self._pending.values():
                 if not future.done():
@@ -237,11 +237,8 @@ class LspClient:
         await self._initializing
 
     async def _sync(self, filePath: str) -> str:
-        path = Path(filePath)
-        if not path.is_absolute():
-            path = self.root / path
-        path = path.resolve()
-        uri = pathToFileUri(path)
+        path = (self.root / Path(filePath)).resolve()
+        uri = path.as_uri()
         async with self._sync_lock:
             stat = await asyncio.to_thread(path.stat)
             existing = self._documents.get(uri)
@@ -257,9 +254,12 @@ class LspClient:
                 self._documents[uri] = version, stat.st_mtime_ns
         return uri
 
-    async def _prep(self, path: str, line: int, character: int, signal: threading.Event | None) -> dict[str, Any]:
+    async def _query(self, operation: str, path: str, line: int, character: int, signal: threading.Event | None) -> Any:
         await self._ready(signal)
-        return {"textDocument": {"uri": await self._sync(path)}, "position": toLspPosition(line, character)}
+        params: dict[str, Any] = {"textDocument": {"uri": await self._sync(path)}, "position": toLspPosition(line, character)}
+        if operation == "references":
+            params["context"] = {"includeDeclaration": True}
+        return await self.request("textDocument/" + operation, params, signal=signal)
 
     @staticmethod
     def formatLocations(result: Any, emptyMsg: str) -> str:
@@ -267,32 +267,23 @@ class LspClient:
         return "\n".join(fmtLocation(item if "uri" in item else {
             "uri": item["targetUri"], "range": item["targetRange"]}) for item in locations) if locations else emptyMsg
 
-    async def _locations(self, operation: str, empty: str, path: str, line: int, character: int,
-                         signal: threading.Event | None) -> str:
-        params = await self._prep(path, line, character, signal)
-        if operation == "references":
-            params["context"] = {"includeDeclaration": True}
-        return self.formatLocations(await self.request("textDocument/" + operation, params, signal=signal), empty)
-
     async def definition(self, path: str, line: int, character: int, *, signal: threading.Event | None = None) -> str:
-        return await self._locations("definition", "未找到定义", path, line, character, signal)
+        return self.formatLocations(await self._query("definition", path, line, character, signal), "未找到定义")
 
     async def references(self, path: str, line: int, character: int, *, signal: threading.Event | None = None) -> str:
-        return await self._locations("references", "未找到引用", path, line, character, signal)
+        return self.formatLocations(await self._query("references", path, line, character, signal), "未找到引用")
 
     async def implementation(self, path: str, line: int, character: int, *, signal: threading.Event | None = None) -> str:
-        return await self._locations("implementation", "未找到实现", path, line, character, signal)
+        return self.formatLocations(await self._query("implementation", path, line, character, signal), "未找到实现")
 
     async def hover(self, path: str, line: int, character: int, *, signal: threading.Event | None = None) -> str:
-        result = await self.request("textDocument/hover", await self._prep(path, line, character, signal), signal=signal)
+        result = await self._query("hover", path, line, character, signal)
         content = result.get("contents") if result else None
         if not content:
             return "(无 hover 信息)"
-        if isinstance(content, str):
-            return content
         if isinstance(content, list):
             return "\n".join(item if isinstance(item, str) else item.get("value", "") for item in content)
-        value = content.get("value")
+        value = content if isinstance(content, str) else content.get("value")
         return value if isinstance(value, str) else "(无 hover 信息)"
 
     async def documentSymbol(self, path: str, *, signal: threading.Event | None = None) -> str:
@@ -314,28 +305,26 @@ class LspClient:
         result = await self.request("workspace/symbol", {"query": query}, signal=signal)
         return "\n".join(item["name"] + "  " + fmtLocation(item["location"]) for item in result) if result else f"未找到匹配「{query}」的符号"
 
-    async def _hierarchy(self, path: str, line: int, character: int, signal: threading.Event | None) -> Any:
-        result = await self.request("textDocument/prepareCallHierarchy", await self._prep(path, line, character, signal), signal=signal)
-        return result[0] if result else None
+    async def _hierarchy(self, path: str, line: int, character: int, signal: threading.Event | None,
+                         direction: Literal["incomingCalls", "outgoingCalls"] | None = None) -> str:
+        result = await self._query("prepareCallHierarchy", path, line, character, signal)
+        if not result or not (item := result[0]):
+            return "(该位置无法建立调用层级——需是函数/方法)"
+        if direction is None:
+            return compactJson(item)
+        calls = await self.request("callHierarchy/" + direction, {"item": item}, signal=signal)
+        key = "from" if direction == "incomingCalls" else "to"
+        return ("\n".join(call[key]["name"] + "  " + fmtLocation(call[key]) for call in calls)
+                if calls else "(没有调用方)" if direction == "incomingCalls" else "(没有被调用方)")
 
     async def prepareCallHierarchy(self, path: str, line: int, character: int, *, signal: threading.Event | None = None) -> str:
-        item = await self._hierarchy(path, line, character, signal)
-        return json.dumps(item, ensure_ascii=False, separators=(",", ":")) if item else "(该位置无法建立调用层级——需是函数/方法)"
-
-    async def _calls(self, incoming: bool, path: str, line: int, character: int, signal: threading.Event | None) -> str:
-        item = await self._hierarchy(path, line, character, signal)
-        if not item:
-            return "(该位置无法建立调用层级——需是函数/方法)"
-        result = await self.request("callHierarchy/" + ("incomingCalls" if incoming else "outgoingCalls"), {"item": item}, signal=signal)
-        key = "from" if incoming else "to"
-        return ("\n".join(call[key]["name"] + "  " + fmtLocation(call[key]) for call in result)
-                if result else "(没有调用方)" if incoming else "(没有被调用方)")
+        return await self._hierarchy(path, line, character, signal)
 
     async def incomingCalls(self, path: str, line: int, character: int, *, signal: threading.Event | None = None) -> str:
-        return await self._calls(True, path, line, character, signal)
+        return await self._hierarchy(path, line, character, signal, "incomingCalls")
 
     async def outgoingCalls(self, path: str, line: int, character: int, *, signal: threading.Event | None = None) -> str:
-        return await self._calls(False, path, line, character, signal)
+        return await self._hierarchy(path, line, character, signal, "outgoingCalls")
 
     async def dispose(self) -> None:
         if self._disposing is None:

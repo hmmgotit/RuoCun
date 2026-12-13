@@ -6,13 +6,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
-from dataclasses import asdict, replace
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import asdict, fields, is_dataclass, replace
 from pathlib import Path
 from time import time_ns
-from typing import TYPE_CHECKING, Any, Callable, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Concatenate,
+    Iterator,
+    Literal,
+    ParamSpec,
+    TypeGuard,
+    TypeVar,
+    Unpack,
+    overload,
+)
 
 from ..platform.windows.durable_file import (
     PrivateDirectory,
@@ -20,6 +34,7 @@ from ..platform.windows.durable_file import (
     local_path,
     verify_private_file,
 )
+from . import archive, sqlite_port
 from .contract import (
     FORMAT,
     LEGACY_SESSION_USER_VERSION,
@@ -57,8 +72,10 @@ from .contract import (
     ToolResult,
     UnknownOutcomeBlockedError,
     VersionRejectError,
+    _ArchiveOptions,
+    _checkpoint_id,
+    _json_bytes,
     archive_request_digest,
-    checkpoint_operation_id,
     checkpoint_request_digest,
     task_inbox_messages,
 )
@@ -70,6 +87,7 @@ if TYPE_CHECKING:
     import sqlite3
 
 _T = TypeVar("_T")
+_P = ParamSpec("_P")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, json TEXT NOT NULL);
@@ -104,11 +122,14 @@ _TABLE_COLUMNS = {
 }
 
 
-def _validate_schema(con: "sqlite3.Connection") -> None:
-    tables = {str(row[0]) for row in con.execute(
+def _table_names(con: "sqlite3.Connection") -> set[str]:
+    return {str(name) for (name,) in con.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
     )}
-    if tables != set(_TABLE_COLUMNS):
+
+
+def _validate_schema(con: "sqlite3.Connection") -> None:
+    if _table_names(con) != _TABLE_COLUMNS.keys():
         raise CorruptDatabaseError("会话数据库表结构不完整或未经版本迁移。")
     for name, expected in _TABLE_COLUMNS.items():
         actual = tuple((row[1], row[2], row[3], row[5]) for row in con.execute(f"PRAGMA table_info({name})"))
@@ -118,17 +139,25 @@ def _validate_schema(con: "sqlite3.Connection") -> None:
         raise CorruptDatabaseError("会话数据库完整性校验失败。")
 
 
-def _validated_checkpoint(con: "sqlite3.Connection") -> dict[str, Any]:
+def _validate_current_schema(con: "sqlite3.Connection", version_error: str | None = None) -> None:
+    version = int(con.execute("PRAGMA user_version").fetchone()[0])
+    if version != USER_VERSION:
+        raise VersionRejectError(version_error or f"会话版本不兼容（{version}），未修改原数据。")
+    _validate_schema(con)
+
+
+def _compatible_identity(identity: object) -> TypeGuard[dict[str, Any]]:
+    return (isinstance(identity, dict) and identity.get("product") == PRODUCT
+            and identity.get("format") == FORMAT and identity.get("storage_version") == STORAGE_VERSION)
+
+
+def _validated_checkpoint(con: "sqlite3.Connection") -> tuple[dict[str, Any], bool]:
     if _read_meta(con, "pruned") is not None:
         raise VersionRejectError("会话已封存清理，拒绝恢复或重新取得执行权。")
     identity = _read_meta(con, "identity")
     if isinstance(identity, dict) and identity.get("storage_version") == 1:
         raise VersionRejectError("旧会话需要显式离线备份升级；请停止旧进程后使用 --upgrade-session。")
-    if not isinstance(identity, dict) or (
-        identity.get("product") != PRODUCT
-        or identity.get("format") != FORMAT
-        or identity.get("storage_version") != STORAGE_VERSION
-    ):
+    if not _compatible_identity(identity):
         raise VersionRejectError("会话产品/数据身份不符，拒绝接管。")
     raw = _read_meta(con, "checkpoint")
     if not isinstance(raw, dict):
@@ -141,39 +170,41 @@ def _validated_checkpoint(con: "sqlite3.Connection") -> dict[str, Any]:
         or checkpoint.revision != revision or revision < 1
     ):
         raise CorruptDatabaseError("检查点身份或 revision 与权威记录不一致。")
-    _all_tools(con)
-    _all_runs(con)
-    _pending_events(con)
-    from .archive import validate_projection
-    validate_projection(con, checkpoint.session_id, "main", list(checkpoint.messages))
-    return raw
+    # 逐表完成校验，不能因已有未决项跳过后面的表。只保留结清标记，不让账本明细与归档叠加。
+    tools_done = all(tool.state == "result_committed" for tool in _all_tools(con))
+    runs_done = all(run.status in {"completed", "failed", "canceled"} for run in _all_runs(con))
+    delivered = not _pending_events(con)
+    archive.validate_projection(con, checkpoint.session_id, "main", list(checkpoint.messages))
+    return raw, tools_done and runs_done and delivered
+
+
+def _settled(checkpoint: dict[str, Any], work_done: bool) -> bool:
+    return (checkpoint.get("background_state") == "closed"
+            and not any(item.get("state") == "queued" for item in checkpoint.get("accepted_inputs", []))
+            and work_done)
 
 
 # ---------------------------------------------------------------------------
 # 状态记录保存在 SQLite 的 JSON 列中，下面的助手负责编解码。
 # ---------------------------------------------------------------------------
 def _dumps(value: Any) -> str:
-    # SQLite 和 HTTP 需要合法 UTF-8。字符串里的孤立代理项转换成 JSON 转义。
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8", errors="backslashreplace",
-    ).decode("utf-8")
+    return _json_bytes(value, sqlite=True).decode("utf-8")
 
 
-def _loads(text: str) -> Any:
-    return json.loads(text)
-
-
-def _read_meta(con: "sqlite3.Connection", key: str) -> Any | None:
-    row = con.execute("SELECT json FROM meta WHERE key=?", (key,)).fetchone()
-    return _loads(row[0]) if row else None
+_loads = json.loads
+_read_meta = sqlite_port._read_meta
 
 
 def _put_meta(con: "sqlite3.Connection", key: str, value: Any) -> None:
-    con.execute(
-        "INSERT INTO meta VALUES (?,?) "
-        "ON CONFLICT(key) DO UPDATE SET json=excluded.json",
-        (key, _dumps(value)),
-    )
+    con.execute(sqlite_port._UPSERT_META, (key, _dumps(value)))
+
+
+def _is_current_input(raw: Any, input_id: str) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    checkpoint = _decode_checkpoint(raw)
+    latest = next((entry for entry in reversed(checkpoint.accepted_inputs) if entry.state == "consumed"), None)
+    return checkpoint.background_state == "running" and latest is not None and latest.input_id == input_id
 
 
 def _recovery_attempt_key(input_id: str) -> str:
@@ -189,47 +220,40 @@ def _decode_recovery_attempt(input_id: str, saved: Any) -> RecoveryAttempt:
     raise CorruptDatabaseError("自动接续记录格式无效。")
 
 
-def _decode_process_identity(data: dict[str, Any]) -> ProcessIdentity:
-    return ProcessIdentity(
-        host=str(data["host"]), boot=str(data["boot"]),
-        pid=int(data["pid"]), start=str(data["start"]),
-    )
+def _record_decoder(model: type[_T], **converters: Callable[[Any], Any]) -> Callable[[dict[str, Any]], _T]:
+    """按契约取列。只读取 contract 中的延迟注解，三种标量之外的类型须明确指定转换。"""
+    assert is_dataclass(model)
+    scalar: dict[object, Callable[[Any], Any]] = {"str": str, "int": int, "bool": bool}
+    columns = [
+        (column.name, converters.get(column.name) or scalar[column.type], column.default is None)
+        for column in fields(model)
+    ]
+
+    def decode(data: dict[str, Any]) -> _T:
+        values = []
+        for name, convert, optional in columns:
+            values.append(convert(data.get(name) if optional else data[name]))
+        return model(*values)
+
+    return decode
 
 
-def _decode_owner(data: dict[str, Any]) -> DbOwner:
-    return DbOwner(
-        session_id=str(data["session_id"]),
-        canonical_cwd=str(data["canonical_cwd"]),
-        instance_id=str(data["instance_id"]),
-        owner_epoch=int(data["owner_epoch"]),
-        identity=_decode_process_identity(dict(data["identity"])),
-    )
+_decode_process_identity = _record_decoder(ProcessIdentity)
+_decode_owner = _record_decoder(DbOwner, identity=lambda value: _decode_process_identity(dict(value)))
+_decode_run_ref = _record_decoder(RunRef)
+_decode_tool_ref = _record_decoder(ToolRef)
 
 
-def _decode_run_ref(data: dict[str, Any]) -> RunRef:
-    return RunRef(task_id=str(data["task_id"]), run_id=str(data["run_id"]))
-
-
-def _decode_tool_ref(data: dict[str, Any]) -> ToolRef:
-    return ToolRef(scope=str(data["scope"]), tool_call_id=str(data["tool_call_id"]))
+_intent = _record_decoder(
+    Intent,
+    tool_ref=lambda value: _decode_tool_ref(dict(value)),
+    run_ref=lambda value: _decode_run_ref(dict(value)),
+    parent_tool_ref=lambda value: _decode_tool_ref(value) if value is not None else None,
+)
 
 
 def _decode_intent(data: dict[str, Any] | None) -> Intent | None:
-    if data is None:
-        return None
-    return Intent(
-        tool_ref=_decode_tool_ref(dict(data["tool_ref"])),
-        run_ref=_decode_run_ref(dict(data["run_ref"])),
-        name=str(data["name"]),
-        args=str(data["args"]),
-        args_digest=str(data["args_digest"]),
-        side_effect=bool(data["side_effect"]),
-        approval_ref=str(data["approval_ref"]),
-        policy_version=str(data["policy_version"]),
-        owner_epoch=int(data["owner_epoch"]),
-        created_at=str(data["created_at"]),
-        parent_tool_ref=_decode_tool_ref(data["parent_tool_ref"]) if data.get("parent_tool_ref") is not None else None,
-    )
+    return _intent(data) if data is not None else None
 
 
 def _is_sha256(value: object) -> bool:
@@ -265,14 +289,9 @@ def _decode_tool_record(data: dict[str, Any]) -> ToolRecord:
     )
 
 
-def _decode_run_record(data: dict[str, Any]) -> RunRecord:
-    return RunRecord(
-        run_ref=_decode_run_ref(dict(data["run_ref"])),
-        kind=str(data["kind"]),  # type: ignore[arg-type]
-        status=str(data["status"]),
-        cancel_requested=bool(data["cancel_requested"]),
-        snapshot=dict(data["snapshot"]),
-    )
+_decode_run_record = _record_decoder(
+    RunRecord, run_ref=lambda value: _decode_run_ref(dict(value)), kind=str, snapshot=dict,
+)
 
 
 def _decode_event(data: dict[str, Any], seq: int, delivered: int | None) -> OutboxEvent:
@@ -288,6 +307,8 @@ def _decode_event(data: dict[str, Any], seq: int, delivered: int | None) -> Outb
     )
 
 
+
+# 投递序号和确认版本由 events 表管理，不参与重放时的正文比较。
 def _event_payload(event: OutboxEvent) -> dict[str, Any]:
     return {
         "event_id": event.event_id,
@@ -299,44 +320,62 @@ def _event_payload(event: OutboxEvent) -> dict[str, Any]:
     }
 
 
-def _decode_accepted_input(data: dict[str, Any]) -> AcceptedInput:
-    return AcceptedInput(
-        input_id=str(data["input_id"]),
-        seq=int(data["seq"]),
-        payload=str(data["payload"]),
-        attachment_refs=tuple(str(x) for x in data["attachment_refs"]),
-        state=str(data["state"]),  # type: ignore[arg-type]
-    )
+_decode_accepted_input = _record_decoder(
+    AcceptedInput, attachment_refs=lambda values: tuple(map(str, values)), state=str,
+)
 
 
 def copy_background(value: Any) -> dict[str, Any] | None:
     return dict(value) if isinstance(value, dict) else None
 
 
-def _decode_checkpoint(data: dict[str, Any]) -> Checkpoint:
-    return Checkpoint(
-        session_id=str(data["session_id"]),
-        messages=tuple(dict(m) for m in data["messages"]),
-        model=str(data["model"]),
-        mode=str(data["mode"]),
-        title=str(data["title"]),
-        revision=int(data["revision"]),
-        accepted_inputs=tuple(
-            _decode_accepted_input(dict(a)) for a in data["accepted_inputs"]
-        ),
-        pending_event_ids=tuple(str(x) for x in data["pending_event_ids"]),
-        usage={str(k): int(v) for k, v in dict(data["usage"]).items()},
-        background_state=str(data["background_state"]),
-        delivered_revision=int(data["delivered_revision"]),
-        background=copy_background(data.get("background")),
-        task_title=data.get("task_title"),
-        reflection_state=copy_background(data.get("reflection_state")),
-    )
+_decode_checkpoint = _record_decoder(
+    Checkpoint,
+    messages=lambda values: tuple(map(dict, values)),
+    accepted_inputs=lambda values: tuple(map(_decode_accepted_input, map(dict, values))),
+    pending_event_ids=lambda values: tuple(map(str, values)),
+    usage=lambda value: {str(k): int(v) for k, v in dict(value).items()},
+    background=copy_background,
+    task_title=lambda value: value,
+    reflection_state=copy_background,
+)
 
 
 # ---------------------------------------------------------------------------
 # 表级助手使用调用方提供的连接，由外层控制事务的开始和提交。
 # ---------------------------------------------------------------------------
+def _read_checkpoint(con: sqlite3.Connection) -> Checkpoint | None:
+    raw = _read_meta(con, "checkpoint")
+    return _decode_checkpoint(raw) if isinstance(raw, dict) else None
+
+
+def _next_revision(con: sqlite3.Connection, expected: int, conflict: str) -> int:
+    current = int(_read_meta(con, "revision") or 0)
+    if current != expected:
+        raise StoreError(conflict)
+    return current + 1
+
+
+def _save_checkpoint(con: "sqlite3.Connection", checkpoint: Checkpoint, revision: int,
+                     messages: tuple[dict[str, Any], ...]) -> None:
+    # 调用方已在本事务内核验并归档消息。
+    saved = checkpoint._payload()
+    saved.update(messages=messages, revision=revision, delivered_revision=revision)
+    _put_meta(con, "checkpoint", saved)
+    _put_meta(con, "revision", revision)
+
+
+def _checkpoint_receipt(con: "sqlite3.Connection", operation_id: str,
+                        request_digest: str | None) -> CheckpointOperation | None:
+    row = con.execute("SELECT request_digest, revision FROM checkpoint_operations WHERE id=?",
+                      (operation_id,)).fetchone()
+    if row is None:
+        return None
+    if request_digest is not None and request_digest != row[0]:
+        raise StoreError("检查点操作 ID 内容冲突。")
+    return CheckpointOperation(operation_id, str(row[0]), int(row[1]))
+
+
 def _read_tool(con: "sqlite3.Connection", ref: ToolRef) -> ToolRecord | None:
     row = con.execute(
         "SELECT json FROM tools WHERE scope=? AND id=?",
@@ -386,11 +425,16 @@ def _put_event(con: "sqlite3.Connection", event: OutboxEvent) -> OutboxEvent:
     )
 
 
+def _rows(con: "sqlite3.Connection", sql: str) -> Iterator[tuple[Any, ...]]:
+    """保留 SQLite 读取错误优先于 JSON 解码的顺序。逐条释放原始正文，避免与完整账本叠加。"""
+    rows = con.execute(sql).fetchall()
+    rows.reverse()
+    while rows:
+        yield rows.pop()
+
+
 def _all_tools(con: "sqlite3.Connection") -> list[ToolRecord]:
-    return [
-        _decode_tool_record(_loads(row[0]))
-        for row in con.execute("SELECT json FROM tools").fetchall()
-    ]
+    return [_decode_tool_record(_loads(raw)) for (raw,) in _rows(con, "SELECT json FROM tools")]
 
 
 def _references_shell_output(tool: ToolRecord, run_ref: RunRef) -> bool:
@@ -410,10 +454,13 @@ def _references_shell_output(tool: ToolRecord, run_ref: RunRef) -> bool:
 
 
 def _all_runs(con: "sqlite3.Connection") -> list[RunRecord]:
-    return [
-        _decode_run_record(_loads(row[0]))
-        for row in con.execute("SELECT json FROM runs ORDER BY rowid").fetchall()
-    ]
+    return [_decode_run_record(_loads(raw)) for (raw,) in _rows(con, "SELECT json FROM runs ORDER BY rowid")]
+
+
+def _matches_execution(execution: object, run: RunRecord) -> bool:
+    return (isinstance(execution, dict) and execution.get("background") is True and execution.get("kind") == run.kind
+            and execution.get("taskId") == run.run_ref.task_id and execution.get("runId") == run.run_ref.run_id
+            and execution.get("status") == run.status)
 
 
 def _verify_task_inbox(con: "sqlite3.Connection", owner: DbOwner, before: RunRecord | None, after: RunRecord) -> None:
@@ -553,16 +600,8 @@ def _verify_foreground_handoff(con: "sqlite3.Connection", run: RunRecord, parent
 
 
 def _pending_events(con: "sqlite3.Connection") -> list[OutboxEvent]:
-    return [
-        _decode_event(
-            _loads(row[1]), int(row[0]),
-            int(row[2]) if row[2] is not None else None,
-        )
-        for row in con.execute(
-            "SELECT seq,json,delivered FROM events "
-            "WHERE delivered IS NULL ORDER BY seq"
-        ).fetchall()
-    ]
+    rows = _rows(con, "SELECT seq,json FROM events WHERE delivered IS NULL ORDER BY seq")
+    return [_decode_event(_loads(raw), int(seq), None) for seq, raw in rows]
 
 
 def assert_runtime_gate(runtime: RuntimeRecord) -> None:
@@ -593,6 +632,37 @@ def _verify_private_database_files(directory: Path) -> None:
 # ---------------------------------------------------------------------------
 # SQLite 会话存储的事务实现。
 # ---------------------------------------------------------------------------
+def _archive_operation(
+    con: sqlite3.Connection, operation_id: str, request_digest: str | None,
+) -> tuple[dict[str, Any] | None, Callable[[str, dict[str, Any] | None], None]]:
+    """读回与确认共用当前事务的操作键、身份和摘要。"""
+    if not operation_id or len(operation_id) > 256:
+        raise StoreError("归档操作身份无效。")
+    key = "archive:operation:" + archive.digest(operation_id)
+    saved = _read_meta(con, key)
+    if saved is not None and (saved.get("operation_id") != operation_id
+                              or request_digest is not None and saved.get("request_digest") != request_digest):
+        raise StoreError("归档操作 ID 内容冲突。")
+
+    def confirm(scope: str, result: dict[str, Any] | None) -> None:
+        _put_meta(con, key, {
+            "operation_id": operation_id, "request_digest": request_digest, "scope": scope,
+            "revision": archive.projection(con, scope)["revision"], "result": result})
+
+    return saved, confirm
+
+
+def _archive_view(
+    query: Callable[Concatenate[sqlite3.Connection, str, _P], _T],
+) -> Callable[Concatenate[DurableStore, _P], _T]:
+    """同一只读事务内注入当前会话身份，查询定义负责页长、偏移和版本选项。"""
+    def read(store: DurableStore, /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+        with sqlite_port._transaction(store._require_con(), readonly=True) as con:
+            return query(con, store._session_id, *args, **kwargs)
+
+    return read
+
+
 class DurableStore:
     """由调用方在专属线程持有的会话存储实例。"""
 
@@ -614,7 +684,7 @@ class DurableStore:
         self._owner: DbOwner | None = None
         self._closed = False
         self._config: dict[str, Any] = {}
-        self._namespace: PrivateDirectory | None = None
+        self._resources = ExitStack()
 
     @property
     def config(self) -> dict[str, Any]:
@@ -636,37 +706,24 @@ class DurableStore:
 
         assert_runtime_gate(self._runtime)
         db_file = self._dir / "session.db"
-        self._verify_database_files()
-        con = connect_database(db_file)
+        _verify_private_database_files(self._dir)
+        con = self._resources.enter_context(closing(connect_database(db_file)))
         try:
             original = int(con.execute("PRAGMA user_version").fetchone()[0])
-            tables = [
-                str(row[0])
-                for row in con.execute(
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            ]
+            tables = _table_names(con)
         except sqlite3.DatabaseError as exc:
-            con.close()
             raise CorruptDatabaseError("会话数据库损坏或不可读，拒绝恢复。") from exc
 
         try:
-            if original == LEGACY_SESSION_USER_VERSION:
-                raise VersionRejectError(
-                    "检测到不兼容的旧版会话；若存已保留原数据。"
-                )
-            if original not in (0, USER_VERSION):
-                raise VersionRejectError(
-                    f"不支持的会话存储版本 {original}，未修改原数据。"
-                )
-            if original == 0 and tables:
-                raise VersionRejectError(
-                    "非空版本 0 数据库；只初始化真正空数据库，拒绝覆写或转换。"
-                )
             if original == USER_VERSION:
                 _validate_schema(con)
                 _validated_checkpoint(con)
+            elif original == LEGACY_SESSION_USER_VERSION:
+                raise VersionRejectError("检测到不兼容的旧版会话；若存已保留原数据。")
+            elif original != 0:
+                raise VersionRejectError(f"不支持的会话存储版本 {original}，未修改原数据。")
+            elif tables:
+                raise VersionRejectError("非空版本 0 数据库；只初始化真正空数据库，拒绝覆写或转换。")
             self._config = configure_connection(con)
             if original == 0:
                 def initialize() -> None:
@@ -691,9 +748,8 @@ class DurableStore:
                         identity["workspace_directory"] = [directory.st_dev, directory.st_ino]
                     _put_meta(con, "identity", identity)
                 transaction(con, initialize)
-            self._verify_database_files()
+            _verify_private_database_files(self._dir)
         except BaseException as exc:
-            con.close()
             if isinstance(exc, StoreError) or not isinstance(
                 exc, (sqlite3.DatabaseError, ValueError, KeyError, TypeError)
             ):
@@ -701,51 +757,34 @@ class DurableStore:
             raise CorruptDatabaseError("会话数据库初始化/校验失败，拒绝恢复。") from exc
         self._con = con
 
-    def _verify_database_files(self) -> None:
-        _verify_private_database_files(self._dir)
-
     # 在每个写事务内核验数据库所有权。
-    def _assert_owner(self, owner: DbOwner) -> None:
-        """校验当前所有者及代次，拒绝旧写入者或错误代次。"""
-        if self._closed:
-            raise StoreError("会话存储已关闭。")
-        con = self._require_con()
-        current = _read_meta(con, "owner")
-        if not isinstance(current, dict):
-            raise OwnerFencedError("会话所有权已失效，停止执行。")
-        if (
-            current.get("instance_id") != owner.instance_id
-            or current.get("owner_epoch") != owner.owner_epoch
-        ):
-            raise OwnerFencedError("会话所有权已失效，停止执行。")
+    @contextmanager
+    def _write(self, owner: DbOwner) -> Iterator[sqlite3.Connection]:
+        """先取得数据库写锁，再在同一连接校验当前所有者及代次。"""
+        with sqlite_port._transaction(self._require_con()) as con:
+            if self._closed:
+                raise StoreError("会话存储已关闭。")
+            current = _read_meta(con, "owner")
+            if (not isinstance(current, dict) or current.get("instance_id") != owner.instance_id
+                    or current.get("owner_epoch") != owner.owner_epoch):
+                raise OwnerFencedError("会话所有权已失效，停止执行。")
+            yield con
 
-    def _atomic(
-        self, owner: DbOwner, body: Callable[["sqlite3.Connection"], _T]
-    ) -> _T:
-        con = self._require_con()
-
-        def wrapped() -> _T:
-            self._assert_owner(owner)
+    def _atomic(self, owner: DbOwner, body: Callable[[sqlite3.Connection], _T]) -> _T:
+        with self._write(owner) as con:
             return body(con)
 
-        return transaction(con, wrapped)
-
     # 以下方法实现 StoragePort 的提交与恢复操作。
-    def open_or_claim(
-        self, identity: ProcessIdentity
-    ) -> tuple[DbOwner, RecoveryView]:
+    @overload
+    def open_or_claim(self, identity: ProcessIdentity) -> tuple[DbOwner, RecoveryView]: ...
+
+    @overload
+    def open_or_claim(self, identity: ProcessIdentity, *, _defer_view: Literal[True]) -> DbOwner: ...
+
+    def open_or_claim(self, identity: ProcessIdentity, *, _defer_view: bool = False) -> tuple[DbOwner, RecoveryView] | DbOwner:
         """核实原所有者确实已退出才能接管。每次接管递增代次并读取恢复状态。"""
         if self._con is not None or self._closed:
             raise StoreError("会话存储已经打开或关闭，不能重复建立所有权。")
-        self._namespace = PrivateDirectory(self._dir)
-        try:
-            self._namespace.__enter__()
-            self._open_and_initialize()
-        except BaseException:
-            self._namespace.close()
-            self._namespace = None
-            raise
-        con = self._require_con()
 
         def claim() -> DbOwner:
             if _read_meta(con, "pruned") is not None:
@@ -780,19 +819,27 @@ class DurableStore:
             return owner
 
         try:
+            self._resources.enter_context(PrivateDirectory(self._dir))
+            self._open_and_initialize()
+            con = self._require_con()
             self._owner = transaction(con, claim)
         except BaseException:
             self._con = None
-            con.close()
-            self._namespace.close()
-            self._namespace = None
+            self._resources.close()
             raise
-        return self._owner, self.load_recovery_view()
+        if _defer_view:
+            return self._owner
+        try:
+            return self._owner, self.load_recovery_view()
+        except BaseException:
+            # 取得执行权后读取失败，调用方没有拿到 owner，必须在本线程核对并释放。
+            self.close(self._owner)
+            raise
 
     def commit_intent(self, owner: DbOwner, intent: Intent) -> ToolResult | None:
         """工具执行前持久化意图。如果同一 ToolRef 已保存结果，直接返回旧结果。"""
 
-        def body(con: "sqlite3.Connection") -> ToolResult | None:
+        with self._write(owner) as con:
             existing = _read_tool(con, intent.tool_ref)
             if existing is not None:
                 saved = existing.intent
@@ -800,8 +847,8 @@ class DurableStore:
                     intent, owner_epoch=saved.owner_epoch, created_at=saved.created_at
                 ) != saved:
                     raise StoreError("同一工具操作身份对应的最终参数或授权内容冲突。")
-            if existing is not None and existing.state == "result_committed":
-                return existing.result
+                if existing.state == "result_committed":
+                    return existing.result
             if intent.owner_epoch != owner.owner_epoch:
                 raise OwnerFencedError("工具意图属于旧 owner epoch。")
             parent_ref = intent.parent_tool_ref
@@ -870,10 +917,8 @@ class DurableStore:
             ))
             return None
 
-        return self._atomic(owner, body)
-
     def commit_file_evidence(self, owner: DbOwner, ref: ToolRef, evidence: dict[str, Any]) -> None:
-        def body(con: "sqlite3.Connection") -> None:
+        with self._write(owner) as con:
             record = _read_tool(con, ref)
             if (record is None or record.name not in {"Write", "Edit"} or record.state != "started"
                     or record.intent is None or not record.intent.side_effect
@@ -883,11 +928,9 @@ class DurableStore:
                 raise StoreError("同一文件写入意图的核验基线发生变化。")
             _put_tool(con, replace(record, file_evidence=evidence))
 
-        self._atomic(owner, body)
-
     def commit_file_observation(self, owner: DbOwner, ref: ToolRef, evidence: dict[str, Any],
                                 observation: dict[str, str]) -> None:
-        def body(con: "sqlite3.Connection") -> None:
+        with self._write(owner) as con:
             record = _read_tool(con, ref)
             if (record is None or record.name not in {"Write", "Edit"} or record.intent is None
                     or record.file_evidence != evidence or record.decision_ref is not None
@@ -901,21 +944,17 @@ class DurableStore:
                         or observation.get("source") != "workspace-read"
                         or observation.get("currentSha256") != merge.merged_sha256):
                     raise StoreError("合并结果缺少可核对的恢复意图。")
-                result = "[自动恢复：合并结果已核验] " + observation["reason"] + "原调用回执缺失。"
-                record = replace(record, state="result_committed", result=result)
-            elif status == "target_satisfied":
-                result = "[自动恢复：目标文件内容已核验] " + observation["reason"] + "原调用回执缺失。"
-                record = replace(record, state="result_committed", result=result)
-            else:
-                record = replace(record, state="outcome_unknown", result=None)
-            _put_tool(con, replace(record, file_observation=observation))
-
-        self._atomic(owner, body)
+            result = None
+            if status in ("merge_satisfied", "target_satisfied"):
+                subject = "合并结果" if status == "merge_satisfied" else "目标文件内容"
+                result = f"[自动恢复：{subject}已核验] " + observation["reason"] + "原调用回执缺失。"
+            _put_tool(con, replace(record, file_observation=observation, result=result,
+                                  state="result_committed" if result is not None else "outcome_unknown"))
 
     def commit_file_merge_intent(self, owner: DbOwner, input_id: str, ref: ToolRef, evidence: dict[str, Any],
                                  observed_sha256: str, merged_sha256: str) -> bool:
         """先存合并目标摘要，再允许当前接续所有者尝试一次写入。"""
-        def body(con: "sqlite3.Connection") -> bool:
+        with self._write(owner) as con:
             if (ref.scope != "main" or not isinstance(evidence.get("edit_merge"), dict)
                     or not _is_sha256(observed_sha256) or not _is_sha256(merged_sha256)):
                 return False
@@ -926,11 +965,8 @@ class DurableStore:
                     or not isinstance(marker.get("calls"), list) or ref.tool_call_id not in marker["calls"]
                     or type(marker.get("owner_epoch")) is not int or marker["owner_epoch"] >= owner.owner_epoch
                     or not isinstance(claim, dict) or claim.get("owner_epoch") != owner.owner_epoch
-                    or _decode_recovery_attempt(input_id, claim).state != "claimed" or not isinstance(raw, dict)):
-                return False
-            checkpoint = _decode_checkpoint(raw)
-            latest = next((entry for entry in reversed(checkpoint.accepted_inputs) if entry.state == "consumed"), None)
-            if checkpoint.background_state != "running" or latest is None or latest.input_id != input_id:
+                    or _decode_recovery_attempt(input_id, claim).state != "claimed"
+                    or not _is_current_input(raw, input_id)):
                 return False
             record = _read_tool(con, ref)
             if (record is None or record.name != "Edit" or record.state != "outcome_unknown"
@@ -949,14 +985,11 @@ class DurableStore:
             _put_tool(con, replace(record, file_merge=merge))
             return True
 
-        return self._atomic(owner, body)
-
     def mark_foreground_recovery(self, owner: DbOwner, marker: dict[str, Any]) -> None:
-        def body(con: "sqlite3.Connection") -> None:
-            raw = _read_meta(con, "checkpoint")
-            if not isinstance(raw, dict):
+        with self._write(owner) as con:
+            checkpoint = _read_checkpoint(con)
+            if checkpoint is None:
                 raise MissingCheckpointError("自动续跑标记缺少保存点。")
-            checkpoint = _decode_checkpoint(raw)
             if checkpoint.background_state != "running" or not any(
                 item.state == "consumed" and item.input_id == marker["input"] for item in checkpoint.accepted_inputs
             ):
@@ -965,21 +998,14 @@ class DurableStore:
                 return
             _put_meta(con, "foreground_recovery", {**marker, "owner_epoch": owner.owner_epoch})
 
-        self._atomic(owner, body)
-
     def claim_recovery_attempt(self, owner: DbOwner, input_id: str) -> bool:
         """先持久化占用原输入的唯一一次自动接续，再允许运行。"""
-        def body(con: "sqlite3.Connection") -> bool:
+        with self._write(owner) as con:
             marker = _read_meta(con, "foreground_recovery")
             raw = _read_meta(con, "checkpoint")
             if (not isinstance(marker, dict) or marker.get("input") != input_id
                     or type(marker.get("owner_epoch")) is not int or marker["owner_epoch"] >= owner.owner_epoch
-                    or not isinstance(raw, dict)):
-                return False
-            checkpoint = _decode_checkpoint(raw)
-            latest = next((entry for entry in reversed(checkpoint.accepted_inputs)
-                           if entry.state == "consumed"), None)
-            if checkpoint.background_state != "running" or latest is None or latest.input_id != input_id:
+                    or not _is_current_input(raw, input_id)):
                 return False
             key = _recovery_attempt_key(input_id)
             if con.execute("SELECT 1 FROM meta WHERE key=?", (key,)).fetchone() is not None:
@@ -987,11 +1013,9 @@ class DurableStore:
             _put_meta(con, key, {"state": "claimed", "owner_epoch": owner.owner_epoch})
             return True
 
-        return self._atomic(owner, body)
-
     def finish_recovery_attempt(self, owner: DbOwner, input_id: str, summary: str) -> None:
         """存储接续摘要，保留原工具记录及已经使用的尝试次数。"""
-        def body(con: "sqlite3.Connection") -> None:
+        with self._write(owner) as con:
             key = _recovery_attempt_key(input_id)
             saved = _read_meta(con, key)
             if not isinstance(saved, dict) or saved.get("owner_epoch") != owner.owner_epoch:
@@ -1003,18 +1027,13 @@ class DurableStore:
                 return
             _put_meta(con, key, {**saved, "state": "finished", "summary": summary})
 
-        self._atomic(owner, body)
-
     @staticmethod
     def _verify_background_agent(con: "sqlite3.Connection", owner: DbOwner, run: RunRecord, *, registering: bool = False) -> RunRecord | None:
         data = run.snapshot
         epoch = data.get("background_agent_epoch")
         if type(epoch) is not int or epoch != owner.owner_epoch:
             raise StoreError("后台代理运行许可属于不同会话 owner。")
-        execution = data.get("background_execution")
-        if (not isinstance(execution, dict) or execution.get("background") is not True or execution.get("kind") != run.kind
-                or execution.get("taskId") != run.run_ref.task_id or execution.get("runId") != run.run_ref.run_id
-                or execution.get("status") != run.status):
+        if not _matches_execution(data.get("background_execution"), run):
             raise StoreError("后台代理运行快照与持久许可不匹配。")
         parent_ref = data.get("parent_tool_ref")
         if not isinstance(parent_ref, dict) or parent_ref.get("scope") != "main" or not isinstance(parent_ref.get("tool_call_id"), str):
@@ -1030,10 +1049,11 @@ class DurableStore:
             return None
         if decision_id is None:
             arguments = _loads(parent.intent.args)
+            authorized = (parent.intent.owner_epoch == owner.owner_epoch and parent.state in {"started", "result_committed"}
+                          and (not registering or parent.state == "started") and isinstance(arguments, dict)
+                          and (arguments.get("fork") is True) == (run.kind == "fork"))
             if "foreground_handoff" in data:
-                if (parent.intent.owner_epoch != owner.owner_epoch or parent.state not in {"started", "result_committed"}
-                        or registering and parent.state != "started" or not isinstance(arguments, dict)
-                        or (arguments.get("fork") is True) != (run.kind == "fork") or arguments.get("background") is True
+                if (not authorized or arguments.get("background") is True
                         or arguments.get("isolation") not in (None, "remote")
                         or arguments.get("isolation") == "remote" and data.get("isolation") != "remote"
                         or arguments.get("isolation") is None and arguments.get("isolate") is True):
@@ -1043,12 +1063,8 @@ class DurableStore:
             selected_type = arguments.get("agent_type") or "general-purpose" if isinstance(arguments, dict) else None
             definition_background = (data.get("background_by_definition") is True and isinstance(material, dict)
                                      and material.get("agentType") == selected_type == data.get("agentType")
-                                     and isinstance(material.get("definitionVersion"), str)
-                                     and bool(re.fullmatch(r"[0-9a-f]{64}", material["definitionVersion"])))
-            if (parent.intent.owner_epoch != owner.owner_epoch or parent.state not in {"started", "result_committed"}
-                    or registering and parent.state != "started"
-                    or not isinstance(arguments, dict) or (arguments.get("fork") is True) != (run.kind == "fork")
-                    or not (arguments.get("background") is True or (run.kind == "agent" and definition_background))):
+                                     and _is_sha256(material.get("definitionVersion")))
+            if not authorized or not (arguments.get("background") is True or (run.kind == "agent" and definition_background)):
                 raise StoreError("后台代理启动与当前父Agent工具许可不符。")
             return None
         row = con.execute("SELECT json FROM decisions WHERE id=?", (decision_id,)).fetchone()
@@ -1074,8 +1090,9 @@ class DurableStore:
                                         archive_rewrite=archive_rewrite, archive_import=archive_import)
         op_id = operation_id or "run-v1:" + uuid.uuid4().hex
 
-        def body(con: "sqlite3.Connection") -> None:
-            if self._archive_operation(con, op_id, digest) is not None:
+        with self._write(owner) as con:
+            receipt, confirm = _archive_operation(con, op_id, digest)
+            if receipt is not None:
                 return
             if not isValidToolResult(result, tool_ref.tool_call_id):
                 raise StoreError("工具结果不是身份匹配的完整ToolMessage或文字。")
@@ -1109,9 +1126,7 @@ class DurableStore:
                     _put_run(con, updated_run)
             if event is not None:
                 _put_event(con, event)
-            self._save_archive_operation(con, op_id, digest, expected_run.run_id, None)
-
-        self._atomic(owner, body)
+            confirm(expected_run.run_id, None)
 
     def prepare_shell(
         self, owner: DbOwner, tool_ref: ToolRef, run_ref: RunRef, snapshot: dict[str, Any]
@@ -1121,9 +1136,9 @@ class DurableStore:
             if (tool is None or tool.intent is None or tool.name != "Bash"
                     or tool.state != "started" or tool.intent.owner_epoch != owner.owner_epoch):
                 raise StoreError("缺少当前owner已提交的Bash启动意图。")
-            associated = [run for run in _all_runs(con) if run.snapshot.get("tool_ref") == asdict(tool_ref)]
-            if associated:
-                existing = associated[0]
+            link = asdict(tool_ref)
+            existing = next((run for run in _all_runs(con) if run.snapshot.get("tool_ref") == link), None)
+            if existing is not None:
                 if existing.run_ref == run_ref and all(existing.snapshot.get(key) == snapshot.get(key)
                         for key in ("launch_id", "plan_digest", "run_dir")):
                     return existing
@@ -1134,7 +1149,7 @@ class DurableStore:
             if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
                 raise StoreError("runner缺少有效control_epoch。")
             run = RunRecord(run_ref, "shell", "launching", False,
-                            {**snapshot, "tool_ref": asdict(tool_ref), "storage_link_version": 1})
+                            {**snapshot, "tool_ref": link, "storage_link_version": 1})
             _put_tool(con, replace(tool, intent=replace(tool.intent, run_ref=run_ref)))
             _put_run(con, run)
             return run
@@ -1161,13 +1176,15 @@ class DurableStore:
         if runner_identity and runner_identity != run.snapshot.get("runner_identity"):
             raise StoreError("已确认runner身份不能被新进程替换。")
         if run.status in {"completed", "failed", "canceled"}:
-            receipt_digest = run.snapshot.get("receipt_digest")
-            if not isinstance(receipt_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", receipt_digest):
+            receipt = run.snapshot.get("receipt_digest")
+            if not _is_sha256(receipt):
                 raise StoreError("终态缺少已核验收据摘要。")
+            if existing.snapshot.get("receipt_digest", receipt) != receipt:
+                raise StoreError("已核验的终态收据摘要不能更换。")
         raw_ref = run.snapshot.get("tool_ref")
         if not isinstance(raw_ref, dict):
             raise StoreError("runner缺少工具关联。")
-        tool_ref = ToolRef(str(raw_ref["scope"]), str(raw_ref["tool_call_id"]))
+        tool_ref = _decode_tool_ref(raw_ref)
         tool = _read_tool(con, tool_ref)
         if tool is None or tool.intent is None or tool.intent.run_ref != run.run_ref:
             raise StoreError("runner与工具意图不匹配。")
@@ -1213,8 +1230,9 @@ class DurableStore:
             _put_meta(con, "shell_retirements", pending)
 
             # 只删除属于这条执行的通知，已经进入对话的消息照常保留。
+            link = asdict(run_ref)
             events = [row[0] for row in con.execute("SELECT id,json FROM events")
-                      if _loads(row[1]).get("run_ref") == asdict(run_ref)]
+                      if _loads(row[1]).get("run_ref") == link]
             con.executemany("DELETE FROM events WHERE id=?", ((event_id,) for event_id in events))
             checkpoint = _read_meta(con, "checkpoint")
             if checkpoint is not None:
@@ -1246,8 +1264,7 @@ class DurableStore:
         description = updated.snapshot.get("description")
         if prior.kind not in {"agent", "fork"} or not isinstance(previous, dict) or not isinstance(description, str):
             return False
-        snapshot = {**prior.snapshot, "description": description, "background_execution": {**previous, "description": description}}
-        return replace(prior, snapshot=snapshot) == updated
+        return replace(prior, snapshot=prior._renamed_snapshot(description)) == updated
 
     def commit_run_event(
         self, owner: DbOwner, run_update: RunRecord, event: OutboxEvent | None, *,
@@ -1259,22 +1276,16 @@ class DurableStore:
         digest = archive_request_digest(run_update, event, archive_rewrite=archive_rewrite, archive_import=archive_import)
         op_id = operation_id or "run-v1:" + uuid.uuid4().hex
 
-        def body(con: "sqlite3.Connection") -> OutboxEvent | None:
-            prior_receipt = self._archive_operation(con, op_id, digest)
-            if prior_receipt is not None:
-                saved = prior_receipt.get("result")
+        with self._write(owner) as con:
+            receipt, confirm = _archive_operation(con, op_id, digest)
+            if receipt is not None:
+                saved = receipt.get("result")
                 return _decode_event(saved, saved["seq"], saved.get("delivered_revision")) if saved is not None else None
-            if event is not None and (
-                event.session_id != self._session_id or event.run_ref != run_update.run_ref
-            ):
-                raise StoreError("后台运行与会话/事件关联冲突。")
             if event is not None:
-                execution = event.snapshot.get("execution")
-                if (not isinstance(execution, dict) or execution.get("runId") != run_update.run_ref.run_id
-                        or execution.get("taskId") != run_update.run_ref.task_id
-                        or execution.get("kind") != run_update.kind or execution.get("status") != run_update.status
-                        or execution.get("background") is not True
-                        or event.event_type in {"completed", "failed", "canceled"} and execution.get("status") != event.event_type):
+                if event.session_id != self._session_id or event.run_ref != run_update.run_ref:
+                    raise StoreError("后台运行与会话/事件关联冲突。")
+                if (not _matches_execution(event.snapshot.get("execution"), run_update)
+                        or event.event_type in {"completed", "failed", "canceled"} and run_update.status != event.event_type):
                     raise StoreError("后台事件快照执行身份或状态不匹配。")
                 prefix = run_update.run_ref.run_id + ":message-parent:"
                 if event.event_type == "message" and event.event_id.startswith(prefix):
@@ -1288,7 +1299,7 @@ class DurableStore:
             if run_update.kind == "monitor":
                 self._verify_monitor(con, owner, prior, run_update)
             _verify_task_inbox(con, owner, prior, run_update)
-            if prior is None and "task_send_ref" in run_update.snapshot and self._missing_attachments(con):
+            if prior is None and "task_send_ref" in run_update.snapshot and self._check_attachments(con)[0]:
                 raise StoreError("原会话附件未确认，禁止 TaskSend 恢复。")
             if run_update.kind == "manual" and (event is not None or "background_execution" in run_update.snapshot
                     or run_update.status not in {"running", "completed", "failed", "canceled"}
@@ -1299,7 +1310,7 @@ class DurableStore:
                 # 此处只更新已有任务的可见描述，包括前一个所有者留下的任务。
                 # 原任务的执行授权仍绑定到此前记录。
                 _put_run(con, run_update)
-                self._save_archive_operation(con, op_id, digest, run_update.run_ref.run_id, None)
+                confirm(run_update.run_ref.run_id, None)
                 return None
             if run_update.kind == "shell" and (run_update.snapshot.get("storage_link_version") == 1
                     or prior is not None and prior.snapshot.get("storage_link_version") == 1):
@@ -1310,11 +1321,9 @@ class DurableStore:
                     handoff_source = self._verify_background_agent(con, owner, run_update, registering=prior is None)
                     if prior is None and run_update.status != "running":
                         raise StoreError("后台代理首次登记必须为 running。")
-                    if prior is not None and (prior.snapshot.get("parent_tool_ref") != run_update.snapshot.get("parent_tool_ref")
-                            or prior.snapshot.get("decision_ref") != run_update.snapshot.get("decision_ref")
-                            or prior.snapshot.get("foreground_handoff") != run_update.snapshot.get("foreground_handoff")
-                            or prior.snapshot.get("task_send_ref") != run_update.snapshot.get("task_send_ref")
-                            or prior.snapshot.get("resumed_from") != run_update.snapshot.get("resumed_from")
+                    fixed = ("parent_tool_ref", "decision_ref", "foreground_handoff", "task_send_ref", "resumed_from")
+                    if prior is not None and (
+                            any(prior.snapshot.get(key) != run_update.snapshot.get(key) for key in fixed)
                             or prior.status != "unknown" and prior.snapshot.get("background_by_definition") != run_update.snapshot.get("background_by_definition")
                             or prior.cancel_requested and not run_update.cancel_requested
                             or prior.status == "canceling" and run_update.status == "running"
@@ -1335,49 +1344,23 @@ class DurableStore:
                 _put_run(con, run_update)
             self._archive_run(con, run_update, archive_rewrite, archive_import)
             result = _put_event(con, event) if event is not None else None
-            self._save_archive_operation(con, op_id, digest, run_update.run_ref.run_id,
-                                         asdict(result) if result is not None else None)
+            confirm(run_update.run_ref.run_id, asdict(result) if result is not None else None)
             return result
-
-        return self._atomic(owner, body)
-
-    @staticmethod
-    def _archive_operation(con: "sqlite3.Connection", operation_id: str, request_digest: str | None = None) -> dict[str, Any] | None:
-        from .archive import digest
-        if not operation_id or len(operation_id) > 256:
-            raise StoreError("归档操作身份无效。")
-        saved = _read_meta(con, "archive:operation:" + digest(operation_id))
-        if saved is not None and (saved.get("operation_id") != operation_id
-                                  or request_digest is not None and saved.get("request_digest") != request_digest):
-            raise StoreError("归档操作 ID 内容冲突。")
-        return saved
-
-    def _save_archive_operation(self, con: "sqlite3.Connection", operation_id: str, request_digest: str,
-                               scope: str, result: Any) -> None:
-        from .archive import digest, projection
-        _put_meta(con, "archive:operation:" + digest(operation_id), {
-            "operation_id": operation_id, "request_digest": request_digest, "scope": scope,
-            "revision": projection(con, scope)["revision"], "result": result})
 
     def _archive_run(self, con: "sqlite3.Connection", run: RunRecord,
                      rewrite: ArchiveRewrite | None = None, imported: ArchiveImport | None = None) -> None:
-        from .archive import save_projection
-        messages = run.snapshot.get("messages")
-        material = run.snapshot.get("recovery_material")
-        if not isinstance(messages, list) and isinstance(material, dict):
-            messages = material.get("messages")
-        if isinstance(messages, list) and run.kind in {"agent", "fork"}:
+        messages = run._archive_messages()
+        if messages is not None:
             if imported is not None:
                 self._import_archive_materials(con, imported)
-            save_projection(con, self._session_id, run.run_ref.run_id, messages, rewrite, imported)
+            archive.save_projection(con, self._session_id, run.run_ref.run_id, messages, rewrite, imported)
         elif rewrite is not None or imported is not None:
             raise StoreError("归档改写缺少代理执行消息。")
 
     def lookup_archive_operation(self, operation_id: str, *, request_digest: str | None = None) -> ArchiveOperation | None:
-        def read() -> ArchiveOperation | None:
-            value = self._archive_operation(self._require_con(), operation_id, request_digest)
+        with sqlite_port._transaction(self._require_con(), readonly=True) as con:
+            value, _ = _archive_operation(con, operation_id, request_digest)
             return ArchiveOperation(value["operation_id"], value["request_digest"], value["scope"], value["revision"]) if value is not None else None
-        return transaction(self._require_con(), read, readonly=True)
 
     @staticmethod
     def _verify_monitor(con: "sqlite3.Connection", owner: DbOwner,
@@ -1423,50 +1406,28 @@ class DurableStore:
         consumed_event_ids: tuple[str, ...],
         *,
         operation_id: str | None = None,
-        archive_rewrite: ArchiveRewrite | None = None,
-        archive_import: ArchiveImport | None = None,
+        **options: Unpack[_ArchiveOptions],
     ) -> int:
         """同事务保存检查点和幂等回执，用于确认可能丢失的提交响应。"""
         if checkpoint.session_id != self._session_id:
             raise StoreError("检查点会话身份不匹配。")
-        digest = checkpoint_request_digest(expected_revision, checkpoint, consumed_event_ids,
-                                           archive_rewrite=archive_rewrite, archive_import=archive_import)
-        op_id = operation_id if operation_id is not None else checkpoint_operation_id(
-            expected_revision, checkpoint, consumed_event_ids,
-            archive_rewrite=archive_rewrite, archive_import=archive_import,
-        )
-        if not op_id or len(op_id) > 256:
-            raise StoreError("检查点操作身份不能为空或超过 256 字符。")
+        digest = checkpoint_request_digest(expected_revision, checkpoint, consumed_event_ids, **options)
+        op_id = _checkpoint_id(operation_id, digest)
 
         def body(con: "sqlite3.Connection") -> int:
-            row = con.execute(
-                "SELECT request_digest, revision FROM checkpoint_operations WHERE id=?",
-                (op_id,),
-            ).fetchone()
-            if row is not None:
-                if row[0] != digest:
-                    raise StoreError("检查点操作 ID 内容冲突。")
-                return int(row[1])
-            current = int(_read_meta(con, "revision") or 0)
-            if current != expected_revision:
-                raise StoreError("revision 冲突，拒绝覆盖比自己更新的状态。")
-            revision = current + 1
-            from .archive import save_projection
-            if archive_import is not None:
-                self._import_archive_materials(con, archive_import)
-            save_projection(con, self._session_id, "main", list(checkpoint.messages), archive_rewrite, archive_import)
-            for event_id in consumed_event_ids:
-                con.execute(
-                    "UPDATE events SET delivered=? "
-                    "WHERE id=? AND delivered IS NULL",
-                    (revision, event_id),
-                )
-            _put_meta(con, "checkpoint", asdict(replace(
-                checkpoint,
-                revision=revision,
-                delivered_revision=revision,
-            )))
-            _put_meta(con, "revision", revision)
+            receipt = _checkpoint_receipt(con, op_id, digest)
+            if receipt is not None:
+                return receipt.revision
+            revision = _next_revision(con, expected_revision, "revision 冲突，拒绝覆盖比自己更新的状态。")
+            imported = options.get("archive_import")
+            if imported is not None:
+                self._import_archive_materials(con, imported)
+            archive.save_projection(con, self._session_id, "main", list(checkpoint.messages),
+                                    options.get("archive_rewrite"), imported)
+            if consumed_event_ids:
+                con.executemany("UPDATE events SET delivered=? WHERE id=? AND delivered IS NULL",
+                                ((revision, event_id) for event_id in consumed_event_ids))
+            _save_checkpoint(con, checkpoint, revision, checkpoint.messages)
             _put_meta(con, "updated_at", time_ns() // 1_000_000)
             con.execute(
                 "INSERT INTO checkpoint_operations (id, request_digest, revision) VALUES (?, ?, ?)",
@@ -1477,38 +1438,20 @@ class DurableStore:
         return self._atomic(owner, body)
 
     def archive_projection(self, scope: str = "main") -> dict[str, Any]:
-        from .archive import projection
-        return transaction(self._require_con(), lambda: projection(self._require_con(), scope), readonly=True)
+        with sqlite_port._transaction(self._require_con(), readonly=True) as con:
+            return archive.projection(con, scope)
 
-    def archive_scopes(self) -> list[str]:
-        from .archive import list_scopes
-        return transaction(self._require_con(), lambda: list_scopes(self._require_con(), self._session_id), readonly=True)
-
-    def archive_list(self, scope: str = "main", *, offset: int = 0, limit: int = 20) -> dict[str, Any]:
-        from .archive import list_archive
-        return transaction(self._require_con(), lambda: list_archive(
-            self._require_con(), self._session_id, scope, offset=offset, limit=limit), readonly=True)
+    archive_scopes = _archive_view(archive.list_scopes)
+    archive_list = _archive_view(archive.list_archive)
+    archive_export = _archive_view(archive.export_archive)
+    archive_branch = _archive_view(archive.branch_archive)
 
     def archive_read(self, identity: str, scope: str = "main", *, offset: int = 0, limit: int = 4096) -> dict[str, Any]:
-        from .archive import read_archive
-        return transaction(self._require_con(), lambda: read_archive(
-            self._require_con(), scope, identity, offset=offset, limit=limit), readonly=True)
-
-    def archive_export(self, scope: str = "main", *, offset: int = 0, limit: int = 100,
-                       versions: bool = False) -> dict[str, Any]:
-        from .archive import export_archive
-        return transaction(self._require_con(), lambda: export_archive(
-            self._require_con(), self._session_id, scope, offset=offset, limit=limit, versions=versions), readonly=True)
-
-    def archive_branch(self, scope: str = "main", *, indices: tuple[int, ...] | None = None) -> ArchiveImport:
-        from .archive import branch_archive
-        def read() -> ArchiveImport:
-            return branch_archive(self._require_con(), self._session_id, scope, indices=indices)
-        return transaction(self._require_con(), read, readonly=True)
+        with sqlite_port._transaction(self._require_con(), readonly=True) as con:
+            return archive.read_archive(con, scope, identity, offset=offset, limit=limit)
 
     def _import_archive_materials(self, con: "sqlite3.Connection", imported: ArchiveImport) -> None:
         """先验证附件的私有副本，再写入数据库别名。保留原文件。"""
-        import hashlib
         import stat
 
         registered = _read_meta(con, "attachments") or {}
@@ -1547,24 +1490,36 @@ class DurableStore:
         self, owner: DbOwner, operation_id: str, *, request_digest: str | None = None
     ) -> CheckpointOperation | None:
         """查询已经提交的回执。返回 None 时，原操作可能仍在执行。"""
-        def body(con: "sqlite3.Connection") -> CheckpointOperation | None:
-            row = con.execute(
-                "SELECT request_digest, revision FROM checkpoint_operations WHERE id=?",
-                (operation_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            if request_digest is not None and request_digest != row[0]:
-                raise StoreError("检查点操作 ID 内容冲突。")
-            return CheckpointOperation(operation_id, str(row[0]), int(row[1]))
+        return self._atomic(owner, lambda con: _checkpoint_receipt(con, operation_id, request_digest))
 
-        return self._atomic(owner, body)
+    def _save_recovered_run(
+        self, con: "sqlite3.Connection", owner: DbOwner, run: RunRecord, status: str,
+        message: str, *, decision: RecoveryDecision | None = None,
+    ) -> None:
+        """失联标记和用户核实各自保留来源，与相应后台通知一起提交。"""
+        snapshot = {**run.snapshot, "recovery_previous_status": run.status}
+        if decision is None:
+            snapshot["recovery"] = status
+        else:
+            snapshot.update(resolved_by_user=True, decision_ref=decision.decision_id,
+                            user_evidence=decision.explanation, user_declared_status=status)
+        raw = snapshot.get("background_execution")
+        if isinstance(raw, dict):
+            execution = {**raw, "status": status, "recovery": status}
+            if decision is not None:
+                execution.update(recovery="resolved-by-user", result=message)
+            snapshot["background_execution"] = execution
+            suffix = ":user-decision" if decision is not None else ":recovery-" + status
+            payload = {"execution": execution, "message": message, "requiresAttention": True}
+            _put_event(con, OutboxEvent(run.run_ref.run_id + suffix, self._session_id,
+                                       run.run_ref, status, payload, owner.owner_epoch))
+        _put_run(con, replace(run, status=status, snapshot=snapshot))
 
     def prepare_recovery(self, owner: DbOwner, material_errors: dict[str, str] | None = None) -> None:
         """恢复时标记找不到可信结果的工具和失联代理，保留现场供后续核实。"""
         from .recovery import attachmentToolRef
 
-        def body(con: "sqlite3.Connection") -> None:
+        with self._write(owner) as con:
             unresolved_children: dict[str, ToolRef] = {}
             for record in _all_tools(con):
                 intent = record.intent
@@ -1581,31 +1536,23 @@ class DurableStore:
                     status = "unknown" if unknown else "interrupted"
                     message = ("子代理存在结果未确认的原操作，未自动继续。" if unknown else
                                "原代理执行器已丢失，未自动继续。")
-                    snapshot = {**run.snapshot, "recovery_previous_status": run.status, "recovery": status}
-                    raw = snapshot.get("background_execution")
-                    if isinstance(raw, dict):
-                        execution = {**raw, "status": status, "recovery": status}
-                        snapshot["background_execution"] = execution
-                        _put_event(con, OutboxEvent(run.run_ref.run_id + ":recovery-" + status, self._session_id,
-                                   run.run_ref, status, {"execution": execution,
-                                   "message": message, "requiresAttention": True}, owner.owner_epoch))
-                    _put_run(con, replace(run, status=status, snapshot=snapshot))
+                    self._save_recovered_run(con, owner, run, status, message)
             for run_id, error in (material_errors or {}).items():
                 ref = ToolRef("recovery", "shell-material:" + run_id)
                 if _read_tool(con, ref) is None:
                     _put_tool(con, ToolRecord(ref, "RecoveryMaterial", _dumps({"runId": run_id, "error": error}),
                                               "outcome_unknown", None, None, None))
-            for file in self._missing_attachments(con):
+            missing, files = self._check_attachments(con)
+            for file in missing:
                 ref = attachmentToolRef(file)
                 previous = _read_tool(con, ref)
                 if previous is not None and previous.state == "result_committed":
-                    digest = str((_read_meta(con, "attachments") or {}).get(file, "unknown"))
+                    digest = str(files.get(file, "unknown"))
                     ref = ToolRef(ref.scope, ref.tool_call_id + ":" + digest)
-                if _read_tool(con, ref) is None:
+                    previous = _read_tool(con, ref)
+                if previous is None:
                     _put_tool(con, ToolRecord(ref, "MissingResultAttachment", _dumps({"path": file}),
                                               "outcome_unknown", None, None, None))
-
-        self._atomic(owner, body)
 
     def commit_recovery(
         self, owner: DbOwner, decision: RecoveryDecision, expected_revision: int,
@@ -1625,9 +1572,7 @@ class DurableStore:
                 if prior.get("request") != payload:
                     raise StoreError("恢复决定 ID 幂等冲突：同 ID 内容不符，拒绝。")
                 return RecoveryReceipt(int(prior["revision"]), True, decision.new_run)
-            current = int(_read_meta(con, "revision") or 0)
-            if current != expected_revision:
-                raise StoreError("revision 冲突，恢复决定未提交。")
+            revision = _next_revision(con, expected_revision, "revision 冲突，恢复决定未提交。")
             if decision.action == "resolve":
                 scope, separator, call_id = decision.target.partition(":")
                 record = _read_tool(con, ToolRef(scope, call_id)) if separator else None
@@ -1656,19 +1601,8 @@ class DurableStore:
                         or decision.status not in {"completed", "failed", "canceled"}):
                     raise StoreError("只能对唯一结果未知的运行作 completed/failed/canceled 人工核实。")
                 run = unknown[0]
-                snapshot = {**run.snapshot, "resolved_by_user": True, "decision_ref": decision.decision_id,
-                            "recovery_previous_status": run.status, "user_evidence": decision.explanation,
-                            "user_declared_status": decision.status}
-                raw = snapshot.get("background_execution")
-                if isinstance(raw, dict):
-                    execution = {**raw, "status": decision.status, "result": "[用户核实] " + decision.explanation,
-                                 "recovery": "resolved-by-user"}
-                    snapshot["background_execution"] = execution
-                    _put_event(con, OutboxEvent(run.run_ref.run_id + ":user-decision", self._session_id,
-                               run.run_ref, decision.status, {"execution": execution,
-                               "message": "[用户核实] " + decision.explanation, "requiresAttention": True},
-                               owner.owner_epoch))
-                _put_run(con, replace(run, status=decision.status, snapshot=snapshot))
+                self._save_recovered_run(con, owner, run, decision.status,
+                                         "[用户核实] " + decision.explanation, decision=decision)
                 for record in _all_tools(con):
                     if (record.name == "Bash" and record.intent is not None
                             and record.intent.run_ref == run.run_ref and record.state == "outcome_unknown"):
@@ -1677,12 +1611,11 @@ class DurableStore:
                                   decision_ref=decision.decision_id))
             elif decision.action == "continue":
                 if (decision.new_run is None or any(record.state != "result_committed" for record in _all_tools(con))
-                        or any(run.status == "unknown" for run in _all_runs(con)) or self._missing_attachments(con)):
+                        or any(run.status == "unknown" for run in _all_runs(con)) or self._check_attachments(con)[0]):
                     raise StoreError("继续执行缺少新身份或仍有未决工具/运行/附件。")
-                prior_runs = [run for run in _all_runs(con) if run.run_ref.task_id == decision.target]
-                if not prior_runs or prior_runs[-1].status != "interrupted" or prior_runs[-1].kind not in {"agent", "fork"}:
+                prior_run = next((r for r in reversed(_all_runs(con)) if r.run_ref.task_id == decision.target), None)
+                if prior_run is None or prior_run.status != "interrupted" or prior_run.kind not in {"agent", "fork"}:
                     raise StoreError("只允许显式继续已中断的代理。")
-                prior_run = prior_runs[-1]
                 if (decision.new_run.task_id != prior_run.run_ref.task_id
                         or _read_run(con, decision.new_run) is not None):
                     raise StoreError("继续执行的新run身份冲突。")
@@ -1694,14 +1627,10 @@ class DurableStore:
                 _put_run(con, RunRecord(decision.new_run, prior_run.kind, "unknown", False, snapshot))
             else:
                 raise StoreError("未知恢复决定。")
-            revision = current + 1
             messages = repairToolPairs(list(checkpoint.messages), tuple(_all_tools(con)))
             messages.append({"role": "user", "content": "[用户恢复决定] " + decision.command})
-            from .archive import save_projection
-            save_projection(con, self._session_id, "main", messages)
-            _put_meta(con, "checkpoint", asdict(replace(checkpoint, messages=tuple(messages),
-                      revision=revision, delivered_revision=revision)))
-            _put_meta(con, "revision", revision)
+            archive.save_projection(con, self._session_id, "main", messages)
+            _save_checkpoint(con, checkpoint, revision, tuple(messages))
             con.execute("INSERT INTO decisions VALUES (?,?)", (decision.decision_id,
                         _dumps({"request": payload, "revision": revision})))
             return RecoveryReceipt(revision, False, decision.new_run)
@@ -1715,12 +1644,8 @@ class DurableStore:
         if owner is None:
             raise StoreError("会话所有权尚未建立。")
 
-        def read() -> RecoveryView:
-            checkpoint_raw = _read_meta(con, "checkpoint")
-            checkpoint = (
-                _decode_checkpoint(checkpoint_raw)
-                if isinstance(checkpoint_raw, dict) else None
-            )
+        with sqlite_port._transaction(con, readonly=True):
+            checkpoint = _read_checkpoint(con)
             marker = _read_meta(con, "foreground_recovery")
             attempt = None
             if isinstance(marker, dict) and isinstance(input_id := marker.get("input"), str):
@@ -1733,13 +1658,11 @@ class DurableStore:
                 tool_records=tuple(_all_tools(con)),
                 runs=tuple(_all_runs(con)),
                 pending_events=tuple(_pending_events(con)),
-                missing_attachments=tuple(self._missing_attachments(con)),
+                missing_attachments=tuple(self._check_attachments(con)[0]),
                 decisions=tuple(_loads(row[0]) for row in con.execute("SELECT json FROM decisions ORDER BY rowid")),
                 foreground_recovery=marker,
                 recovery_attempt=attempt,
             )
-
-        return transaction(con, read, readonly=True)
 
     def read_pending_events(self) -> tuple[OutboxEvent, ...]:
         return tuple(_pending_events(self._require_con()))
@@ -1747,52 +1670,39 @@ class DurableStore:
     def add_attachment(self, owner: DbOwner, file: str, digest: str) -> None:
         """登记工具结果附件的摘要，以便恢复时发现文件缺失或变化。"""
 
-        def body(con: "sqlite3.Connection") -> None:
+        with self._write(owner) as con:
             files = _read_meta(con, "attachments") or {}
             files[file] = digest
             _put_meta(con, "attachments", files)
 
-        self._atomic(owner, body)
-
-    def _missing_attachments(self, con: "sqlite3.Connection") -> list[str]:
+    def _check_attachments(self, con: "sqlite3.Connection") -> tuple[list[str], dict[str, str]]:
+        """同一快照返回缺失路径和登记表，已核实过的路径可直接用原摘要核对。"""
         files = _read_meta(con, "attachments") or {}
         missing: list[str] = []
         accepted = _read_meta(con, "recovery_accepted_missing") or {}
         for name, digest in dict(files).items():
-            if isinstance(accepted.get(str(name)), dict) and accepted[str(name)].get("digest") == digest:
+            file = str(name)
+            previous = accepted.get(file)
+            if isinstance(previous, dict) and previous.get("digest") == digest:
                 continue
             try:
-                import hashlib
-
-                actual = hashlib.sha256(Path(str(name)).read_bytes()).hexdigest()
+                if hashlib.sha256(Path(file).read_bytes()).hexdigest() == digest:
+                    continue
             except OSError:
-                missing.append(str(name))
-                continue
-            if actual != digest:
-                missing.append(str(name))
-        return missing
+                pass
+            missing.append(file)
+        return missing, files
 
     def close(self, owner: DbOwner) -> None:
         """停止该存储端的写入，只释放仍归本实例持有的所有权。"""
         if self._closed:
             return
-        con = self._require_con()
         try:
-
-            def body() -> None:
-                self._assert_owner(owner)
-                _put_meta(con, "owner", None)
-
-            transaction(con, body)
+            self._atomic(owner, lambda db: _put_meta(db, "owner", None))
         finally:
             self._closed = True
             self._con = None
-            try:
-                con.close()
-            finally:
-                if self._namespace is not None:
-                    self._namespace.close()
-                    self._namespace = None
+            self._resources.close()
 
 
 def read_durable_state(session_dir: Path, runtime: RuntimeRecord) -> dict[str, Any]:
@@ -1800,20 +1710,21 @@ def read_durable_state(session_dir: Path, runtime: RuntimeRecord) -> dict[str, A
 
     版本、归属或检查点校验失败时保留原数据，调用方收到明确错误。
     """
-    assert_runtime_gate(runtime)
-    if not (Path(session_dir) / "session.db").is_file():
-        raise MissingCheckpointError("会话数据库不存在，拒绝恢复为空会话。")
-    with PrivateDirectory(Path(session_dir), readonly=True, anchor_file="session.db"):
-        return _read_durable_state_pinned(session_dir)
+    return _read_state(session_dir, runtime, inspect=False)
 
 
 def inspect_durable_session(session_dir: Path, runtime: RuntimeRecord) -> dict[str, Any]:
     """从固定路径上的同一读事务读取检查点、所有权和仍待完成的工作。"""
-    assert_runtime_gate(runtime)
-    if not (Path(session_dir) / "session.db").is_file():
-        raise MissingCheckpointError("会话数据库不存在。")
-    with PrivateDirectory(Path(session_dir), readonly=True, anchor_file="session.db"):
-        return _read_durable_state_pinned(session_dir, inspect=True)
+    return _read_state(session_dir, runtime, inspect=True)
+
+
+@contextmanager
+def _pinned_database(directory: Path, *, write: bool = False) -> Iterator["sqlite3.Connection"]:
+    """固定已有会话目录，退出时先关闭数据库，再释放目录保护。事务由调用方控制。"""
+    with PrivateDirectory(directory, readonly=True, anchor_file="session.db"):
+        _verify_private_database_files(directory)
+        with closing(connect_database(directory / "session.db", readonly=not write)) as con:
+            yield con
 
 
 def seal_durable_session(session_dir: Path, runtime: RuntimeRecord, *, cutoff_ms: int,
@@ -1821,96 +1732,74 @@ def seal_durable_session(session_dir: Path, runtime: RuntimeRecord, *, cutoff_ms
     """仅对足够旧、无人持有且工作已结清的会话写入封存标记，阻止清理期间接管。"""
     assert_runtime_gate(runtime)
     directory = Path(session_dir)
-    with PrivateDirectory(directory, readonly=True, anchor_file="session.db"):
+    with _pinned_database(directory, write=True) as con:
+        con.execute("BEGIN IMMEDIATE")
+        _validate_current_schema(con, "清理目标的会话版本不兼容。")
+        state, work_done = _validated_checkpoint(con)
+        owner = _read_meta(con, "owner")
+        if isinstance(owner, dict) and RealIdentityProvider().alive(_decode_owner(owner).identity):
+            return None
+        stamp = _read_meta(con, "updated_at")
+        if not isinstance(stamp, (int, float)):
+            stamp = max(file.stat().st_mtime_ns for file in directory.glob("session.db*") if file.is_file()) / 1_000_000
+        if (stamp >= cutoff_ms or not _settled(state, work_done)
+                or protected_paths is None and (_read_meta(con, "attachments") or {})
+                or protected_paths is not None and any(Path(path).resolve().is_relative_to(directory.resolve())
+                                                       for path in protected_paths)):
+            return None
+        nonce = uuid.uuid4().hex
+        _put_meta(con, "pruned", nonce)
         _verify_private_database_files(directory)
-        con = connect_database(directory / "session.db")
-        try:
-            con.execute("BEGIN IMMEDIATE")
-            if int(con.execute("PRAGMA user_version").fetchone()[0]) != USER_VERSION:
-                raise VersionRejectError("清理目标的会话版本不兼容。")
-            _validate_schema(con)
-            state = _validated_checkpoint(con)
-            owner = _read_meta(con, "owner")
-            if isinstance(owner, dict) and RealIdentityProvider().alive(_decode_owner(owner).identity):
-                return None
-            stamp = _read_meta(con, "updated_at")
-            if not isinstance(stamp, (int, float)):
-                stamp = max(file.stat().st_mtime_ns for file in directory.glob("session.db*") if file.is_file()) / 1_000_000
-            if (stamp >= cutoff_ms or state.get("background_state") != "closed"
-                    or any(item.get("state") == "queued" for item in state.get("accepted_inputs", []))
-                    or any(tool.state != "result_committed" for tool in _all_tools(con))
-                    or any(run.status not in {"completed", "failed", "canceled"} for run in _all_runs(con))
-                    or _pending_events(con) or protected_paths is None and (_read_meta(con, "attachments") or {})
-                    or protected_paths is not None and any(Path(path).resolve().is_relative_to(directory.resolve())
-                                                           for path in protected_paths)):
-                return None
-            nonce = uuid.uuid4().hex
-            _put_meta(con, "pruned", nonce)
-            _verify_private_database_files(directory)
-            con.execute("COMMIT")
-            return nonce
-        finally:
-            con.close()
+        con.execute("COMMIT")
+        return nonce
 
 
 def read_prune_seal(session_dir: Path, runtime: RuntimeRecord) -> str | None:
     assert_runtime_gate(runtime)
     directory = Path(session_dir)
-    with PrivateDirectory(directory, readonly=True, anchor_file="session.db"):
-        _verify_private_database_files(directory)
-        con = connect_database(directory / "session.db", readonly=True)
+    with _pinned_database(directory) as con:
+        con.execute("BEGIN")
+        _validate_schema(con)
+        identity = _read_meta(con, "identity")
+        if not _compatible_identity(identity):
+            raise VersionRejectError("清理目标的产品身份不匹配。")
+        nonce = _read_meta(con, "pruned")
+        return nonce if isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce) else None
+
+
+def _read_state(session_dir: Path, runtime: RuntimeRecord, *, inspect: bool) -> dict[str, Any]:
+    assert_runtime_gate(runtime)
+    directory = Path(session_dir)
+    db_file = directory / "session.db"
+    if not db_file.is_file():
+        message = "会话数据库不存在。" if inspect else "会话数据库不存在，拒绝恢复为空会话。"
+        raise MissingCheckpointError(message)
+    with _pinned_database(directory) as con:
+        import sqlite3
+
         try:
             con.execute("BEGIN")
-            _validate_schema(con)
-            identity = _read_meta(con, "identity")
-            if (not isinstance(identity, dict) or identity.get("product") != PRODUCT or identity.get("format") != FORMAT
-                    or identity.get("storage_version") != STORAGE_VERSION):
-                raise VersionRejectError("清理目标的产品身份不匹配。")
-            nonce = _read_meta(con, "pruned")
-            return nonce if isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce) else None
-        finally:
-            con.close()
-
-
-def _read_durable_state_pinned(session_dir: Path, *, inspect: bool = False) -> dict[str, Any]:
-    import sqlite3
-
-    db_file = Path(session_dir) / "session.db"
-    _verify_private_database_files(Path(session_dir))
-    con = connect_database(db_file, readonly=True)
-    try:
-        con.execute("BEGIN")
-        version = int(con.execute("PRAGMA user_version").fetchone()[0])
-        if version != USER_VERSION:
-            raise VersionRejectError(f"会话版本不兼容（{version}），未修改原数据。")
-        _validate_schema(con)
-        checkpoint = dict(_validated_checkpoint(con))
-        if inspect:
-            owner = _read_meta(con, "owner")
-            decoded = _decode_owner(owner) if isinstance(owner, dict) else None
-            checkpoint = {"checkpoint": checkpoint, "owner": owner, "identity": _read_meta(con, "identity"),
-                          "owner_alive": decoded is not None and RealIdentityProvider().alive(decoded.identity),
-                          "runs": [asdict(run) for run in _all_runs(con)],
-                          "tools": [asdict(record) for record in _all_tools(con)],
-                          "pending_events": [asdict(event) for event in _pending_events(con)]}
-            stamp = _read_meta(con, "updated_at")
-            fallback = max(file.stat().st_mtime_ns for file in (
-                db_file, db_file.with_name("session.db-wal")) if file.exists()) // 1_000_000
-            checkpoint["updated_at"] = stamp if isinstance(stamp, (int, float)) else fallback
-            checkpoint["updated_at_source"] = "metadata" if stamp is not None else "database-mtime"
-            checkpoint["attachments"] = _read_meta(con, "attachments")
-            saved = checkpoint["checkpoint"]
-            checkpoint["done"] = (saved.get("background_state") == "closed"
-                                  and not any(item.get("state") == "queued" for item in saved.get("accepted_inputs", []))
-                                  and all(item["state"] == "result_committed" for item in checkpoint["tools"])
-                                  and all(item["status"] in {"completed", "failed", "canceled"} for item in checkpoint["runs"])
-                                  and not checkpoint["pending_events"])
-        _verify_private_database_files(Path(session_dir))
-        return checkpoint
-    except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
-        raise CorruptDatabaseError("会话数据库损坏或不可读，拒绝恢复。") from exc
-    finally:
-        con.close()
+            _validate_current_schema(con)
+            checkpoint, work_done = _validated_checkpoint(con)
+            if inspect:
+                owner = _read_meta(con, "owner")
+                decoded = _decode_owner(owner) if isinstance(owner, dict) else None
+                checkpoint = {"checkpoint": checkpoint, "owner": owner, "identity": _read_meta(con, "identity"),
+                              "owner_alive": decoded is not None and RealIdentityProvider().alive(decoded.identity),
+                              "runs": [asdict(run) for run in _all_runs(con)],
+                              "tools": [asdict(record) for record in _all_tools(con)],
+                              "pending_events": [asdict(event) for event in _pending_events(con)]}
+                stamp = _read_meta(con, "updated_at")
+                fallback = max(file.stat().st_mtime_ns for file in (
+                    db_file, db_file.with_name("session.db-wal")) if file.exists()) // 1_000_000
+                checkpoint["updated_at"] = stamp if isinstance(stamp, (int, float)) else fallback
+                checkpoint["updated_at_source"] = "metadata" if stamp is not None else "database-mtime"
+                checkpoint["attachments"] = _read_meta(con, "attachments")
+                checkpoint["done"] = _settled(checkpoint["checkpoint"], work_done)
+            _verify_private_database_files(directory)
+            return checkpoint
+        except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
+            raise CorruptDatabaseError("会话数据库损坏或不可读，拒绝恢复。") from exc
 
 
 __all__ = ["DurableStore", "read_durable_state", "assert_runtime_gate"]

@@ -7,6 +7,8 @@ from .width import displayWidth, padEnd
 
 
 def _inline(text: str) -> str:
+    if "*" not in text and "`" not in text:
+        return text
     parts = re.split(r"(`[^`]+`)", text)
     for index, part in enumerate(parts):
         if part.startswith("`") and part.endswith("`") and len(part) >= 2:
@@ -20,28 +22,21 @@ def _inline(text: str) -> str:
 def _wrap_cell(text: str, width: int) -> list[str]:
     width = max(1, width)
     lines: list[str] = []
-    current: list[str] = []
-    current_width, last_space = 0, -1
-    for char in text:
+    start = used = 0
+    for index, char in enumerate(text):
         if char == "\n":
-            lines.append("".join(current))
-            current, current_width, last_space = [], 0, -1
+            lines.append(text[start:index])
+            start, used = index + 1, 0
             continue
-        char_width = displayWidth(char)
-        if current_width + char_width > width and current:
-            if 0 <= last_space < len(current) - 1:
-                lines.append("".join(current[:last_space]))
-                current = current[last_space + 1:]
-            else:
-                lines.append("".join(current))
-                current = []
-            current_width = displayWidth("".join(current))
-            last_space = max((i for i, value in enumerate(current) if value == " "), default=-1)
-        current.append(char)
-        current_width += char_width
-        if char == " ":
-            last_space = len(current) - 1
-    lines.append("".join(current))
+        size = displayWidth(char)
+        if used + size > width and index > start:
+            space = text.rfind(" ", start, index)
+            end = space if start <= space < index - 1 else index
+            lines.append(text[start:end])
+            start = end + 1 if end < index else index
+            used = displayWidth(text[start:index])
+        used += size
+    lines.append(text[start:])
     return lines
 
 
@@ -53,14 +48,13 @@ def _table(rows: list[list[str]], maximum: int) -> str:
     natural = [max(1, displayWidth(header[col]), *(displayWidth(row[col] if col < len(row) else "") for row in body))
                for col in range(cols)]
     budget, total = max(cols * 3, (maximum or 80) - (3 * cols + 1)), sum(natural)
-    widths = natural[:]
+    widths = natural
     if total > budget:
         minimum = min(8, max(3, budget // cols))
         widths = [max(minimum, width * budget // total) for width in natural]
         over = sum(widths) - budget
-        while over > 0 and max(widths) > minimum:
-            index = widths.index(max(widths))
-            widths[index] -= 1
+        while over > 0 and (widest := max(widths)) > minimum:
+            widths[widths.index(widest)] -= 1
             over -= 1
 
     def bar(left: str, middle: str, right: str) -> str:
@@ -115,27 +109,24 @@ def renderMarkdown(md: str, width: int | None = None) -> str:
             index += 1
             result.extend("  " + value for value in _highlight("\n".join(code), language).split("\n"))
             continue
-        if re.match(r"^\s*\|", line) and index + 1 < len(lines) and re.match(r"^\s*\|?[\s:|-]*-[\s:|-]*\|?\s*$", lines[index + 1]):
+        if (line.lstrip().startswith("|") and index + 1 < len(lines)
+                and "-" in lines[index + 1] and re.fullmatch(r"[\s:|-]+", lines[index + 1])):
             table = []
-            while index < len(lines) and re.match(r"^\s*\|", lines[index]):
+            while index < len(lines) and lines[index].lstrip().startswith("|"):
                 table.append([part.strip() for part in lines[index].strip().removeprefix("|").removesuffix("|").split("|")])
                 index += 1
             result.append(_table(table, table_width))
             continue
-        heading = re.match(r"^(#{1,6})\s+(.*)$", line)
-        quote = re.match(r"^>\s?(.*)$", line)
-        bullet = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
-        numbered = re.match(r"^(\s*)(\d+)\.\s+(.*)$", line)
-        if heading:
+        if heading := re.match(r"^(#{1,6})\s+(.*)$", line):
             result.append("\x1b[1m\x1b[36m" + _inline(heading[2]) + "\x1b[0m")
         elif re.match(r"^(-{3,}|\*{3,}|_{3,})\s*$", line):
             result.append("\x1b[2m" + "─" * 40 + "\x1b[22m")
-        elif quote:
+        elif quote := re.match(r"^>\s?(.*)$", line):
             result.append("\x1b[2m│\x1b[22m " + _inline(quote[1]))
-        elif bullet:
+        elif bullet := re.match(r"^(\s*)[-*+]\s+(.*)$", line):
             result.append(bullet[1] + "• " + _inline(bullet[2]))
-        elif numbered:
-            result.append(numbered[1] + numbered[2] + ". " + _inline(numbered[3]))
+        elif numbered := re.match(r"^(\s*\d+\.)\s+(.*)$", line):
+            result.append(numbered[1] + " " + _inline(numbered[2]))
         else:
             result.append(_inline(line) if line.strip() else "")
         index += 1

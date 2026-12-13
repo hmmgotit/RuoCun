@@ -25,21 +25,23 @@ _BOILERPLATE = """<fork-boilerplate>
 
 def buildForkContextMessages(parent_messages: Sequence[ChatMessage], directive: str) -> list[ChatMessage]:
     messages = copy.deepcopy(list(parent_messages))
-    body = _BOILERPLATE + directive
+    request: ChatMessage = {"role": "user", "content": _BOILERPLATE + directive}
     tail = messages[-1] if messages else None
     if tail is not None and tail.get("role") == "assistant" and tail.get("tool_calls"):
         parts = [{"type": "text", "text": _PLACEHOLDER} for _ in tail["tool_calls"]]
-        parts.append({"type": "text", "text": body})
-        messages.append({"role": "user", "content": parts})
-    else:
-        messages.append({"role": "user", "content": body})
+        parts.append({"type": "text", "text": request["content"]})
+        request["content"] = parts
+    messages.append(request)
     return messages
 
 
+def forkSourceIndices(messages: Sequence[ChatMessage]) -> tuple[int, ...]:
+    """占位信息是用户文本。只有工具消息可以与助手的工具调用配对。"""
+    paired = {item.get("tool_call_id") for item in messages if item.get("role") == "tool"}
+    return tuple(i for i, item in enumerate(messages) if item.get("role") != "assistant"
+                 or all(call.get("id") in paired for call in item.get("tool_calls") or ()))
+
+
 def forkRequestMessages(parent_messages: Sequence[ChatMessage], task: str) -> list[ChatMessage]:
-    directive = "[fork 任务] " + task
-    messages = buildForkContextMessages(parent_messages, directive)
-    # 占位信息作为用户文本保留。只有工具消息可以与助手的工具调用配对。
-    paired_ids = {message.get("tool_call_id") for message in messages if message.get("role") == "tool"}
-    return [message for message in messages if message.get("role") != "assistant"
-            or all(call.get("id") in paired_ids for call in message.get("tool_calls") or ())]
+    messages = buildForkContextMessages(parent_messages, "[fork 任务] " + task)
+    return [messages[i] for i in forkSourceIndices(messages)]

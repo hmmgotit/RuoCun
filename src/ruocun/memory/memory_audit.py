@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
-import os
-import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
 
-from ..config.compat import resolve_env
+from ..json_codec import compactJson
+from ..trace import audit_file, encode, timestamp_ms
 from .secrets import redactSecrets
 from .types import Scope
 
@@ -27,14 +26,16 @@ class DistillCounts(TypedDict):
     updated: int
 
 
-class _Distilled(DistillCounts):
+class _Timestamped(TypedDict):
+    ts: int
+
+
+class _Distilled(DistillCounts, _Timestamped):
     kind: Literal["distilled"]
-    ts: int
 
 
-class _Consolidated(ConsolidationAudit):
+class _Consolidated(ConsolidationAudit, _Timestamped):
     kind: Literal["consolidated"]
-    ts: int
 
 
 class ReflectAudit(TypedDict):
@@ -55,14 +56,12 @@ class CorrectionAudit(TypedDict):
     reason: str
 
 
-class _Reflected(ReflectAudit):
+class _Reflected(ReflectAudit, _Timestamped):
     kind: Literal["reflected"]
-    ts: int
 
 
-class _Corrected(CorrectionAudit):
+class _Corrected(CorrectionAudit, _Timestamped):
     kind: Literal["corrected"]
-    ts: int
 
 
 class RecallCounts(TypedDict):
@@ -73,26 +72,33 @@ class RecallCounts(TypedDict):
     foreign: NotRequired[int]
 
 
-class _Recalled(RecallCounts):
+class _Recalled(RecallCounts, _Timestamped):
     kind: Literal["recalled"]
-    ts: int
 
 
-class _TaskRecalled(TypedDict):
+class _TaskRecalled(_Timestamped):
     kind: Literal["task_recalled"]
-    ts: int
     ids: list[str]
     statistics: dict[str, int]
 
 
-class _Wrote(TypedDict):
+class _Wrote(_Timestamped):
     kind: Literal["wrote"]
-    ts: int
     type: str
     merged: bool
 
 
 MemoryTraceEvent = _Distilled | _Consolidated | _Reflected | _Corrected | _Recalled | _TaskRecalled | _Wrote
+
+
+def _redacted(value: Any, redact: Callable[[str], str]) -> Any:
+    if isinstance(value, str):
+        return redactSecrets(redact(value))
+    if isinstance(value, dict):
+        return {key: _redacted(item, redact) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redacted(item, redact) for item in value]
+    return value
 
 
 class MemoryAuditSink:
@@ -103,90 +109,70 @@ class MemoryAuditSink:
     def _write(self, event: Mapping[str, Any]) -> None:
         if self._file is None:
             return
-        try:
-            text = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
-            redact = self._redact
-            if redact:
-                # 先对字符串值脱敏，再编码 JSON，避免引号等内容破坏输出格式。
-                def safe(value: Any) -> Any:
-                    if isinstance(value, str):
-                        return redactSecrets(redact(value))
-                    if isinstance(value, dict):
-                        return {k: safe(v) for k, v in value.items()}
-                    if isinstance(value, list):
-                        return [safe(v) for v in value]
-                    return value
-                text = json.dumps(safe(dict(event)), ensure_ascii=False, separators=(",", ":"))
-            with self._file.open("a", encoding="utf-8", errors="backslashreplace", newline="\n") as stream:
-                stream.write(text + "\n")
-        except Exception:
-            pass
+        with suppress(Exception):
+            # 保留序列化检查，损坏的事件不触发脱敏回调，也不创建空文件。
+            text = compactJson(event)
+            if self._redact:
+                text = encode(_redacted(dict(event), self._redact))
+            with self._file.open("ab") as stream:
+                stream.write((text + "\n").encode("utf-8", "backslashreplace"))
 
     def recalled(self, injected: int, stale: int, changed: int, types: dict[str, int],
                   foreign: int | None = None) -> None:
-        event: _Recalled = {"kind": "recalled", "ts": time.time_ns() // 1_000_000,
+        event: _Recalled = {"kind": "recalled", "ts": timestamp_ms(),
                            "injected": injected, "stale": stale, "changed": changed, "types": types}
         if foreign:
             event["foreign"] = foreign
         self._write(event)
 
     def wrote(self, type: str, merged: bool) -> None:
-        self._write({"kind": "wrote", "ts": time.time_ns() // 1_000_000, "type": type, "merged": merged})
+        self._write({"kind": "wrote", "ts": timestamp_ms(), "type": type, "merged": merged})
 
     def task_recalled(self, ids: Sequence[str], statistics: dict[str, int]) -> None:
-        self._write({"kind": "task_recalled", "ts": time.time_ns() // 1_000_000,
+        self._write({"kind": "task_recalled", "ts": timestamp_ms(),
                      "ids": list(ids), "statistics": statistics})
 
     def clue_lookup(self, input_id: str, trigger: str, call_id: str, ids: list[str]) -> None:
-        self._write({"kind": "clue_lookup", "ts": time.time_ns() // 1_000_000,
+        self._write({"kind": "clue_lookup", "ts": timestamp_ms(),
                      "input": input_id, "trigger": trigger, "trigger_call": call_id, "ids": ids})
 
     def clue_sent(self, input_id: str, request: int, identity: str, source: str,
                   trigger: str, trigger_call: str, evidence: str, attempt: int, http_status: int) -> None:
-        self._write({"kind": "clue_sent", "ts": time.time_ns() // 1_000_000,
+        self._write({"kind": "clue_sent", "ts": timestamp_ms(),
                      "input": input_id, "request": request, "id": identity, "source": source,
                      "trigger": trigger, "trigger_call": trigger_call, "evidence": evidence,
                      "attempt": attempt, "http_status": http_status})
 
     def clue_action(self, input_id: str, request: int, identity: str, call_id: str, tool: str,
                     outcome: str, exit_code: int | None = None) -> None:
-        self._write({"kind": "clue_action", "ts": time.time_ns() // 1_000_000,
+        self._write({"kind": "clue_action", "ts": timestamp_ms(),
                      "input": input_id, "request": request, "id": identity, "call": call_id,
                      "tool": tool, "outcome": outcome, "exit_code": exit_code})
 
     def distilled(self, extracted: int, added: int, updated: int) -> None:
-        self._write({"kind": "distilled", "ts": time.time_ns() // 1_000_000,
+        self._write({"kind": "distilled", "ts": timestamp_ms(),
                      "extracted": extracted, "added": added, "updated": updated})
 
     def consolidated(self, audit: ConsolidationAudit) -> None:
-        self._write({"kind": "consolidated", "ts": time.time_ns() // 1_000_000,
+        self._write({"kind": "consolidated", "ts": timestamp_ms(),
                      "scope": audit["scope"], "groups": audit["groups"], "superseded": audit["superseded"],
                      "reasons": [redactSecrets(reason) for reason in audit["reasons"]]})
 
     def reflected(self, audit: ReflectAudit) -> None:
-        event: _Reflected = {"kind": "reflected", "ts": time.time_ns() // 1_000_000, **audit}
+        event: _Reflected = {"kind": "reflected", "ts": timestamp_ms(), **audit}
         if "note" in event:
             event["note"] = redactSecrets(event["note"])
         self._write(event)
 
     def corrected(self, audit: CorrectionAudit) -> None:
-        self._write({"kind": "corrected", "ts": time.time_ns() // 1_000_000,
+        self._write({"kind": "corrected", "ts": timestamp_ms(),
                      "target": redactSecrets(audit["target"]), "action": audit["action"],
                      "reason": redactSecrets(audit["reason"])})
 
 
 def createMemoryAuditSink(sessionDir: str | Path, env: Mapping[str, str] | None = None, *,
                          redact: Callable[[str], str] | None = None) -> MemoryAuditSink:
-    values = os.environ if env is None else env
-    specific = resolve_env("MEMORY_AUDIT", values)
-    if specific == "0" or (specific != "1" and resolve_env("AUDIT", values) == "0"):
-        return MemoryAuditSink(None, redact)
-    directory = Path(sessionDir)
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
-    return MemoryAuditSink(directory / "memory-trace.jsonl", redact)
+    return MemoryAuditSink(audit_file(sessionDir, env, "memory"), redact)
 
 
 class ConsolidationCounts(TypedDict):
@@ -205,7 +191,7 @@ class MemorySummary(TypedDict, total=False):
     consolidation: ConsolidationCounts
 
 
-def summarizeMemoryTrace(events: Sequence[MemoryTraceEvent]) -> MemorySummary:
+def summarizeMemoryTrace(events: Iterable[MemoryTraceEvent]) -> MemorySummary:
     summary: MemorySummary = {"writes": 0, "writesMerged": 0, "byType": {}}
     for event in events:
         if event["kind"] == "recalled":
@@ -265,7 +251,7 @@ class ReflectSummary(TypedDict):
     correctedDetails: list[CorrectionAudit]
 
 
-def summarizeReflectTrace(events: Sequence[MemoryTraceEvent]) -> ReflectSummary:
+def summarizeReflectTrace(events: Iterable[MemoryTraceEvent]) -> ReflectSummary:
     summary: ReflectSummary = {"rounds": 0, "ran": 0, "advisories": 0, "memAdded": 0,
         "memMerged": 0, "lastInterval": 1, "notes": [], "corrected": 0, "confirmed": 0,
         "correctedDetails": []}

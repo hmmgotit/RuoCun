@@ -59,10 +59,8 @@ class PermissionGate:
         if decision == "deny":
             return decision
         checked = tool.checkPermissions(argsJson) if tool.checkPermissions else None
-        if checked == "deny":
-            return "deny"
-        if checked == "ask" and decision == "allow" and self.getMode() != "bypassPermissions":
-            return "ask"
+        if checked == "deny" or checked == "ask" and decision == "allow" and self.getMode() != "bypassPermissions":
+            return checked
         return decision
 
     def decide(self, toolName: str, argsJson: str, tool: Tool) -> GateDecision:
@@ -105,18 +103,14 @@ class PermissionGate:
                 except Exception:
                     if self.interactive:
                         needHuman.append({**request, "noPersist": True, "summary": "自动审批服务未完成判断，请确认本次调用。\n" + request["summary"]})
-                    else:
-                        out[request["id"]] = False
-                        out.reasons[request["id"]] = "自动审批服务未完成判断，无人值守会话已停止本次调用。"
-                        sources[request["id"]] = "classifier"
-                    continue
-                if verdict is True:
-                    out[request["id"]] = True
-                    sources[request["id"]] = "classifier"
+                        continue
+                    verdict = False
+                    out.reasons[request["id"]] = "自动审批服务未完成判断，无人值守会话已停止本次调用。"
                 else:
-                    out[request["id"]] = False
-                    out.reasons[request["id"]] = verdict.reason if isinstance(verdict, ClassifierDenial) else "自动审批拒绝了本次调用。"
-                    sources[request["id"]] = "classifier"
+                    if verdict is not True:
+                        out.reasons[request["id"]] = verdict.reason if isinstance(verdict, ClassifierDenial) else "自动审批拒绝了本次调用。"
+                out[request["id"]] = verdict is True
+                sources[request["id"]] = "classifier"
             if not needHuman:
                 return out
             toAsk = needHuman

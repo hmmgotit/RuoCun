@@ -15,6 +15,7 @@ from typing import Any, BinaryIO, Literal
 
 from ..permissions.engine import credentialFile
 from .paths import (
+    approvedPath,
     atomicWrite,
     checkReadBaseline,
     classifyPath,
@@ -263,6 +264,19 @@ def _prepare(
             "directory_identities": [list(identity) for identity in original.directories],
         }
     return _JournaledFileWrite(plan, evidence, original)
+
+
+async def runPreparedFileWrite(
+    args: dict[str, Any], ctx: ToolContext, prepare: Callable[[str, dict[str, Any], ToolContext], PreparedFileWrite],
+    *, track_write: bool = False,
+) -> str:
+    absolute = await approvedPath(ctx, args["path"], write=True)
+    result = await runRecoverableFileWrite(absolute, ctx, lambda: prepare(absolute, args, ctx), track_write=track_write)
+    if ctx.onFileWritten is not None:
+        ctx.onFileWritten(absolute)
+    if ctx.onFileAccessed is not None:
+        ctx.onFileAccessed(absolute)
+    return result
 
 
 async def runRecoverableFileWrite(

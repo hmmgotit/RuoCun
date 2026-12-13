@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any
-
+from ..utf16 import utf16_clip
 from .fetch_cache import FetchedPage, getCachedPage, setCachedFetch
 from .fetch_extract import PageExtraction
-from .schema import objectSchema
+from .schema import objectSchema, parameter
 from .ssrf import blockedUrlReason
-from .types import Tool, ToolContext
+from .types import Tool, ToolArgs, ToolContext
 from .web_feed import parseFeed
 from .web_network import fetchWeb
 from .web_page import htmlToText
@@ -16,8 +15,7 @@ from .web_response import SourceRestriction, responseUrl
 
 
 def truncateText(text: str, maximum: int) -> str:
-    units = text.encode("utf-16-le", errors="surrogatepass")
-    return units[:maximum * 2].decode("utf-16-le", errors="surrogatepass") + "\n…(已截断)" if len(units) > maximum * 2 else text
+    return utf16_clip(text, maximum, "\n…(已截断)")
 
 
 async def readWebPage(url: str, ctx: ToolContext) -> FetchedPage | str:
@@ -49,7 +47,7 @@ async def readWebPage(url: str, ctx: ToolContext) -> FetchedPage | str:
     return page
 
 
-async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
+async def _handler(args: ToolArgs, ctx: ToolContext) -> str:
     page = await readWebPage(args["url"], ctx)
     if isinstance(page, str):
         return page
@@ -87,8 +85,8 @@ async def _handler(args: dict[str, Any], ctx: ToolContext) -> str:
 
 _SCHEMA = objectSchema({
     "url": {"type": "string", "format": "uri", "description": "要抓取的 http(s) URL"},
-    "max_chars": {"type": "integer", "minimum": 100, "description": "正文的字符上限，不含来源与状态，默认 20000"},
-    "prompt": {"type": "string", "description": "按此指令从抓到的页面里提取相关内容,返回提取结果而非整页;不传则返回整页纯文本(默认行为)"},
+    "max_chars": parameter("integer", "正文的字符上限，不含来源与状态，默认 20000", minimum=100),
+    "prompt": parameter("string", "按此指令从抓到的页面里提取相关内容,返回提取结果而非整页;不传则返回整页纯文本(默认行为)"),
 }, ["url"])
 
 DESCRIPTION = (

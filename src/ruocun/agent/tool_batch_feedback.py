@@ -13,6 +13,7 @@ from .turn_health import (
     errSignature,
     initHealth,
 )
+from .turn_options import ToolFeedbackOptions
 
 
 class ToolBatchFeedback:
@@ -21,11 +22,7 @@ class ToolBatchFeedback:
         cancelled: Callable[[], bool],
         append_feedback: Callable[[str], Awaitable[None]],
         notice: Callable[[str], None] | None,
-        reflect: Callable[[str], Awaitable[str | None]] | None,
-        self_challenge: bool,
-        long_task: bool,
-        interactive: bool,
-        progress_advice: bool,
+        options: ToolFeedbackOptions,
         productive_tools: Collection[str],
     ) -> None:
         self._health = initHealth()
@@ -34,11 +31,7 @@ class ToolBatchFeedback:
         self._cancelled = cancelled
         self._append_feedback = append_feedback
         self._notice = notice
-        self._reflect = reflect
-        self._self_challenge = self_challenge
-        self._long_task = long_task
-        self._interactive = interactive
-        self._progress_advice = progress_advice
+        self._options = options
         self._productive_tools = productive_tools
 
     async def after_tool_batch(
@@ -47,7 +40,7 @@ class ToolBatchFeedback:
     ) -> None:
         advice = self._progress.step(
             batch_names, runningBackground=running_background,
-            interactive=self._interactive, enabled=self._progress_advice,
+            interactive=self._options.interactive, enabled=self._options.progress_advice,
         )
         if advice and not self._cancelled():
             # 反思会读取当前会话，先提交本批的进度提醒。
@@ -55,7 +48,7 @@ class ToolBatchFeedback:
             if self._progress.notice and self._notice:
                 self._notice(self._progress.notice)
 
-        if (self._reflect is None and not self._self_challenge) or self._cancelled():
+        if (self._options.reflect is None and not self._options.self_challenge) or self._cancelled():
             return
 
         progressed = any(name in self._productive_tools for name in batch_names) or bool(
@@ -64,18 +57,18 @@ class ToolBatchFeedback:
         outcome: TurnOutcome = {"progressed": progressed, "toolFailures": len(failures)}
         if failures:
             outcome["errSig"] = errSignature(failures[-1])
-        decision = assessTurn(self._health, outcome, self._health_cfg, {"longTask": self._long_task})
+        decision = assessTurn(self._health, outcome, self._health_cfg, {"longTask": self._options.long_task})
         self._health = decision["next"]
 
         reflection_note = ""
-        if self._reflect is not None and (decision["challenger"] or decision["refocuser"]):
+        if self._options.reflect is not None and (decision["challenger"] or decision["refocuser"]):
             label = "审视者" if decision["challenger"] else "纠偏者"
             if self._notice:
                 self._notice(f"[反思：{label}…]")
-            verdict = await self._reflect("challenger" if decision["challenger"] else "refocuser")
+            verdict = await self._options.reflect("challenger" if decision["challenger"] else "refocuser")
             if verdict and not self._cancelled():
                 reflection_note = f"[{label}]\n{verdict}"
-        elif self._self_challenge and decision["challenger"]:
+        elif self._options.self_challenge and decision["challenger"]:
             reflection_note = SELF_CHALLENGE_NUDGE
         if reflection_note:
             await self._append_feedback(reflection_note)

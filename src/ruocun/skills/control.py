@@ -2,24 +2,21 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, TypedDict
 
+from ..json_codec import compactJson, jsonReader
 from ..platform.windows.durable_file import atomic_publish
 from .bundled import BUNDLED_SKILLS
 from .types import Skill
 
-
-def _reject_constant(value: str) -> None:
-    raise ValueError("非法JSON常量")
+_readJson = jsonReader("非法JSON常量")
 
 
 def readDisabledNames(userRoot: Path) -> set[str]:
     try:
-        raw = json.loads((userRoot / "skills-disabled.json").read_text(encoding="utf-8"),
-                         parse_constant=_reject_constant)
+        raw = _readJson((userRoot / "skills-disabled.json").read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
         return set()
     if raw is None:
@@ -30,11 +27,9 @@ def readDisabledNames(userRoot: Path) -> set[str]:
 
 
 def toggleBundled(disabled: set[str], names: Iterable[str], on: bool) -> None:
+    update = disabled.discard if on else disabled.add
     for name in names:
-        if on:
-            disabled.discard(name)
-        else:
-            disabled.add(name)
+        update(name)
 
 
 class SkillRow(TypedDict):
@@ -76,12 +71,14 @@ class SkillControls:
                          "source": source + _invocation_mark(disk), "detail": disk["description"]})
         return rows
 
-    def _publish(self, candidate: set[str]) -> None:
+    def _publish(self, names: Iterable[str], on: bool) -> None:
+        candidate = self.disabled.copy()
+        toggleBundled(candidate, names, on)
         if self.blocked:
             raise RuntimeError("技能设置保存未确认，请重开核对后再修改。")
         file = self.userRoot / "skills-disabled.json"
         try:
-            raw = json.loads(file.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+            raw = _readJson(file.read_text(encoding="utf-8"))
         except FileNotFoundError:
             raw = None
         except (ValueError, UnicodeError) as exc:
@@ -89,7 +86,7 @@ class SkillControls:
         if raw is not None and (not isinstance(raw, (list, str))
                                 or isinstance(raw, list) and any(not isinstance(name, str) for name in raw)):
             raise ValueError("技能禁用文件包含无法保留的条目，保留原文件；修复后再切换。")
-        data = json.dumps(sorted(candidate), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        data = compactJson(sorted(candidate)).encode("utf-8")
         try:
             atomic_publish(file, data)
         except Exception:
@@ -98,9 +95,7 @@ class SkillControls:
         self.disabled = candidate
 
     def setSkillEnabled(self, name: str, on: bool) -> None:
-        candidate = self.disabled.copy()
-        toggleBundled(candidate, [name], on)
-        self._publish(candidate)
+        self._publish([name], on)
 
     def batchSkills(self, scope: str, on: bool) -> None:
         bundled = [skill["name"] for skill in BUNDLED_SKILLS if skill.get("core")]
@@ -108,6 +103,4 @@ class SkillControls:
         if scope not in {"bundled", "installed", "all"}:
             raise ValueError("未知技能批量范围。")
         names = bundled if scope == "bundled" else installed if scope == "installed" else bundled + installed
-        candidate = self.disabled.copy()
-        toggleBundled(candidate, names, on)
-        self._publish(candidate)
+        self._publish(names, on)

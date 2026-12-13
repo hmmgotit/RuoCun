@@ -23,27 +23,31 @@ class Prices(TypedDict):
     output: float
 
 
+def _prices(hit: float, miss: float, output: float) -> Prices:
+    return {"inputHit": hit, "inputMiss": miss, "output": output}
+
+
 KNOWN_PRICES: dict[str, Prices] = {
-    "deepseek-v4-pro": {"inputHit": .9, "inputMiss": 9, "output": 27},
-    "deepseek-v4-flash": {"inputHit": .2, "inputMiss": 2, "output": 8.2},
-    "claude-opus-4-6": {"inputHit": 3.4, "inputMiss": 34, "output": 170},
-    "claude-opus-4-7": {"inputHit": 3.4, "inputMiss": 34, "output": 170},
-    "claude-opus-4-8": {"inputHit": 3.4, "inputMiss": 34, "output": 170},
-    "claude-sonnet-4-6": {"inputHit": 2.04, "inputMiss": 20.4, "output": 102},
-    "claude-sonnet-5": {"inputHit": 1.36, "inputMiss": 13.6, "output": 68},
-    "glm-5-2": {"inputHit": 2, "inputMiss": 8, "output": 28},
-    "glm-5-3": {"inputHit": 2, "inputMiss": 8, "output": 28},
-    "glm-5-3-flash": {"inputHit": .2, "inputMiss": .8, "output": 2.8},
-    "gpt-5-5": {"inputHit": 3.4, "inputMiss": 34, "output": 204},
-    "doubao-seed-2-0-pro": {"inputHit": .64, "inputMiss": 3.2, "output": 16},
-    "doubao-seed-2-0-lite": {"inputHit": .12, "inputMiss": .6, "output": 3.6},
-    "doubao-seed-2-0-code": {"inputHit": .64, "inputMiss": 3.2, "output": 16},
-    "glm-5-1": {"inputHit": 1.3, "inputMiss": 6, "output": 24},
-    "kimi-k2.6": {"inputHit": 1.1, "inputMiss": 6.5, "output": 27},
-    "kimi-k2.7-code": {"inputHit": 1.3, "inputMiss": 6.5, "output": 27},
-    "minimax-m2.7": {"inputHit": .42, "inputMiss": 2.1, "output": 8.4},
-    "minimax-m3": {"inputHit": .42, "inputMiss": 2.1, "output": 8.4},
-    "ernie-5.1": {"inputHit": 1.6, "inputMiss": 4, "output": 18},
+    "deepseek-v4-pro": _prices(.9, 9, 27),
+    "deepseek-v4-flash": _prices(.2, 2, 8.2),
+    "claude-opus-4-6": _prices(3.4, 34, 170),
+    "claude-opus-4-7": _prices(3.4, 34, 170),
+    "claude-opus-4-8": _prices(3.4, 34, 170),
+    "claude-sonnet-4-6": _prices(2.04, 20.4, 102),
+    "claude-sonnet-5": _prices(1.36, 13.6, 68),
+    "glm-5-2": _prices(2, 8, 28),
+    "glm-5-3": _prices(2, 8, 28),
+    "glm-5-3-flash": _prices(.2, .8, 2.8),
+    "gpt-5-5": _prices(3.4, 34, 204),
+    "doubao-seed-2-0-pro": _prices(.64, 3.2, 16),
+    "doubao-seed-2-0-lite": _prices(.12, .6, 3.6),
+    "doubao-seed-2-0-code": _prices(.64, 3.2, 16),
+    "glm-5-1": _prices(1.3, 6, 24),
+    "kimi-k2.6": _prices(1.1, 6.5, 27),
+    "kimi-k2.7-code": _prices(1.3, 6.5, 27),
+    "minimax-m2.7": _prices(.42, 2.1, 8.4),
+    "minimax-m3": _prices(.42, 2.1, 8.4),
+    "ernie-5.1": _prices(1.6, 4, 18),
 }
 
 
@@ -66,19 +70,16 @@ def _normalizeModelKey(model: str) -> str:
 
 def pricesFor(model: str, env: Mapping[str, str] | None = None) -> Prices:
     known = KNOWN_PRICES.get(model)
-    if known is not None:
-        return known
-    known = KNOWN_PRICES.get(_normalizeModelKey(model))
+    if known is None:
+        known = KNOWN_PRICES.get(_normalizeModelKey(model))
     if known is not None:
         return known
     values = os.environ if env is None else env
     flash = "flash" in model.lower()
     prefix = "PRICE_FLASH_" if flash else "PRICE_"
-    return {
-        "inputHit": _num(resolve_env(prefix + "INPUT_HIT", values), .2 if flash else .9),
-        "inputMiss": _num(resolve_env(prefix + "INPUT_MISS", values), 2 if flash else 9),
-        "output": _num(resolve_env(prefix + "OUTPUT", values), 8.2 if flash else 27),
-    }
+    return _prices(_num(resolve_env(prefix + "INPUT_HIT", values), .2 if flash else .9),
+                   _num(resolve_env(prefix + "INPUT_MISS", values), 2 if flash else 9),
+                   _num(resolve_env(prefix + "OUTPUT", values), 8.2 if flash else 27))
 
 
 def loadPrices(env: Mapping[str, str] | None = None) -> Prices:

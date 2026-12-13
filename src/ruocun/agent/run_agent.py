@@ -7,12 +7,12 @@ import os
 import threading
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager, nullcontext
+from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import time_ns
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from ..client.resilient import (
     ResilientContext,
@@ -20,7 +20,7 @@ from ..client.resilient import (
     bind_request_view,
     streamChatResilient,
 )
-from ..client.types import ChatMessage, ImageData, StreamChatOptions
+from ..client.types import ChatMessage, StreamChatOptions
 from ..config.compat import reasoning_effort, resolve_env
 from ..config.model_selection import getAgentModel
 from ..hooks.hooks import HookRuntime
@@ -30,15 +30,7 @@ from ..obs.backend import observationScope, spanScope
 from ..obs.wrap import wrapRequest
 from ..permissions.runtime import PermissionRuntime
 from ..permissions.settings import PermissionMode, narrowMode
-from ..session.contract import (
-    ArchiveImport,
-    ArchiveRewrite,
-    RunRecord,
-    RunRef,
-    ToolRef,
-    ToolResult,
-    task_inbox_messages,
-)
+from ..session.contract import RunRecord, RunRef
 from ..session.conversation import Conversation
 from ..session.session import Session
 from ..session.usage_scope import owner_fields, task_usage_owners
@@ -49,17 +41,15 @@ from ..tools.tools_for_mode import apiToolsForMode
 from ..tools.types import ToolContext, allowedInPlan
 from .agent_defs import AgentDefinition
 from .agent_handoff import Handoff
-from .agent_hooks import startAgentHooks, stopAgentHooks
-from .agent_lifecycle import finalAgentText
+from .agent_lifecycle import AgentJournal, finalAgentText
 from .agent_mcp import AgentMcpRuntime
 from .agent_memory import agentMemoryPrompt
 from .background_types import ExecutionStatus
 from .bundled_agents import bundledAgentDefinitions
 from .context_runtime import ContextJournal, ContextManager
-from .fork_agent import FORK_AGENT, forkRequestMessages
-from .loop import Journal, Request, TurnResult, run_turn
+from .fork_agent import FORK_AGENT, forkRequestMessages, forkSourceIndices
+from .loop import Journal, Request, TurnResult, attachHistoryRefs, run_turn
 from .resume_agent import (
-    agentCheckpointSnapshot,
     agentOutputMessages,
     agentOutputOffset,
     agentRecoveryMaterial,
@@ -71,11 +61,12 @@ from .turn_options import (
     ToolFeedbackOptions,
     TurnEvents,
     TurnPolicy,
+    bind_tool_permissions,
 )
 from .worktree import GitBoundaryError, Worktree, finishAgentWorktree, openAgentWorktree
 
 if TYPE_CHECKING:
-    from .tasks import BgTask, ForegroundAgent
+    from .tasks import BgTask, TaskManager
 
 _DISALLOWED = frozenset({"Agent", "AskUserQuestion", "TaskStop", "TaskWait", "EnterWorktree", "ExitWorktree"})
 _BACKGROUND_TOOLS = frozenset({
@@ -116,114 +107,6 @@ class _LinkedSignal(threading.Event):
         return super().is_set() or self._parent.is_set()
 
 
-class _AgentJournal:
-    def __init__(
-        self, conversation: Conversation, record: RunRecord, parent: ToolRef, prepared: PreparedAgentRun,
-    ) -> None:
-        self.conversation, self.record, self.parent = conversation, record, parent
-        self.prepared = prepared
-        self.recoverable = record.kind == "agent" and prepared.definition.agent_type not in {"explore", "plan"}
-        self.foreground: ForegroundAgent | None = None
-
-    async def save(self, session: Session) -> None:
-        await self._save_messages(session.messages, usage=dict(session.usage))
-
-    def redact(self, text: str) -> str:
-        return self.conversation.redact(text)
-
-    async def archive_read(self, identity: str, offset: int, limit: int) -> dict[str, Any]:
-        return await self.conversation.worker.archive_read(identity, self.record.run_ref.run_id,
-                                                            offset=offset, limit=limit)
-
-    async def model_boundary(self) -> None:
-        if self.recoverable or self.foreground is not None:
-            session = self.prepared.session
-            await self._save_messages(session.messages, decrement=True, deliver_inbox=True, usage=dict(session.usage))
-
-    async def handoff_boundary(self) -> None:
-        if self.foreground is not None and self.foreground.record.snapshot.get("task_inbox"):
-            await self._save_messages(self.prepared.session.messages, deliver_inbox=True)
-
-    async def _save_messages(
-        self, messages: list[dict[str, Any]], *, status: str | None = None, decrement: bool = False,
-        deliver_inbox: bool = False, archive_rewrite: ArchiveRewrite | None = None,
-        archive_import: ArchiveImport | None = None, **metadata: Any,
-    ) -> None:
-        async with self.foreground.checkpoint_lock if self.foreground is not None else nullcontext():
-            await self._commit_messages(messages, status=status, decrement=decrement, deliver_inbox=deliver_inbox,
-                                        archive_rewrite=archive_rewrite, archive_import=archive_import, **metadata)
-
-    async def _commit_messages(
-        self, messages: list[dict[str, Any]], *, status: str | None, decrement: bool, deliver_inbox: bool,
-        archive_rewrite: ArchiveRewrite | None, archive_import: ArchiveImport | None, **metadata: Any,
-    ) -> None:
-        current = self.foreground.record if self.foreground is not None else self.record
-        data = {**current.snapshot, **metadata}
-        data["archive_scope"] = current.run_ref.run_id
-        pending = task_inbox_messages(data.get("task_inbox", [])) if deliver_inbox else []
-        candidate_messages = [*messages, *pending] if pending else messages
-        try:
-            if archive_rewrite is not None and list(archive_rewrite.expected_messages) != self.prepared.session.messages:
-                raise RuntimeError("子代理压缩期间上下文已变化，保留原检查点。")
-            remaining = current.snapshot.get("turnsRemaining", self.prepared.max_turns)
-            if decrement and remaining <= 0:
-                raise RuntimeError("同步代理剩余轮次已耗尽。")
-            data.update(turnsRemaining=remaining - int(decrement), permissionMode=self.prepared.permission.getMode())
-            if self.foreground is not None:
-                data["description"] = self.foreground.task.description
-            if self.recoverable:
-                material = agentRecoveryMaterial(self.prepared, candidate_messages)
-                previous = current.snapshot.get("recovery_material", material)
-                identity = ("worktree", "worktreeIdentity", "workspaceRoot", "workspaceIdentity")
-                if any(material[key] != previous[key] for key in identity):
-                    raise RuntimeError("同步代理工作区身份已变化，停止执行并保留原检查点。")
-                data = agentCheckpointSnapshot(data, material["messages"], material, remaining - int(decrement), pending)
-            else:
-                data["messages"] = copy.deepcopy(candidate_messages)
-                if pending:
-                    data["task_inbox"] = []
-            operation_id = "agent-save-" + uuid.uuid4().hex
-            data["archive_operation_id"] = operation_id
-            if "recovery_material" in data:
-                data["recovery_material"]["archive_operation_id"] = operation_id
-            candidate = replace(current, status=status or current.status, snapshot=data)
-            handle = self.conversation.stage_background(candidate, None, operation_id=operation_id,
-                archive_rewrite=archive_rewrite, archive_import=archive_import)
-            await handle.wait()
-        except BaseException:
-            self.conversation.blocked = True
-            raise
-        self.record = candidate
-        messages.extend(pending)
-        if self.foreground is not None:
-            self.foreground.record = candidate
-            self.foreground.task.messages[:] = await agentOutputMessages(self.conversation, candidate)
-
-    async def finish(self, session: Session, status: str, result: str | None = None) -> None:
-        await self._save_messages(session.messages, status=status, usage=dict(session.usage),
-                                  endedAt=time_ns() // 1_000_000, result=result)
-
-    async def replace_context(self, session: Session, messages: list[dict[str, Any]], *, reset_prompt: bool = True) -> None:
-        await self._save_messages(messages)
-        session.messages = messages
-        if reset_prompt:
-            session.lastPromptTokens = None
-            session.lastSentLength = 0
-
-    async def compact_context(self, session: Session, messages: list[dict[str, Any]], *, rewrite: ArchiveRewrite) -> None:
-        await self._save_messages(messages, archive_rewrite=rewrite)
-        session.messages = messages
-        session.lastPromptTokens = None
-        session.lastSentLength = 0
-
-    async def intent(self, call_id: str, name: str, args: str, effect: bool) -> ToolResult | None:
-        return await self.conversation.scoped_intent(ToolRef(self.record.run_ref.run_id, call_id), name, args, effect,
-                                                     agent_run=self.record.run_ref, parent_tool_ref=self.parent)
-
-    async def result(self, call_id: str, text: str, image_data: ImageData | None = None) -> None:
-        await self.conversation.scoped_result(ToolRef(self.record.run_ref.run_id, call_id), text, image_data)
-
-
 def _child_permission(parent_mode: PermissionMode, requested: str | None, definition: AgentDefinition) -> PermissionMode:
     mode = parent_mode
     for selected in (definition.permission_mode, requested):
@@ -249,6 +132,13 @@ def _system_prompt(
     if definition.memory:
         prompt += "\n\n" + agentMemoryPrompt(definition.agent_type, definition.memory, memory_root, user_root)
     return prompt
+
+
+@dataclass(slots=True)
+class _ForkHistory:
+    """分叉入口为这次派发新建的转录，可以交给子会话直接持有。"""
+
+    messages: list[ChatMessage]
 
 
 @dataclass(frozen=True)
@@ -284,7 +174,7 @@ def prepareAgentRun(
     parent: Session, parent_ctx: ToolContext, registry: ToolRegistry, permissions: PermissionRuntime,
     options: StreamChatOptions, task: AgentRequest, definition: AgentDefinition, *, env: Mapping[str, str],
     project_instructions: str = "", signal: threading.Event | None = None,
-    initial_messages: list[ChatMessage] | None = None, is_async: bool = False,
+    initial_messages: list[ChatMessage] | _ForkHistory | None = None, is_async: bool = False,
     cwd: Path | None = None, user_root: Path | None = None, exact_tools: ToolSnapshot | None = None,
 ) -> PreparedAgentRun:
     """准备隔离的子代理。后台执行由独立的取消信号控制。"""
@@ -313,6 +203,8 @@ def prepareAgentRun(
                                     user_root=user_root if user_root is not None else Path.home() / ".ruocun")
     except ValueError as error:
         raise AgentFailure(str(error)) from error
+    if owned := isinstance(initial_messages, _ForkHistory):
+        initial_messages = initial_messages.messages
     if initial_messages is not None:
         if not initial_messages or initial_messages[0].get("role") != "system" or not isinstance(initial_messages[0].get("content"), str):
             raise AgentFailure("代理转录缺少原系统提示，拒绝继续。")
@@ -329,7 +221,7 @@ def prepareAgentRun(
             if skill is not None and "body" in skill:
                 child.messages.append({"role": "system", "content": f"[预加载技能: {skill.get('name', skill_name)}]\n{skill['body']}"})
     else:
-        child.messages = copy.deepcopy(initial_messages)
+        child.messages = initial_messages if owned else copy.deepcopy(initial_messages)
     permit = permissions.forAgent(workspace, child, mode)
     child_ctx = replace(parent_ctx,
                         sessionSandboxEnabled=parent_ctx.currentSandboxEnabled,
@@ -343,16 +235,9 @@ def prepareAgentRun(
                         launchAgent=None, agentRunsInBackground=None, taskManager=None,
                         sendToTask=None, resumeAgent=None, messageParent=None,
                         archiveRead=None,
-                        setMode=None if mode == "plan" else permit.setMode, planExitMode=permit.planExitMode, askChoice=None,
-                        requestTaskWait=None, rollbackTaskWait=None, onShellOutput=None,
-                        approveExternalRead=permit.approveExternalRead, approveExternalWrite=permit.approveExternalWrite,
-                        onFileWritten=permit.recordFileWrite,
-                        getShellPlan=permit.getShellPlan,
-                        getLinuxShellPlan=permit.getLinuxShellPlan,
-                        protectedSettings=permit.protectedSettings,
-                        authorizeSandboxShell=permit.authorizeSandboxShell, shellTask=permit.shellTask,
-                        hostRetry=permit.hostRetry,
+                        askChoice=None, requestTaskWait=None, rollbackTaskWait=None, onShellOutput=None,
                         searchTools=lambda query: child_registry.searchTools(query, parent_ctx.lang, permit.deniedTools()))
+    bind_tool_permissions(child_ctx, permit, plan_only=mode == "plan")
     child_options: StreamChatOptions = {**options, "model": model, "background": True}
     child_options.pop("onUsage", None)
     child_options.pop("onFinishReason", None)
@@ -383,14 +268,12 @@ async def runPreparedAgent(
     """以同一套子代理回合引擎驱动同步和受管后台执行。"""
     response_refs: list[list[str]] = []
 
+    def observe(refs: list[list[str]]) -> None:
+        response_refs.extend(ref for ref in refs if ref not in response_refs)
+
     def request_model(opts: StreamChatOptions, context: ResilientContext) -> ResilientResult:
         workspace = prepared.ctx.cwd or prepared.ctx.workspaceRoot
         response_refs.clear()
-
-        def observe(refs: list[list[str]]) -> None:
-            for ref in refs:
-                if ref not in response_refs:
-                    response_refs.append(ref)
 
         def child_view(messages: list[ChatMessage]) -> list[ChatMessage]:
             history_view = prepared.ctx.projectHistoryView
@@ -407,9 +290,7 @@ async def runPreparedAgent(
         return wrapRequest(streamChatResilient)(opts, env=dict(prepared.env), context=context)
 
     def protect_response(message: ChatMessage) -> None:
-        prepared.ctx.historySourceRefs = tuple(ref for ref, _ in response_refs if ref.startswith("hr-"))
-        if response_refs:
-            message["ruocun_history_refs"] = list(response_refs)
+        attachHistoryRefs(prepared.ctx, message, response_refs)
 
     permit = prepared.permission
 
@@ -425,13 +306,7 @@ async def runPreparedAgent(
                               taskId=ref.task_id if ref else None, runId=ref.run_id if ref else None), spanScope("turn"):
             return await run_turn(
                 prepared.session, prepared.options, prepared.registry, prepared.ctx,
-                authorization=ToolAuthorization(
-                    authorize_batch=lambda calls: permit.authorizeBatch(
-                        calls, executionCwd=Path(prepared.ctx.cwd or prepared.ctx.executionRoot),
-                        workspaceRoot=Path(prepared.ctx.executionRoot)),
-                    call_scope=permit.callScope,
-                    permission_mode=permit.getMode,
-                ),
+                authorization=ToolAuthorization.for_run(prepared.ctx, permit),
                 request=request_model, journal=journal, tool_batch_scope=tool_batch_scope,
                 api_tools=prepared.apiTools, on_boundary=on_boundary,
                 events=TurnEvents(prepare_assistant=protect_response, prepare_tool=protect_response),
@@ -445,59 +320,8 @@ async def runPreparedAgent(
         agentApprovalSignal.reset(owner)
 
 
-async def prepareAgentDispatch(
-    parent: Session, parent_ctx: ToolContext, registry: ToolRegistry, permissions: PermissionRuntime,
-    options: StreamChatOptions, task: AgentRequest, *, definitions: Mapping[str, AgentDefinition],
-    env: Mapping[str, str], project_instructions: str, user_root: Path | None, is_async: bool = False,
-) -> tuple[PreparedAgentRun, Worktree | None]:
-    definition = definitions.get(task.agent_type)
-    if definition is None:
-        raise AgentFailure(f"未知子代理类型「{task.agent_type}」。可用：{', '.join(definitions)}。")
-    if parent_ctx.signal.is_set():
-        raise AgentFailure("父会话已取消，未派发子代理。")
-    exact_tools = None
-    messages = None
-    if task.fork:
-        exact_tools = parent_ctx.forkToolSnapshot
-        if exact_tools is None or task.isolation is not None or task.model is not None or task.mode is not None:
-            raise AgentFailure("缺少父请求的精确工具现场，或 fork 参数冲突，未派发。")
-        definition = FORK_AGENT
-        messages = forkRequestMessages(parent.messages, task.task)
-    if definition.background and not is_async:
-        raise AgentFailure("当前环境不支持后台子代理。")
-    isolation = task.isolation or definition.isolation
-    tree = None
-    if isolation is not None:
-        try:
-            tree = await openAgentWorktree(parent_ctx, isolation)
-        except GitBoundaryError as error:
-            raise AgentFailure(f"隔离工作树未创建，子代理未派发。{error}") from error
-    try:
-        if parent_ctx.signal.is_set():
-            raise AgentFailure("父会话已取消，未派发子代理。")
-        prepared = prepareAgentRun(
-            parent, parent_ctx, registry, permissions, options, task, definition, env=env,
-            project_instructions=project_instructions, user_root=user_root, is_async=is_async,
-            signal=threading.Event() if is_async else None, cwd=Path(tree.root) if tree is not None else None,
-            initial_messages=messages, exact_tools=exact_tools,
-        )
-        if task.fork:
-            paired = {item.get("tool_call_id") for item in parent.messages if item.get("role") == "tool"}
-            indices = tuple(index for index, item in enumerate(parent.messages)
-                            if item.get("role") != "assistant"
-                            or all(call.get("id") in paired for call in item.get("tool_calls") or ()))
-            if [parent.messages[index] for index in indices] != prepared.session.messages[:-1]:
-                raise AgentFailure("Fork可见前缀与父请求来源不一致，未派发。")
-            prepared = replace(prepared, archive_source_scope="main", archive_source_indices=indices)
-        await openPreparedAgentMcp(prepared)
-        if parent_ctx.signal.is_set():
-            await closePreparedAgentMcp(prepared)
-            raise AgentFailure("父会话已取消，未派发子代理。")
-    except AgentFailure as error:
-        if tree is not None:
-            raise AgentFailure(await finishAgentWorktree(tree, str(error))) from error
-        raise
-    return prepared, tree
+class _Runner(Protocol):
+    async def __call__(self, task: AgentRequest, *, background: TaskManager | None = None) -> str: ...
 
 
 def _background_prepared(prepared: PreparedAgentRun) -> PreparedAgentRun:
@@ -520,17 +344,75 @@ def createAgentRunner(
     conversation: Conversation, options: StreamChatOptions, *, env: Mapping[str, str],
     project_instructions: str = "", request: Request | None = None, handoff: Handoff | None = None,
     definitions: Mapping[str, AgentDefinition] | None = None, user_root: Path | None = None,
-) -> Callable[[AgentRequest], Awaitable[str]]:
+) -> _Runner:
     """将 Agent 工具绑定到父会话的实际配置，子代理回合使用独立的执行日志。"""
     parent_ctx.maxParallelAgents = _positive_integer(resolve_env("MAX_PARALLEL_AGENTS", env), 10)
     available = definitions if definitions is not None else bundledAgentDefinitions(env)
 
-    async def run(task: AgentRequest) -> str:
+    async def run(task: AgentRequest, *, background: TaskManager | None = None) -> str:
         parent_signal = parent_ctx.signal
-        prepared, tree = await prepareAgentDispatch(
-            parent, parent_ctx, registry, permissions, options, task, definitions=available, env=env,
-            project_instructions=project_instructions, user_root=user_root,
-        )
+        is_async = background is not None
+        tree: Worktree | None = None
+
+        async def prepare() -> PreparedAgentRun:
+            nonlocal tree
+            definition = available.get(task.agent_type)
+            if definition is None:
+                raise AgentFailure(f"未知子代理类型「{task.agent_type}」。可用：{', '.join(available)}。")
+            if parent_ctx.signal.is_set():
+                raise AgentFailure("父会话已取消，未派发子代理。")
+            exact_tools = None
+            messages = None
+            if task.fork:
+                exact_tools = parent_ctx.forkToolSnapshot
+                if exact_tools is None or task.isolation is not None or task.model is not None or task.mode is not None:
+                    raise AgentFailure("缺少父请求的精确工具现场，或 fork 参数冲突，未派发。")
+                definition = FORK_AGENT
+                messages = _ForkHistory(forkRequestMessages(parent.messages, task.task))
+            if definition.background and not is_async:
+                raise AgentFailure("当前环境不支持后台子代理。")
+            isolation = task.isolation or definition.isolation
+            if isolation is not None:
+                try:
+                    tree = await openAgentWorktree(parent_ctx, isolation)
+                except GitBoundaryError as error:
+                    raise AgentFailure(f"隔离工作树未创建，子代理未派发。{error}") from error
+            if parent_ctx.signal.is_set():
+                raise AgentFailure("父会话已取消，未派发子代理。")
+            prepared = prepareAgentRun(
+                parent, parent_ctx, registry, permissions, options, task, definition, env=env,
+                project_instructions=project_instructions, user_root=user_root, is_async=is_async,
+                signal=threading.Event() if is_async else None, cwd=Path(tree.root) if tree is not None else None,
+                initial_messages=messages, exact_tools=exact_tools,
+            )
+            if task.fork:
+                indices = forkSourceIndices(parent.messages)
+                if [parent.messages[index] for index in indices] != prepared.session.messages[:-1]:
+                    raise AgentFailure("Fork可见前缀与父请求来源不一致，未派发。")
+                prepared = replace(prepared, archive_source_scope="main", archive_source_indices=indices)
+            await openPreparedAgentMcp(prepared)
+            if parent_ctx.signal.is_set():
+                await closePreparedAgentMcp(prepared)
+                raise AgentFailure("父会话已取消，未派发子代理。")
+            return prepared
+
+        try:
+            prepared = await prepare()
+            if background is not None:
+                launched = await background.launch(
+                    prepared, description=task.task[:50], parent=conversation.current_agent_parent(),
+                    parent_signal=parent_signal, kind="fork" if task.fork else "agent",
+                )
+        except AgentFailure as error:
+            if tree is not None:
+                raise AgentFailure(await finishAgentWorktree(tree, str(error))) from error
+            raise
+        if background is not None:
+            text = (f"已后台启动子代理(类型 {prepared.definition.agent_type})({launched.id});完成后会自动通知你结果。"
+                    "先做其他独立工作，无独立工作时单独调用 TaskWait 等待此 id。")
+            if tree is not None:
+                text += f"\n[同机 Git 工作树：{tree.root}，分支 {tree.branch}。]"
+            return text
         try:
             return await run_owned(task, parent_signal, prepared, tree)
         finally:
@@ -557,9 +439,10 @@ def createAgentRunner(
             "turnLimit": prepared.max_turns,
         })
         if prepared.exact_tools is not None:
-            record.snapshot["forkToolDigest"] = agentRecoveryMaterial(prepared)["toolRosterDigest"]
-        journal = _AgentJournal(conversation, record, parent_ref, prepared)
+            record.snapshot["forkToolDigest"] = agentRecoveryMaterial(prepared, [])["toolRosterDigest"]
+        journal = AgentJournal(conversation, record, parent_ref, prepared, request)
         await journal._save_messages(child.messages, archive_import=inherited, usage=dict(child.usage))
+        del inherited  # 分叉归档已确认，执行回合无需继续持有导入记录。
         foreground = manager.track_foreground(journal.record, child_ctx.signal, eligible=eligible) if manager is not None else None
         journal.foreground = foreground
         transferred: BgTask | None = None
@@ -572,34 +455,26 @@ def createAgentRunner(
                     except GitBoundaryError as error:
                         conversation.blocked = True
                         raise UnknownToolOutcome("原 remote 隔离工作树身份无法核实，已停止并保留现场。") from error
-                await journal.handoff_boundary()
+                if foreground.record.snapshot.get("task_inbox"):
+                    await journal._save_messages(child.messages, deliver=True)
                 if foreground.claim_handoff():
                     return
-            await journal.model_boundary()
+            if foreground is not None or journal.recoverable:
+                await journal.boundary()
 
-        hooks = prepared.lifecycle_hooks
         try:
             try:
-                if hooks is not None:
-                    async with conversation.agent_tool_batches:
-                        await startAgentHooks(hooks, child, run_ref, definition.agent_type, child_ctx.workspaceRoot,
-                                              child_ctx.signal, journal)
-                outcome = await runPreparedAgent(prepared, journal=journal, request=request,
-                                                 tool_batch_scope=conversation.agent_tool_batches, on_boundary=boundary)
+                outcome = await journal.turn(boundary)
+                if outcome.status == "cancelled" and foreground is not None and foreground.claimed and manager is not None:
+                    transferred = await manager.launch_handoff(foreground, journal.record, _background_prepared(prepared),
+                                                                parent_ref, parent_signal, request, worktree=tree)
+                    if transferred is not None:
+                        return (f"已转后台({transferred.id});完成后会自动通知你结果。"
+                                "先做其他独立工作,无独立工作时单独调用 TaskWait 等待此 id。")
+                if outcome.status != "outcome_unknown":
+                    await journal.stop_hooks()
             except HookOutcomeUnknown as error:
                 outcome = TurnResult("outcome_unknown", str(error))
-            if outcome.status == "cancelled" and foreground is not None and foreground.claimed and manager is not None:
-                transferred = await manager.launch_handoff(foreground, journal.record, _background_prepared(prepared),
-                                                            parent_ref, parent_signal, request, worktree=tree)
-                if transferred is not None:
-                    return (f"已转后台({transferred.id});完成后会自动通知你结果。"
-                            "先做其他独立工作,无独立工作时单独调用 TaskWait 等待此 id。")
-            if hooks is not None and outcome.status != "outcome_unknown" and not conversation.blocked:
-                try:
-                    async with conversation.agent_tool_batches:
-                        await stopAgentHooks(hooks, run_ref, definition.agent_type, child_ctx.workspaceRoot, journal)
-                except HookOutcomeUnknown as error:
-                    outcome = TurnResult("outcome_unknown", str(error))
             if outcome.status == "outcome_unknown":
                 conversation.blocked = True
                 try:
@@ -614,15 +489,12 @@ def createAgentRunner(
                 await journal.finish(child, status, outcome.error)
                 location = f"\n[隔离目录保留：{tree.root}。]" if tree is not None else ""
                 raise AgentFailure((outcome.error or "子代理未完成。") + location)
-            activity = await agentOutputMessages(conversation, journal.record)
-            final_text = finalAgentText(activity) or "(子代理无最终输出)"
+            # 终态保存还要刷新活动记录，先释放本次读取的原文。
+            final_text = finalAgentText(await agentOutputMessages(conversation, journal.record)) or "(子代理无最终输出)"
             await journal.finish(child, "completed", final_text)
             # 先保存当前登记，再释放服务进程的工作目录句柄，最后清理 Git 工作树。
             await closePreparedAgentMcp(prepared)
-            if handoff is not None and prepared.parent_mode == "auto" and not child_ctx.signal.is_set():
-                warning = await handoff(conversation.redacted_messages(child.messages), definition.agent_type)
-                if warning:
-                    final_text = warning + "\n\n" + final_text
+            final_text = await journal.review(handoff, final_text)
             if tree is None:
                 return final_text
             if (task.isolation or definition.isolation) == "remote":

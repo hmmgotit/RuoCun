@@ -422,3 +422,38 @@ async def scenario():
         await worker.close()
 asyncio.run(scenario())
 ''')
+
+
+def test_failed_recovery_read_releases_the_claim_without_replaying(tmp_path):
+    _run(tmp_path, r'''
+from unittest.mock import patch
+from ruocun.session.conversation import Conversation
+from ruocun.session.durable_store import DurableStore
+from ruocun.session.session import Session
+
+async def scenario():
+    messages = [{"role": "user", "content": "preserve"}]
+    worker = opened()
+    try:
+        await worker.enqueue_checkpoint(0, checkpoint(messages), ()).wait()
+    finally:
+        await worker.close()
+
+    with patch.object(DurableStore, "load_recovery_view", side_effect=StoreError("interrupted read")):
+        try:
+            await Conversation.open(root/"one", "one", root, runtime, Session("sys", "synthetic", env={}), "", resume=True)
+        except StoreError as exc:
+            assert str(exc) == "interrupted read"
+        else:
+            raise AssertionError("recovery read failed but open reported success")
+
+    worker = opened()
+    try:
+        view = await worker.load_recovery_view()
+        assert view.owner.owner_epoch == 3
+        assert view.checkpoint.messages == tuple(messages) and view.checkpoint.revision == 1
+    finally:
+        await worker.close()
+
+asyncio.run(scenario())
+''')

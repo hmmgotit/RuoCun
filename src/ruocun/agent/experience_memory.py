@@ -27,8 +27,13 @@ semantic稳定事实与episodic普通进度可沿用原式；不要为临时进�
 """
 
 _REQUIRED = {"condition", "action", "evidence"}
-_OPTIONAL = {"avoid", "outcome"}
-_LIMITS = {"condition": 2048, "action": 4096, "evidence": 4096, "avoid": 2048, "outcome": 2048}
+_SECTIONS = {
+    "condition": (2048, "适用条件"),
+    "action": (4096, "做法／防错步骤"),
+    "evidence": (4096, "证据（模型提炼，待核对）"),
+    "avoid": (2048, "不适用条件"),
+    "outcome": (2048, "本轮观察结果"),
+}
 
 
 def formatExperience(summary: str, value: Any) -> str | None:
@@ -36,23 +41,14 @@ def formatExperience(summary: str, value: Any) -> str | None:
 
     普通文本可由现有记忆存储读取，作用域和来源约定随之沿用。
     """
-    if not isinstance(value, dict) or not _REQUIRED.issubset(value) or set(value) - (_REQUIRED | _OPTIONAL):
+    if not isinstance(value, dict) or not _REQUIRED.issubset(value) or not value.keys() <= _SECTIONS.keys():
         return None
     fields: dict[str, str] = {}
     for key, raw in value.items():
-        if not isinstance(raw, str) or not raw.strip() or len(raw) > _LIMITS[key]:
-            return None
-        text = raw.strip()
-        if findSecrets(text):
+        if not isinstance(raw, str) or not (text := raw.strip()) or len(raw) > _SECTIONS[key][0] or findSecrets(text):
             return None
         fields[key] = text
     if not summary.strip() or len(summary) > 4096 or findSecrets(summary):
         return None
-    sections = [summary.strip(), "适用条件：\n" + fields["condition"],
-                "做法／防错步骤：\n" + fields["action"],
-                "证据（模型提炼，待核对）：\n" + fields["evidence"]]
-    if "avoid" in fields:
-        sections.append("不适用条件：\n" + fields["avoid"])
-    if "outcome" in fields:
-        sections.append("本轮观察结果：\n" + fields["outcome"])
-    return "\n\n".join(sections)
+    sections = [f"{label}：\n{fields[key]}" for key, (_, label) in _SECTIONS.items() if key in fields]
+    return "\n\n".join([summary.strip(), *sections])

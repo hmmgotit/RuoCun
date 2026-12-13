@@ -74,8 +74,11 @@ class ReadReceipt:
         root, actual = Path(workspace).resolve(), Path(absolute)
         if not local_file(root, actual):
             return None
-        names = dict.fromkeys(m[1] for line in shown if (m := _SYMBOL.match(line)))
-        return cls(str(root), actual.relative_to(root).as_posix(), contentHash(raw), tuple(names)[:24])
+        names: dict[str, None] = {}
+        for match in map(_SYMBOL.match, shown):
+            if match and len(names) < 24:
+                names[match[1]] = None
+        return cls(str(root), actual.relative_to(root).as_posix(), contentHash(raw), tuple(names))
 
 
 _CONFIGS = ("pytest.ini", ".pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini", "pytest.toml", ".pytest.toml")
@@ -166,30 +169,24 @@ def _imported_files(
             raise ValueError("dynamic test dependencies")
         if isinstance(node, ast.Attribute) and node.attr == "path" and isinstance(node.value, ast.Name) and node.value.id == "sys":
             raise ValueError("custom Python import path")
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            names = [item.name.split(".")[0] for item in node.names]
-            if isinstance(node, ast.ImportFrom):
-                names.append((node.module or "").split(".")[0])
-            if any(name in {"*", "importlib", "runpy", "__import__"} for name in names):
-                raise ValueError("indirect test imports")
-        search = roots
-        if isinstance(node, ast.Import):
-            modules = [item.name for item in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            prefix = node.module or ""
-            modules = [prefix] if prefix else []
-            modules.extend((prefix + "." if prefix else "") + item.name for item in node.names)
-            if node.level:
-                folder = path.parent
-                for _ in range(node.level - 1):
-                    folder = folder.parent
-                if folder != workspace and workspace not in folder.parents:
-                    raise ValueError("relative import outside the workspace")
-                search = {folder}
-        else:
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
             continue
+        modules = [item.name for item in node.names]
+        prefix = node.module if isinstance(node, ast.ImportFrom) else None
+        if prefix:
+            modules.insert(0, prefix)
+        if any(name.partition(".")[0] in {"*", "importlib", "runpy", "__import__"} for name in modules):
+            raise ValueError("indirect test imports")
+        search = roots
+        if isinstance(node, ast.ImportFrom) and node.level:
+            folder = path.parent
+            for _ in range(node.level - 1):
+                folder = folder.parent
+            if folder != workspace and workspace not in folder.parents:
+                raise ValueError("relative import outside the workspace")
+            search = {folder}
         for root in search:
-            for module in modules:
+            for index, module in enumerate(modules):
                 current = root
                 for part in module.split("."):
                     current = current / part
@@ -201,6 +198,9 @@ def _imported_files(
                         probed.add(candidate)
                         if candidate.is_file():
                             found.add(candidate)
+                # from 包 import 名称时，包的各级文件已检查，子模块共用包路径。
+                if prefix and index == 0:
+                    root = current
     return found
 
 

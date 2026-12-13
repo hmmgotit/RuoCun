@@ -103,7 +103,7 @@ async def inspectRecovery(*, request: Callable[[StreamChatOptions, ResilientCont
         if not tools or not isinstance(raw_calls, list) or len(raw_calls) > _MAX_CALLS:
             break
         try:
-            saved, calls = _safe_calls(raw_calls)
+            saved, calls, _ = _safe_calls(raw_calls)
         except (ValueError, RecursionError):
             return "只读核验收到无效工具请求。"
         messages.append({**response.message, "role": "assistant", "tool_calls": saved})

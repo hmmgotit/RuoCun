@@ -13,8 +13,8 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..tools.glob import globToRegExp
-from .skills import loadSkills, skillCatalogLines
+from ..tools.glob import globToRegExp, walkFiles
+from .skills import loadSkills, skillCatalogLines, skillFileKey
 from .types import Skill
 
 
@@ -27,16 +27,45 @@ class DiscoveryCandidate:
 
 
 def _fileKeys(skills: Iterable[Skill]) -> set[Path]:
-    keys: set[Path] = set()
+    return {Path(skillFileKey(file, tolerateLoop=True)) for skill in skills if (file := skill.get("file"))}
+
+
+_Pool = dict[str, tuple[Skill, list[re.Pattern[str]]]]
+
+
+def _initialSkills(skills: list[Skill], cwd: Path | None = None) -> tuple[list[Skill], _Pool]:
+    """只编译一次路径条件，启动扫描未命中的原始技能和模式一起留给后续发现。"""
+    pending = {s["name"]: (s, [globToRegExp(p) for p in s["paths"]]) for s in skills if s.get("paths")}
+    if not pending:
+        return skills, pending
+    if cwd is not None:
+        for scanned, (_, relative) in enumerate(walkFiles(str(cwd))):
+            if scanned == 4000:
+                break
+            for name in tuple(pending):
+                for pattern in pending[name][1]:
+                    if pattern.search(relative):
+                        del pending[name]
+                        break
+            if not pending:
+                break
+    active = []
     for skill in skills:
-        if file := skill.get("file"):
-            path = Path(file)
-            try:
-                path = path.resolve(strict=True)
-            except (OSError, RuntimeError):
-                pass
-            keys.add(path)
-    return keys
+        if skill.get("paths"):
+            if skill["name"] in pending:
+                continue
+            skill = skill.copy()
+            del skill["paths"]
+        active.append(skill)
+    return active, pending
+
+
+async def startupSkills(skills: list[Skill], cwd: Path, discovery: SkillDiscovery | None) -> list[Skill]:
+    active, pending = await asyncio.to_thread(_initialSkills, skills, cwd)
+    # 扫描期间取消或关闭磁盘技能通道，不能把后台结果重新装入发现器。
+    if discovery is not None and discovery.disk_enabled:
+        discovery._pending = pending
+    return active
 
 
 class SkillDiscovery:
@@ -46,7 +75,7 @@ class SkillDiscovery:
         self.cwd = cwd.resolve()
         self.disk_enabled = disk_enabled
         self._checked_dirs: set[Path] = set()
-        self._pending: dict[str, tuple[Skill, list[re.Pattern[str]]]] = {}
+        self._pending: _Pool = {}
 
     def disable_disk(self) -> None:
         self.disk_enabled = False
@@ -56,12 +85,7 @@ class SkillDiscovery:
         self._pending.clear()
         if not self.disk_enabled:
             return list(skills)
-        active = []
-        for skill in skills:
-            if patterns := skill.get("paths"):
-                self._pending[skill["name"]] = (skill, [globToRegExp(pattern) for pattern in patterns])
-            else:
-                active.append(skill)
+        active, self._pending = _initialSkills(list(skills))
         return active
 
     def _scan(self, paths: tuple[str, ...], checked: set[Path]) -> tuple[tuple[Path, ...], tuple[Path, ...], list[str]]:
@@ -111,19 +135,13 @@ class SkillDiscovery:
             try:
                 known_files = await asyncio.to_thread(_fileKeys, (*snapshot, *(item[0] for _, item in pending)))
                 # 扫描顺序从深到浅。合并时后加载的目录覆盖前面的同名项。
-                for skill in await loadSkills(*directories, allowed_roots=roots):
-                    name = skill["name"]
-                    if name in blocked or name.lower() in names or Path(skill["file"]) in known_files:
-                        continue
-                    discovered.append(skill)
+                loaded = await loadSkills(*directories, allowed_roots=roots)
+                discovered = [skill for skill in loaded if (name := skill["name"]) not in blocked
+                              and name.lower() not in names and Path(skill["file"]) not in known_files]
             except (OSError, RuntimeError):
-                discovered.clear()  # 一批目录读取失败后，路径条件匹配仍可独立完成。
-        activated: list[Skill] = []
-        for name, (skill, patterns) in pending:
-            if name in blocked:
-                continue
-            if any(pattern.search(path) for path in relative_paths for pattern in patterns):
-                activated.append(skill)
+                pass  # 一批目录读取失败后，路径条件匹配仍可独立完成。
+        activated = [skill for name, (skill, patterns) in pending if name not in blocked
+                     and any(pattern.search(path) for path in relative_paths for pattern in patterns)]
         messages = []
         for items, header in (
             (discovered, "动态发现 skill(本次会话已加载,匹配任务时先用 skill 工具加载其正文)"),

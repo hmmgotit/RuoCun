@@ -14,6 +14,7 @@ from threading import Event
 from typing import Any
 
 from ..config.compat import resolve_env
+from ..json_codec import sortedJson, textJson
 from ..memory.memory_audit import ReflectAudit
 from ..session.contract import RunRef, ToolRef
 from ..session.conversation import Conversation
@@ -62,6 +63,11 @@ class ReflectionRuntime:
     def _state(self) -> dict[str, Any]:
         return copy.deepcopy(self.conversation.reflection_state or {"cadence": initCadence()})
 
+    async def _discard(self, state: dict[str, Any]) -> None:
+        state.pop("result", None)
+        state.update(phase="skipped", reason="cancelled_controlled_learning")
+        await self.conversation.set_reflection_state(self.session, state)
+
     async def drain(self, *, apply_writes: bool = True) -> None:
         """只在消息已经配对的模型或回合边界处理已完成的反思，退出时也沿用这个边界。"""
         if not self.enabled or self.stopped or self.conversation.blocked:
@@ -80,10 +86,7 @@ class ReflectionRuntime:
                     self.notice("本次受控自动积累已暂停，不自动重试；可以继续正常任务。")
                 return
             if self.controlled and self.analysis_cancelled():
-                state.pop("result", None)
-                state.update(phase="skipped", reason="cancelled_controlled_learning")
-                await self.conversation.set_reflection_state(self.session, state)
-                return
+                return await self._discard(state)
             state.update(phase="ready", result=result)
             await self.conversation.set_reflection_state(self.session, state)
         if state.get("phase") not in {"ready", "applying"} or not apply_writes:
@@ -91,13 +94,10 @@ class ReflectionRuntime:
         identity = state["id"]
         result = state["result"]
         ref = ToolRef("reflect", identity)
-        args = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        args = sortedJson(result)
         async with self.conversation.agent_tool_batches:
             if self.controlled and self.analysis_cancelled():
-                state.pop("result", None)
-                state.update(phase="skipped", reason="cancelled_controlled_learning")
-                await self.conversation.set_reflection_state(self.session, state)
-                return
+                return await self._discard(state)
             try:
                 cached = await self.conversation.scoped_intent(
                     ref, "ReflectMemory", args, True, agent_run=RunRef("reflect", identity),
@@ -105,7 +105,7 @@ class ReflectionRuntime:
                 if cached is None:
                     # 修改任何记忆文件前，先取得执行意图的持久化确认。
                     applied = await self.apply(result)
-                    await self.conversation.scoped_result(ref, json.dumps(applied, ensure_ascii=False))
+                    await self.conversation.scoped_result(ref, textJson(applied))
                 else:
                     applied = json.loads(cached) if isinstance(cached, str) else cached
                 quiet = (self.controlled or bool(result.get("onTrack", True))) and not (applied.get("added") or applied.get("merged"))
@@ -133,14 +133,13 @@ class ReflectionRuntime:
         if not self.enabled or self.stopped or self.conversation.blocked:
             return
         await self.drain()
-        if self.task is not None or self._state().get("id") == identity:
+        if self.task is not None or (state := self._state()).get("id") == identity:
             return
-        state = self._state()
         if self.controlled:
-            messages = copy.deepcopy(self.session.messages)
             reason = ("analysis_failed" if self.controlled_budget.get("halted") else
-                      "analysis_limit" if self.controlled_budget.get("analyses", 0) >= 6 else
-                      "no_learning_evidence" if not (hasLearningEvidence(messages) if eligible is None else eligible) else None)
+                      "analysis_limit" if self.controlled_budget.get("analyses", 0) >= 6 else None)
+            if reason is None and not (hasLearningEvidence(self.session.messages) if eligible is None else eligible):
+                reason = "no_learning_evidence"
             if reason is not None:
                 state.update(id=identity, phase="skipped", controlled=True, reason=reason)
                 await self.conversation.set_reflection_state(self.session, state)
@@ -148,36 +147,36 @@ class ReflectionRuntime:
                     self.notice("本次启动已达到6次自动学习分析上限；已有记忆仍可读取，手动记忆工具仍可使用。")
                     self.limit_noticed = True
                 return
+            # 仅实际分析需要独立快照，必须先于下一个异步边界取得。
+            messages = copy.deepcopy(self.session.messages)
             state.update(id=identity, phase="analyzing", controlled=True)
             await self.conversation.set_reflection_state(self.session, state)
             self.controlled_budget["analyses"] = self.controlled_budget.get("analyses", 0) + 1
             self.analysis_cancelled = cancelled if cancelled is not None else lambda: False
-            self.identity = identity
-            self.task = asyncio.create_task((analyze or self.analyze)(messages), name="ruocun-controlled-learning")
-            track_model_task(self.task)
-            # 普通 /exit 会触发退出取消，先在当前配对边界收尾，
-            # 让已完成的经验有机会保存。
-            await asyncio.wait({self.task})
-            await self.drain()
-            return
-        cadence: CadenceState = state.get("cadence", initCadence())
-        tick = tickCadence(cadence, self.maximum)
-        run = provider == "deepseek" or compaction_imminent or tick["run"]
-        state = {"id": identity, "cadence": {**tick["next"], "counter": 0} if run else tick["next"],
-                 "phase": "analyzing" if run else "skipped"}
-        await self.conversation.set_reflection_state(self.session, state)
-        if not run:
-            self.audit({"ran": False, "onTrack": True, "advisoryInjected": False,
-                        "memAdded": 0, "memMerged": 0, "interval": state["cadence"]["interval"]})
-            return
-        # 分析快照须沿用当时的工具集合和已发送前缀。
-        length = self.session.lastSentLength
-        fork = resolve_env("DISTILL_FORK", self.env) != "0"
-        messages = copy.deepcopy(self.session.messages[:length] if fork and length > 0 else self.session.messages)
+            analyze = analyze or self.analyze
+            name = "ruocun-controlled-learning"
+        else:
+            cadence: CadenceState = state.get("cadence", initCadence())
+            tick = tickCadence(cadence, self.maximum)
+            run = provider == "deepseek" or compaction_imminent or tick["run"]
+            state = {"id": identity, "cadence": {**tick["next"], "counter": 0} if run else tick["next"],
+                     "phase": "analyzing" if run else "skipped"}
+            await self.conversation.set_reflection_state(self.session, state)
+            if not run:
+                self.audit({"ran": False, "onTrack": True, "advisoryInjected": False,
+                            "memAdded": 0, "memMerged": 0, "interval": state["cadence"]["interval"]})
+                return
+            # 分析快照须沿用当时的工具集合和已发送前缀。
+            length = self.session.lastSentLength
+            fork = resolve_env("DISTILL_FORK", self.env) != "0"
+            messages = copy.deepcopy(self.session.messages[:length] if fork and length > 0 else self.session.messages)
+            analyze = self.analyze
+            name = "ruocun-reflection"
         self.identity = identity
-        self.task = asyncio.create_task(self.analyze(messages), name="ruocun-reflection")
+        self.task = asyncio.create_task(analyze(messages), name=name)
         track_model_task(self.task)
-        if provider != "deepseek" and (compaction_imminent or resolve_env("REFLECT_SYNC", self.env) == "1"):
+        # 普通 /exit 会触发退出取消，受控学习先在当前配对边界收尾，让已完成的经验有机会保存。
+        if self.controlled or provider != "deepseek" and (compaction_imminent or resolve_env("REFLECT_SYNC", self.env) == "1"):
             await asyncio.wait({self.task})
             await self.drain()
 

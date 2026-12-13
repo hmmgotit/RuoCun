@@ -30,7 +30,8 @@ def directoryLease(args: dict[str, Any], ctx: ToolContext, *, background: bool) 
         raise ToolRejected("额外目录授权的范围或目标无效。")
     if scope == "background" and not background:
         raise ToolRejected("独立后台目录授权只适用于明确启动的后台命令。")
-    if roots and scope != "background" and ctx.shellTask is not None:
+    needs_task = (roots and scope != "background") or "stdoutFile" in args
+    if needs_task and ctx.shellTask is not None:
         try:
             return ctx.shellTask().acquire(ctx.signal)
         except ValueError as error:
@@ -40,10 +41,14 @@ def directoryLease(args: dict[str, Any], ctx: ToolContext, *, background: bool) 
     return None
 
 
-async def prepareShellExecutionPlan(plan: ShellExecutionPlan, ctx: ToolContext, requested: Any = None,
-                                    *, scope: str = "once", privateLoopback: bool = False,
-                                    toolName: str = "Bash", description: str = "") -> ShellExecutionPlan:
-    """按会话选择实际执行位置，并仅附加本次明确批准的资源。"""
+async def prepareShellExecutionPlan(
+    plan: ShellExecutionPlan, ctx: ToolContext, *, options: dict[str, Any] | None = None, toolName: str = "Bash",
+) -> ShellExecutionPlan:
+    """Bash 与 Monitor 按相同规则绑定审批内容，内部命令不附加目录或网络授权。"""
+    args = options or {}
+    requested = args.get("additionalWriteDirectories")
+    privateLoopback = args.get("privateLoopback", False)
+    description = args["description"] if toolName == "Monitor" else args.get("description", "")
     try:
         if not ctx.sandboxEnabled:
             if requested or privateLoopback:
@@ -52,7 +57,9 @@ async def prepareShellExecutionPlan(plan: ShellExecutionPlan, ctx: ToolContext, 
                 from ..platform.windows.wsl import hostWslPlan
                 return hostWslPlan(plan)
             return replace(plan, sandbox=None)
-        plan = await prepareSandboxPlan(plan, ctx, requested, scope=scope, toolName=toolName, description=description)
+        plan = await prepareSandboxPlan(
+            plan, ctx, requested, scope=args.get("writeScope", "once"), toolName=toolName, description=description,
+        )
         return sandboxExecutionPlan(replace(plan, privateLoopback=privateLoopback), monitor=toolName == "Monitor")
     except SandboxUnavailable as error:
         raise ToolRejected(str(error)) from error

@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Mapping
 from typing import Literal, TypedDict
 
 from ..client.types import ChatMessage, Usage
 from .cost import estimateCostByModel
-from .turn_usage import cache_counts
+from .turn_usage import _counter, cache_counts
 
 Mode = Literal["normal", "plan"]
 
@@ -32,7 +33,7 @@ def _emptyUsage() -> UsageTotals:
 
 
 def _tokens(value: object) -> int:
-    return value if type(value) is int and 0 <= value < 2 ** 63 else 0
+    return _counter(value)[0] or 0
 
 
 class Session:
@@ -44,9 +45,8 @@ class Session:
         self.mode: Mode = "normal"
         self.messages: list[ChatMessage] = [{"role": "system", "content": systemPrompt}]
         self.usage = _emptyUsage()
-        self._modelUsage: dict[str, UsageTotals] = {}
-        self._known_cache_input = 0
-        self._known_cache_hits = 0
+        self._current = _emptyUsage()
+        self._modelUsage: defaultdict[str, UsageTotals] = defaultdict(_emptyUsage)
         self.lastPromptTokens: int | None = None
         self.lastSentLength = 0
         self.budgetCNY: float | None = None
@@ -55,6 +55,13 @@ class Session:
         self._cacheBustWarner: Callable[[CacheBustInfo], None] | None = None
         self._prevFp: dict[str, str] | None = None
         self._curFp: dict[str, str] | None = None
+
+    def apply_context(self, messages: list[ChatMessage], *, reset_prompt: bool = True) -> None:
+        """提交成功后替换内存投影，追加本轮事实时可保留原请求用量。"""
+        self.messages = messages
+        if reset_prompt:
+            self.lastPromptTokens = None
+            self.lastSentLength = 0
 
     def onCacheBust(self, fn: Callable[[CacheBustInfo], None]) -> None:
         self._cacheBustWarner = fn
@@ -65,30 +72,30 @@ class Session:
 
     def addUsage(self, u: Usage, model: str | None = None) -> None:
         """累加本次模型调用的 token 和费用依据。"""
+        self._add_usage(u, model)
+
+    def _add_usage(self, u: Usage, model: str | None) -> tuple[int, int]:
         selected = self.model if model is None else model
         completion = _tokens(u.get("completion_tokens"))
         counts = cache_counts(u)
-        hit, cache_input = counts if counts is not None else (0, 0)
-        prompt = cache_input if counts is not None else _tokens(u.get("prompt_tokens"))
+        hit, cache_input = counts or (0, 0)
+        prompt = cache_input if counts else _tokens(u.get("prompt_tokens"))
         miss = cache_input - hit
-        self._known_cache_input += cache_input
-        self._known_cache_hits += hit
-        bucket = self._modelUsage.setdefault(selected, _emptyUsage())
-        for totals in (self.usage, bucket):
+        for totals in (self.usage, self._current, self._modelUsage[selected]):
             totals["promptTokens"] += prompt
             totals["completionTokens"] += completion
             totals["cacheHitTokens"] += hit
             totals["cacheMissTokens"] += miss
+        return hit, cache_input
 
     def addPrimaryUsage(self, u: Usage, model: str) -> None:
         """登记工具循环的模型调用，并更新该循环的上下文和缓存诊断。"""
-        self.addUsage(u, model)
+        hit, cache_input = self._add_usage(u, model)
         prompt = _tokens(u.get("prompt_tokens"))
         if model == self.model and prompt:
             self.lastPromptTokens = prompt
-        counts = cache_counts(u)
-        if counts is not None and counts[1] >= 4000:
-            ratio = counts[0] / counts[1]
+        if cache_input >= 4000:
+            ratio = hit / cache_input
             if (self._lastCacheRatio is not None and self._lastCacheRatio >= .5
                     and self._lastCacheRatio - ratio >= .5 and self._cacheBustWarner is not None):
                 self._cacheBustWarner({
@@ -100,30 +107,27 @@ class Session:
     def _changedDims(self) -> list[str]:
         if self._prevFp is None or self._curFp is None:
             return []
-        keys = dict.fromkeys([*self._prevFp, *self._curFp])
-        return [key for key in keys if self._prevFp.get(key) != self._curFp.get(key)]
+        return [key for key in self._prevFp | self._curFp if self._prevFp.get(key) != self._curFp.get(key)]
 
     def knownCacheTokens(self) -> tuple[int, int]:
         """旧检查点只有累计数。命中、未命中能对齐全部输入时才采用它的完整分母。"""
-        prior_prompt = self.usage["promptTokens"] - sum(row["promptTokens"] for row in self._modelUsage.values())
-        prior_hits = self.usage["cacheHitTokens"] - self._known_cache_hits
-        prior_misses = self.usage["cacheMissTokens"] - (self._known_cache_input - self._known_cache_hits)
+        hits, misses = self._current["cacheHitTokens"], self._current["cacheMissTokens"]
+        prior_prompt = self.usage["promptTokens"] - self._current["promptTokens"]
+        prior_hits = self.usage["cacheHitTokens"] - hits
+        prior_misses = self.usage["cacheMissTokens"] - misses
         if prior_prompt > 0 and prior_hits >= 0 and prior_misses >= 0 and prior_hits + prior_misses == prior_prompt:
-            return self._known_cache_hits + prior_hits, self._known_cache_input + prior_prompt
-        return self._known_cache_hits, self._known_cache_input
+            return self.usage["cacheHitTokens"], hits + misses + prior_prompt
+        return hits, hits + misses
 
     def cacheHitRatio(self) -> float:
         hits, prompt = self.knownCacheTokens()
         return hits / prompt if prompt else 0
 
     def hasHistoricalUsage(self) -> bool:
-        return (self.usage["promptTokens"] > sum(row["promptTokens"] for row in self._modelUsage.values()) or
-                self.usage["completionTokens"] > sum(row["completionTokens"] for row in self._modelUsage.values()))
+        return any(self.usage[key] > self._current[key] for key in ("promptTokens", "completionTokens"))
 
     def costCNY(self) -> float:
-        if self.process_cost is not None:
-            return self.process_cost()
-        return self.reference_cost()
+        return self.process_cost() if self.process_cost is not None else self.reference_cost()
 
     def reference_cost(self) -> float:
         return estimateCostByModel(self._modelUsage, self._env)

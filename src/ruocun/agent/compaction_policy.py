@@ -5,11 +5,12 @@
 
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from ..json_codec import compactJson
 
 
 @dataclass(frozen=True)
@@ -96,5 +97,5 @@ def estimateRequestTokens(body: Mapping[str, Any]) -> int:
     else:
         used = 4 + _price(messages)
     tools = body.get("tools", [])
-    schema_tokens = _price(json.dumps(tools, ensure_ascii=False, separators=(",", ":"))) if tools else 0
+    schema_tokens = _price(compactJson(tools)) if tools else 0
     return used + schema_tokens + _price(body.get("instructions"))

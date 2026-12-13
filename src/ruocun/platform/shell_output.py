@@ -106,9 +106,12 @@ class ShellOutputDecoder:
     def _feedBytes(self, data: bytes) -> str:
         if not self.auto or self._fixed:
             return self._decode(data)
+        # 没有未完成字节或既定编码时，纯 ASCII 不会触发 BOM 或回退。
+        if self._decoder is None and not self._prefix and data and data.isascii() and b"\0" not in data:
+            self._atStart = data.endswith(b"\n")
+            return data.decode("ascii")
         output: list[str] = []
-        pieces = data.splitlines(keepends=True)
-        for piece in pieces:
+        for piece in data.splitlines(keepends=True):
             output.append(self._decode(piece))
             if not self._fixed and piece.endswith(b"\n"):
                 output.append(self._endLine())

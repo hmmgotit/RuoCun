@@ -12,7 +12,7 @@ from typing import TypedDict
 
 from ..tools.types import allowedInPlan
 from .bash.types import BashParser
-from .bash_safety import isDangerousCommand, isReadOnlyShellCommand
+from .bash_safety import isDangerousCommand, shellSafetyDecision
 from .dangerous_patterns import isDangerousBashPermission
 from .identity import toCcIdentity
 from .rules import Decision, evaluate, evaluateWithAst, parseRule, ruleMatches
@@ -62,80 +62,66 @@ def requiresCredentialApproval(toolName: str, raw: str, cwd: Path) -> bool:
     return isinstance(value, str) and credentialFile(os.path.realpath(cwd / value))
 
 
-def _rejectConstant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant: {value}")
-
-
 def isSensitiveCall(toolName: str, argsJson: str) -> bool:
     identity = toCcIdentity(toolName, argsJson)
     return bool(identity and identity["value"] and (_SECRET.search(identity["value"]) or _WRITE_SENSITIVE.search(identity["value"])))
 
 
-def _extractCommand(argsJson: str) -> str:
-    try:
-        raw = json.loads(argsJson, parse_constant=_rejectConstant)
-        value = raw.get("command", "") if isinstance(raw, dict) else ""
-        return value if isinstance(value, str) else ""
-    except ValueError:
-        return ""
-
-
 def isDangerousCall(toolName: str, argsJson: str) -> bool:
-    return toolName == "Bash" and isDangerousCommand(_extractCommand(argsJson)) is not None
+    identity = toCcIdentity(toolName, argsJson) if toolName == "Bash" else None
+    return identity is not None and isDangerousCommand(identity["value"]) is not None
 
 
-def _isSensitiveTargetCall(p: DecideParams) -> bool:
+def _targetDecision(p: DecideParams, rule: Decision | None = None) -> Decision | None:
+    # AST 解析可能跨越等待。先重新读取目标，保留原有 JSON 深度限制。
     identity = toCcIdentity(p["toolName"], p["argsJson"])
-    if not identity or not identity["value"]:
-        return False
-    if _SECRET.search(identity["value"]):
-        return True
-    if p["capability"] in ("write", "exec") and _WRITE_SENSITIVE.search(identity["value"]):
-        return not (p["toolName"] == "Bash" and isReadOnlyShellCommand(_extractCommand(p["argsJson"])))
-    return False
+    if rule == "ask" or not identity:
+        return rule
+    value = identity["value"]
+    if _SECRET.search(value):
+        return "ask"
+    if identity["ccTool"] == "Bash":
+        decision = shellSafetyDecision(value)
+        if decision is not None:
+            return decision
+    if p["capability"] in ("write", "exec") and _WRITE_SENSITIVE.search(value):
+        return "ask"
+    if p["mode"] == "auto" and identity["ccTool"] in ("Edit", "Write"):
+        if p["capability"] in ("write", "exec", "network") and _autoEditAllow(p):
+            return "allow"
+    return None
 
 
 def _autoEditAllow(p: DecideParams) -> bool:
     identity = toCcIdentity(p["toolName"], p["argsJson"])
-    return bool(identity and identity["ccTool"] in ("Edit", "Write")
-                and not isDangerousCall(p["toolName"], p["argsJson"])
-                and not _isSensitiveTargetCall(p) and evaluate(p["rules"], identity) != "ask")
+    return bool(identity and evaluate(p["rules"], identity) != "ask")
 
 
 def _base(p: DecideParams, ruleDec: Decision | None, *, ast: bool = False) -> Decision:
-    if ruleDec == "deny":
+    name, mode, capability = p["toolName"], p["mode"], p["capability"]
+    if ruleDec == "deny" or mode == "plan" and not allowedInPlan(name, capability):
         return "deny"
-    if p["mode"] == "plan" and not allowedInPlan(p["toolName"], p["capability"]):
-        return "deny"
-    if p["mode"] == "bypassPermissions":
+    if mode == "bypassPermissions":
         return "allow"
-    if ruleDec != "allow" and p["mode"] != "plan" and isDangerousCall(p["toolName"], p["argsJson"]):
-        return "ask"
-    if ruleDec != "allow" and p["mode"] != "plan" and _isSensitiveTargetCall(p):
-        return "ask"
-    if ruleDec == "ask":
-        return "ask"
     if ruleDec == "allow":
         # 自动模式下，同步 Bash 路径会把过宽的允许规则降为人工确认。
         # 异步语法树路径使用解析后的规则结果，此处分支直接返回允许。
         identity = toCcIdentity(p["toolName"], p["argsJson"])
-        if not ast and p["mode"] == "auto" and identity and identity["ccTool"] == "Bash":
-            hit = next((parseRule(rule) for rule in p["rules"]["allow"] if ruleMatches(parseRule(rule), identity)), None)
-            if hit and isDangerousBashPermission(hit.get("specifier")):
-                return "ask"
+        if not ast and mode == "auto" and identity and identity["ccTool"] == "Bash":
+            for rule in map(parseRule, p["rules"]["allow"]):
+                if ruleMatches(rule, identity):
+                    return "ask" if isDangerousBashPermission(rule.get("specifier")) else "allow"
         return "allow"
-    if p["mode"] != "plan" and p["toolName"] == "Bash" and isReadOnlyShellCommand(_extractCommand(p["argsJson"])) and not _isSensitiveTargetCall(p):
+    target = ruleDec if mode == "plan" else _targetDecision(p, ruleDec)
+    if target:
+        return target
+    if capability not in ("write", "exec", "network"):
         return "allow"
-    sideEffecting = p["capability"] in ("write", "exec", "network")
-    if p["mode"] == "plan":
-        return "deny" if sideEffecting else "allow"
-    if p["mode"] == "auto" and sideEffecting:
-        if p["toolName"] in _AUTO_ALLOWLIST and not _isSensitiveTargetCall(p):
-            return "allow"
-        if _autoEditAllow(p):
-            return "allow"
-        return "ask"
-    return "ask" if sideEffecting else "allow"
+    if mode == "plan":
+        return "deny"
+    if mode == "auto" and name in _AUTO_ALLOWLIST:
+        return "allow"
+    return "ask"
 
 
 def decide(p: DecideParams) -> Decision:
@@ -143,13 +129,7 @@ def decide(p: DecideParams) -> Decision:
     rule = evaluate(p["rules"], identity or {"ccTool": p["toolName"], "value": ""})
     if p["mode"] == "plan" and p["toolName"] in {"FetchLockedWheels", "PushBranch"}:
         return "deny"
-    result = _base(p, rule)
-    if result == "ask" and p["mode"] == "auto":
-        if rule == "ask" or isDangerousCall(p["toolName"], p["argsJson"]) or _isSensitiveTargetCall(p):
-            return "ask"
-        if p["toolName"] in _AUTO_ALLOWLIST or _autoEditAllow(p):
-            return "allow"
-    return result
+    return _base(p, rule)
 
 
 async def decideAsync(p: DecideParams, *, parseBash: BashParser | None = None) -> Decision:

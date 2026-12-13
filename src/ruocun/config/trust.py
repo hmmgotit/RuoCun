@@ -4,17 +4,13 @@
 """
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 from pathlib import Path
 from typing import Mapping
 
+from ..json_codec import prettyJson, readJson
 from .compat import trust
-
-
-def _rejectConstant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant: {value}")
 
 
 def _file(userRoot: Path | None) -> Path:
@@ -27,7 +23,7 @@ def hasProjectConfig(root: str | Path) -> bool:
 
 async def isTrusted(root: str | Path, *, userRoot: Path | None = None) -> bool:
     try:
-        values = json.loads(_file(userRoot).read_text(encoding="utf-8"), parse_constant=_rejectConstant)
+        values = readJson(_file(userRoot).read_text(encoding="utf-8"))
         return isinstance(values, list) and str(root) in values
     except (OSError, ValueError, UnicodeError):
         return False
@@ -36,7 +32,7 @@ async def isTrusted(root: str | Path, *, userRoot: Path | None = None) -> bool:
 async def addTrusted(root: str | Path, *, userRoot: Path | None = None) -> None:
     file = _file(userRoot)
     try:
-        values = json.loads(file.read_text(encoding="utf-8"), parse_constant=_rejectConstant)
+        values = readJson(file.read_text(encoding="utf-8"))
     except FileNotFoundError:
         values = []
     # 损坏的信任记录需要人工核实，保留文件以免丢失原有授权信息。
@@ -45,7 +41,7 @@ async def addTrusted(root: str | Path, *, userRoot: Path | None = None) -> None:
     if str(root) in values:
         return
     values.append(str(root))
-    content = json.dumps(values, ensure_ascii=False, indent=2).encode("utf-8")
+    content = prettyJson(values).encode("utf-8")
     file.parent.mkdir(parents=True, exist_ok=True)
     stream = tempfile.NamedTemporaryFile(dir=file.parent, prefix=f".{file.name}.", suffix=".tmp", delete=False)
     temporary = Path(stream.name)

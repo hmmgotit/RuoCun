@@ -39,12 +39,11 @@ def _article_day(article: Article) -> date | None:
 
 
 def _feeds(query: str) -> tuple[tuple[str, str], ...]:
-    sites = _SITE.findall(query.lower())
+    sites = tuple("." + site.removeprefix("www.") for site in _SITE.findall(query.lower()))
     if sites:
+        # 补上域名边界，完整主机名与子域名可以共用一次后缀匹配。
         return tuple((name, url) for name, url in (*_AI_FEEDS, _GENERAL_FEED)
-                     if any((urlsplit(url).hostname or "").removeprefix("www.").endswith("." + site.removeprefix("www."))
-                            or (urlsplit(url).hostname or "").removeprefix("www.") == site.removeprefix("www.")
-                            for site in sites))
+                     if ("." + (urlsplit(url).hostname or "").removeprefix("www.")).endswith(sites))
     return _AI_FEEDS if _TECH.search(query) else (_GENERAL_FEED,)
 
 

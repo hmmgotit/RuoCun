@@ -70,17 +70,17 @@ async def project_history_command(
             return _summary(await asyncio.to_thread(history.backfill, runtime, session_ids=ids))
         case ["backfill", "range", lower, upper] if lower.isdecimal() and upper.isdecimal():
             return _summary(await asyncio.to_thread(history.backfill, runtime, since_ms=int(lower), until_ms=int(upper)))
-        case ["search", "--source", workspace, *words] if words:
+        case ["search", *words] if words:
+            workspace = None
+            if words[0] == "--source":
+                if len(words) < 3:
+                    return _USAGE
+                workspace, words = words[1], words[2:]
             query = " ".join(words)
             if redact_query is not None:
                 query = redact_query(query)
-            hits = await search_history(project, query, source=_workspace(workspace))
-            return render_history_hits(hits, protected=False, query=query) or _EMPTY
-        case ["search", *words] if words and words[0] != "--source":
-            query = " ".join(words)
-            if redact_query is not None:
-                query = redact_query(query)
-            hits = await search_history(project, query)
+            source = _workspace(workspace) if workspace is not None else None
+            hits = await search_history(project, query, source=source)
             return render_history_hits(hits, protected=False, query=query) or _EMPTY
         case ["read", ref] | ["read", ref, _]:
             context = int(args[2]) if len(args) == 3 else 250

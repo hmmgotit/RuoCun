@@ -1,6 +1,7 @@
 """定义亮色和暗色终端的语义颜色，并按终端颜色能力生成样式。"""
 
 from collections.abc import Mapping
+from functools import lru_cache
 
 from .capabilities import Capabilities
 
@@ -30,24 +31,20 @@ def semHex(sem: str, bg: str = "dark") -> str:
     return "#" + bytes(rgb).hex()
 
 
-def _tier(caps: Capabilities | Mapping[str, object]) -> str:
-    return caps.tier if isinstance(caps, Capabilities) else str(caps["tier"])
-
-
-def _fg(rgb: tuple[int, ...]) -> str:
-    red, green, blue = rgb
-    return f"\x1b[38;2;{red};{green};{blue}m"
+@lru_cache(maxsize=64)
+def colorPrefix(color: tuple[tuple[int, ...], int, str], tier: str, channel: int = 38) -> str:
+    rgb, ansi256, ansi16 = color
+    if tier == "truecolor":
+        return f"\x1b[{channel};2;{rgb[0]};{rgb[1]};{rgb[2]}m"
+    if tier == "ansi256":
+        return f"\x1b[{channel};5;{ansi256}m"
+    return f"\x1b[{ansi16}m"
 
 
 def paint(text: str, sem: str, caps: Capabilities | Mapping[str, object], bg: str = "dark") -> str:
-    rgb, ansi256, ansi16 = PALETTES[bg][sem]
-    tier = _tier(caps)
+    color = PALETTES[bg][sem]
+    tier = caps.tier if isinstance(caps, Capabilities) else str(caps["tier"])
     if tier == "none":
         return text
-    if tier == "truecolor":
-        prefix = _fg(rgb)
-    elif tier == "ansi256":
-        prefix = f"\x1b[38;5;{ansi256}m"
-    else:
-        prefix = f"\x1b[{ansi16}m"
+    prefix = f"\x1b[{color[2]}m" if tier == "ansi16" else colorPrefix(color, tier)
     return prefix + text + _RESET_FOREGROUND

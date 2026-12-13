@@ -12,12 +12,13 @@ import secrets
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from ..agent.runtime_context import isRuntimeContext
+from ..client.types import textContent
 from ..session.archive import digest
 from ..session.contract import RuntimeRecord, StoreError
 from ..session.project_history import project_history
@@ -25,6 +26,7 @@ from .project_projection import history_version, memory_versions
 from .project_store import (
     _RULE_CORRECTIONS,
     ProjectMemory,
+    _has_table,
     _workspace_key,
     retire_tool_origins,
 )
@@ -72,6 +74,7 @@ _REFERENCE = re.compile(r"hr-([0-9a-f]{64})\.([A-Za-z0-9_-]{1,360})\.([0-9a-f]{3
 _PRIVATE = re.compile(r"勿保存|不要(?:记住|记录|保存)|\boff the record\b|\bdo not (?:store|remember)\b", re.I)
 _MEMORY_TOOLS = {"memoryread", "memorywrite", "archiveread"}
 _MAX_CONTEXT = 4096
+_reference_json = json.JSONEncoder(separators=(",", ":")).encode
 _SELECT = """
 SELECT s.owner, s.session_id, s.message_id, s.start, s.end, s.text, o.role, o.timestamp_ms, o.kind,
        c.record, c.version, c.corrected_at
@@ -131,8 +134,7 @@ class HistoryStatus:
     cloud_allowed: bool = False
 
 
-@dataclass(frozen=True, slots=True)
-class _Range:
+class _Range(NamedTuple):
     owner: str
     session: str
     message: str
@@ -140,63 +142,59 @@ class _Range:
     end: int
 
 
-def _visible_text(value: object) -> str:
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        return "\n".join(part["text"] for part in value if isinstance(part, dict) and
-                         part.get("type") == "text" and isinstance(part.get("text"), str))
-    return ""
-
-
 def _safe_text(text: str) -> bool:
     return bool(text.strip() and "\0" not in text and "[REDACTED]" not in text and not findSecrets(text))
 
 
-def _message_text(message: dict[str, Any], ineligible_calls: set[str], local_prefix: str) -> str:
-    role = message.get("role")
-    if role == "assistant":
-        protected = any(not ref.startswith(local_prefix) for ref, _ in memory_versions([message]))
-        pieces = [] if protected else [_visible_text(message.get("content"))]
-        for call in message.get("tool_calls") or ():
-            if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
-                continue
-            name = call["function"].get("name")
-            arguments = call["function"].get("arguments")
-            if not isinstance(name, str):
-                continue
-            if name.casefold() in _MEMORY_TOOLS:
-                if isinstance(call.get("id"), str):
-                    ineligible_calls.add(call["id"])
-            elif not protected and isinstance(arguments, str):
-                pieces.append(f"{name} {arguments}")
-        return "\n".join(piece for piece in pieces if piece)
-    if role == "tool" and message.get("tool_call_id") not in ineligible_calls:
-        text = _visible_text(message.get("content"))
-        if "[[ruocun-" not in text and all(ref.startswith(local_prefix) for ref, _ in memory_versions([message])):
-            return text
-    return ""
+def _assistant_text(message: dict[str, Any], ineligible_calls: set[str], protected: bool) -> str:
+    pieces = [] if protected else [textContent(message.get("content"))]
+    for call in message.get("tool_calls") or ():
+        if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+            continue
+        name = call["function"].get("name")
+        arguments = call["function"].get("arguments")
+        if not isinstance(name, str):
+            continue
+        if name.casefold() in _MEMORY_TOOLS:
+            if isinstance(call.get("id"), str):
+                ineligible_calls.add(call["id"])
+        elif not protected and isinstance(arguments, str):
+            pieces.append(f"{name} {arguments}")
+    return "\n".join(filter(None, pieces))
 
 
 def _candidates(
     records: list[dict[str, Any]], inputs: dict[str, Any], owner: str,
-) -> Iterator[tuple[dict[str, Any], str, str]]:
+) -> Iterator[tuple[dict[str, Any], str, str, tuple[tuple[str, str], ...]]]:
     turn_message = ""
     ineligible_calls: set[str] = set()
+    local_prefix = f"hr-{owner}."
     for record in records:
         message = record["message"]
         if isRuntimeContext(message):
             continue
-        if message.get("role") == "user":
+        role = message.get("role")
+        versions: tuple[tuple[str, str], ...] = ()
+        text = ""
+        if role == "user":
             original = record.get("original", inputs.get(digest(message.get("content"))))
-            text = _visible_text(original)
+            text = textContent(original)
             accepted = original is not None and not _PRIVATE.search(text) and (not text or _safe_text(text))
             turn_message = record["id"] if accepted else ""
             ineligible_calls.clear()
-        else:
-            text = _message_text(message, ineligible_calls, f"hr-{owner}.")
-        if record["selected"] and message.get("role") in ("user", "assistant", "tool"):
-            yield record, text if turn_message and _safe_text(text) else "", turn_message
+        elif role == "assistant":
+            versions = memory_versions([message])
+            protected = any(not ref.startswith(local_prefix) for ref, _ in versions)
+            text = _assistant_text(message, ineligible_calls, protected)
+        elif role == "tool" and message.get("tool_call_id") not in ineligible_calls:
+            body = textContent(message.get("content"))
+            if "[[ruocun-" not in body:
+                versions = memory_versions([message])
+                if all(ref.startswith(local_prefix) for ref, _ in versions):
+                    text = body
+        if record["selected"] and role in ("user", "assistant", "tool"):
+            visible = turn_message and (role == "user" or _safe_text(text))
+            yield record, text if visible else "", turn_message, versions
 
 
 def _to_row(source: Path, row: sqlite3.Row) -> HistoryRow:
@@ -219,7 +217,7 @@ def _visible_ranges(length: int, forgotten: Iterable[tuple[int, int]]) -> Iterat
 
 
 def _configured_cloud_generation(conn: sqlite3.Connection, owner: str) -> str:
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='pm_vector_config' AND type='table'").fetchone():
+    if not _has_table(conn, "pm_vector_config"):
         return ""
     row = conn.execute("SELECT generation FROM pm_vector_config WHERE owner=? AND mode='remote'", (owner,)).fetchone()
     return str(row[0]) if row else ""
@@ -235,10 +233,10 @@ def _signature(key: bytes, owner: str, payload: str) -> str:
     return hmac.digest(key, f"{owner}.{payload}".encode("ascii"), "sha256").hex()[:32]
 
 
-def _encode(origin: _Range, key: bytes) -> str:
-    body = json.dumps([origin.session, origin.message, origin.start, origin.end], separators=(",", ":"))
+def _encode(owner: str, key: bytes, row: HistoryRow, start: int, end: int) -> str:
+    body = _reference_json((row.session_id, row.message_id, start, end))
     payload = base64.urlsafe_b64encode(body.encode("ascii")).decode("ascii").rstrip("=")
-    return f"hr-{origin.owner}.{payload}.{_signature(key, origin.owner, payload)}"
+    return f"hr-{owner}.{payload}.{_signature(key, owner, payload)}"
 
 
 class HistoryStore:
@@ -255,8 +253,7 @@ class HistoryStore:
             if create:
                 for statement in _SCHEMA:
                     conn.execute(statement)
-            exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='history_workspaces'").fetchone()
-            yield conn if exists else None
+            yield conn if _has_table(conn, "history_workspaces", table_only=False) else None
 
     @property
     def enabled(self) -> bool:
@@ -321,17 +318,19 @@ class HistoryStore:
                 return None
         return entry
 
-    def _source_key(self, source: Path | None) -> str | None:
+    @contextmanager
+    def _access(self, source: Path | None, *, write: bool = False) -> Iterator[tuple[sqlite3.Connection, sqlite3.Row] | None]:
         try:
-            return self.project.workspace_key if source is None else _workspace_key(self._path(source))
+            key = self.project.workspace_key if source is None else _workspace_key(self._path(source))
         except (OSError, ValueError):
-            return None
+            key = None
+        with self._connection(write=write) as conn:
+            entry = self._source(conn, key) if conn is not None and key else None
+            yield (conn, entry) if conn is not None and entry is not None else None
 
     def cloud_allowed(self, source: Path | None = None, *, generation: str | None = None) -> bool:
-        key = self._source_key(source)
-        with self._connection() as conn:
-            entry = self._source(conn, key) if conn is not None and key else None
-            return conn is not None and entry is not None and _cloud_allowed(conn, entry, generation)
+        with self._access(source) as access:
+            return access is not None and _cloud_allowed(*access, generation)
 
     def set_cloud_allowed(self, allowed: bool, *, generation: str | None = None) -> bool:
         with self._connection(write=True) as conn:
@@ -348,11 +347,10 @@ class HistoryStore:
             return bool(changed)
 
     def rows(self, source: Path | None = None, *, complete_turns: bool = False) -> tuple[HistoryRow, ...]:
-        key = self._source_key(source)
-        with self._connection() as conn:
-            entry = self._source(conn, key) if conn is not None and key else None
-            if conn is None or entry is None:
+        with self._access(source) as access:
+            if access is None:
                 return ()
+            conn, entry = access
             path = Path(entry["path"])
             self._signers[path] = entry["owner"], entry["signing_key"]
             # A partial turn cannot reliably distinguish a controller request from its data.
@@ -361,7 +359,7 @@ class HistoryStore:
                 WHERE f.owner=s.owner AND f.session_id=s.session_id AND f.message_id IN (o.turn_message,s.message_id))
                 """ if complete_turns else ""
             records = conn.execute(_SELECT + "WHERE s.owner=? " + _VISIBLE_DEPENDENCIES + intact
-                                   + "ORDER BY o.timestamp_ms, o.rowid, s.start", (key,))
+                                   + "ORDER BY o.timestamp_ms, o.rowid, s.start", (entry["owner"],))
             return tuple(_to_row(path, row) for row in records)
 
     def reference(self, row: HistoryRow, start: int | None = None, end: int | None = None) -> str:
@@ -372,13 +370,12 @@ class HistoryStore:
         if row.workspace in self._signers:
             owner, signer = self._signers[row.workspace]
         else:
-            key = self._source_key(row.workspace)
-            with self._connection() as conn:
-                entry = self._source(conn, key) if conn is not None and key else None
-                if entry is None:
+            with self._access(row.workspace) as access:
+                if access is None:
                     raise ValueError("无法引用当前工作区无权读取的历史。")
+                _, entry = access
                 owner, signer = entry["owner"], entry["signing_key"]
-        return _encode(_Range(owner, row.session_id, row.message_id, first, last), signer)
+        return _encode(owner, signer, row, first, last)
 
     def _parse_ref(
         self, conn: sqlite3.Connection, ref: str, sources: dict[str, sqlite3.Row | None],
@@ -404,30 +401,33 @@ class HistoryStore:
         return _Range(owner, session, message, start, end), source
 
     def _resolve(
-        self, conn: sqlite3.Connection, ref: str, sources: dict[str, sqlite3.Row | None],
+        self, conn: sqlite3.Connection, ref: str, sources: dict[str, sqlite3.Row | None], *, version: str | None = None,
     ) -> tuple[_Range, sqlite3.Row, sqlite3.Row] | None:
         parsed = self._parse_ref(conn, ref, sources)
         if parsed is None:
             return None
         origin, source = parsed
         row = conn.execute(_SELECT + """WHERE s.owner=? AND s.session_id=? AND s.message_id=?
-                           AND s.start<=? AND s.end>=?""" + _VISIBLE_DEPENDENCIES,
-                           (origin.owner, origin.session, origin.message, origin.start, origin.end)).fetchone()
-        return (origin, source, row) if row is not None else None
+                           AND s.start<=? AND s.end>=?""" + _VISIBLE_DEPENDENCIES, origin).fetchone()
+        # 版本检查仍需解码完整原文。损坏的内容不得因元数据匹配而重新出现在请求中。
+        if row is None:
+            return None
+        if version is not None and version != history_version(_to_row(Path(source["path"]), row).superseded_by):
+            return None
+        return origin, source, row
 
     def _dependencies(
-        self, conn: sqlite3.Connection, message: dict[str, Any], key: str, sources: dict[str, sqlite3.Row | None],
+        self, conn: sqlite3.Connection, versions: tuple[tuple[str, str], ...], key: str,
+        sources: dict[str, sqlite3.Row | None],
     ) -> list[tuple[_Range, int]] | None:
         parents = []
-        for ref, version in memory_versions([message]):
+        for ref, version in versions:
             if not ref.startswith(f"hr-{key}."):
                 return None
-            resolved = self._resolve(conn, ref, sources)
+            resolved = self._resolve(conn, ref, sources, version=version)
             if resolved is None:
                 return None
-            origin, source, row = resolved
-            if version != history_version(_to_row(Path(source["path"]), row).superseded_by):
-                return None
+            origin, _, row = resolved
             parents.append((origin, row["version"] or 0))
         return parents
 
@@ -436,24 +436,46 @@ class HistoryStore:
     ) -> None:
         for origin, revision in parents:
             conn.execute("INSERT OR IGNORE INTO history_dependencies VALUES (?,?,?,?,?,?,?,?)",
-                         (*identity, origin.session, origin.message, origin.start, origin.end, revision))
+                         (*identity, *origin[1:], revision))
             # Flatten dependencies within the same source workspace. Reads can then
             # revalidate the full chain using a single snapshot, without recursion.
             conn.execute("""INSERT OR IGNORE INTO history_dependencies
                 SELECT ?, ?, ?, parent_session, parent_message, start, end, revision FROM history_dependencies
                 WHERE owner=? AND session_id=? AND message_id=?""",
-                (*identity, origin.owner, origin.session, origin.message))
+                (*identity, *origin[:3]))
 
     def permitted_refs(self, refs: Iterable[str], *, historical: bool = False) -> set[str]:
         with self._connection() as conn:
             if conn is None:
                 return set()
             sources: dict[str, sqlite3.Row | None] = {}
-            return {ref for ref in refs if (result := self._resolve(conn, ref, sources)) is not None
-                    and (historical or result[2]["record"] is None)}
+
+            def permitted(ref: str) -> bool:
+                result = self._resolve(conn, ref, sources)
+                return result is not None and (historical or result[2]["record"] is None)
+
+            return {ref for ref in refs if permitted(ref)}
 
     def permits(self, ref: str, *, historical: bool = False) -> bool:
         return ref in self.permitted_refs((ref,), historical=historical)
+
+    def _permitted_versions(self, refs: Iterable[tuple[str, str]]) -> dict[tuple[str, str], bool]:
+        """一次请求在同一只读快照复核所有历史版本，逐条核对签名和来源授权。"""
+        import sqlite3
+
+        allowed = {}
+        try:
+            with self._connection() as conn:
+                if conn is None:
+                    return {}
+                for key in refs:
+                    try:
+                        allowed[key] = self._resolve(conn, key[0], {}, version=key[1]) is not None
+                    except (OSError, ValueError, sqlite3.Error):
+                        allowed[key] = False
+        except (OSError, ValueError, sqlite3.Error):
+            return {}
+        return allowed
 
     def read(self, ref: str, *, context: int = 250) -> HistoryExcerpt | None:
         if type(context) is not int or not 0 <= context <= _MAX_CONTEXT:
@@ -465,7 +487,7 @@ class HistoryStore:
             origin, source, raw = result
             row = _to_row(Path(source["path"]), raw)
             start, end = max(row.start, origin.start - context), min(row.end, origin.end + context)
-            context_ref = _encode(replace(origin, start=start, end=end), source["signing_key"])
+            context_ref = _encode(origin.owner, source["signing_key"], row, start, end)
             return HistoryExcerpt(row.workspace, row.session_id, row.message_id, row.role, start, end,
                                   row.text[start-row.start:end-row.start], row.timestamp_ms, row.superseded_by, row.kind,
                                   context_ref, origin.start, origin.end)
@@ -537,19 +559,17 @@ class HistoryStore:
                             (key, session)).fetchone():
                 return HistoryImport(skipped=1)
             sources: dict[str, sqlite3.Row | None] = {}
-            for record, text, turn_message in _candidates(records, inputs, key):
+            for record, text, turn_message, versions in _candidates(records, inputs, key):
                 message = record["message"]
                 message_id = record["id"]
-                if not text or not _MESSAGE_ID.fullmatch(message_id):
+                if not text or not _MESSAGE_ID.fullmatch(message_id) or (
+                    parents := self._dependencies(conn, versions, key, sources)
+                ) is None:
                     skipped += 1
                     continue
                 identity = key, session, message_id
                 role = message["role"]
-                parents = self._dependencies(conn, message, key, sources) if role in {"assistant", "tool"} else []
-                if parents is None:
-                    skipped += 1
-                    continue
-                kind = "tool_call" if role == "assistant" and not _visible_text(message.get("content")) else "text"
+                kind = "tool_call" if role == "assistant" and not textContent(message.get("content")) else "text"
                 insert = conn.execute("INSERT OR IGNORE INTO history_origins VALUES(?,?,?,?,?,?,?)",
                                       (*identity, role, record["created_at"], kind, turn_message))
                 if not insert.rowcount:
@@ -557,7 +577,7 @@ class HistoryStore:
                     continue
                 forgotten = conn.execute("""SELECT start,end FROM history_forgotten_ranges
                     WHERE owner=? AND session_id=? AND message_id=? ORDER BY start""", identity)
-                spans = list(_visible_ranges(len(text), (tuple(row) for row in forgotten)))
+                spans = list(_visible_ranges(len(text), forgotten))
                 conn.executemany("INSERT INTO history_spans VALUES (?,?,?,?,?,?)",
                                  ((*identity, start, end, text[start:end]) for start, end in spans))
                 self._save_dependencies(conn, identity, parents)
@@ -575,23 +595,22 @@ class HistoryStore:
             origin, _ = result
             if origin.owner != self.project.workspace_key:
                 return False
-            key = origin.owner, origin.session, origin.message
+            key = origin[:3]
             start, end = origin.start, origin.end
-            spans = conn.execute("""SELECT * FROM history_spans WHERE owner=? AND session_id=? AND message_id=?
-                                 AND start<? AND end>?""", (*key, end, start)).fetchall()
+            overlap = " WHERE owner=? AND session_id=? AND message_id=? AND start<? AND end>?"
+            bounds = (*key, end, start)
+            spans = conn.execute("SELECT * FROM history_spans" + overlap, bounds).fetchall()
             if not spans:
                 return False
             retire_tool_origins(conn, *key)
-            conn.execute("INSERT OR IGNORE INTO history_forgotten_ranges VALUES(?,?,?,?,?)", (*key, start, end))
-            conn.execute("""DELETE FROM history_spans WHERE owner=? AND session_id=? AND message_id=?
-                         AND start<? AND end>?""", (*key, end, start))
+            conn.execute("INSERT OR IGNORE INTO history_forgotten_ranges VALUES(?,?,?,?,?)", origin)
+            conn.execute("DELETE FROM history_spans" + overlap, bounds)
             for span in spans:
                 for first, last in ((span["start"], start), (end, span["end"])):
                     if first < last:
                         remaining = span["text"][first-span["start"]:last-span["start"]]
                         conn.execute("INSERT INTO history_spans VALUES (?,?,?,?,?,?)", (*key, first, last, remaining))
-            conn.execute("""DELETE FROM history_vectors WHERE owner=? AND session_id=? AND message_id=?
-                         AND start<? AND end>?""", (*key, end, start))
+            conn.execute("DELETE FROM history_vectors" + overlap, bounds)
             return True
 
     def forget_session(self, session_id: str) -> bool:
@@ -603,33 +622,27 @@ class HistoryStore:
             key = self.project.workspace_key, session_id
             retire_tool_origins(conn, *key)
             changed = conn.execute("INSERT OR IGNORE INTO history_forgotten_sessions VALUES (?,?)", key).rowcount
-            conn.execute("DELETE FROM history_origins WHERE owner=? AND session_id=?", key)
-            conn.execute("DELETE FROM history_vectors WHERE owner=? AND session_id=?", key)
-            conn.execute("DELETE FROM history_live_cursors WHERE owner=? AND session_id=?", key)
+            for table in ("history_origins", "history_vectors", "history_live_cursors"):
+                conn.execute(f"DELETE FROM {table} WHERE owner=? AND session_id=?", key)
             return bool(changed)
 
     def read_vectors(self, source: Path | None, signature: str, refs: Iterable[str]) -> dict[str, list[float]]:
-        key = self._source_key(source)
-        result: dict[str, list[float]] = {}
-        with self._connection() as conn:
-            if conn is None or key is None or (entry := self._source(conn, key)) is None:
-                return result
+        with self._access(source) as access:
+            if access is None:
+                return {}
+            conn, entry = access
             pending = set(refs)
             records = conn.execute("SELECT ref,embedding FROM history_vectors WHERE owner=? AND signature=? "
-                                   "AND (cloud=0 OR ?=1)", (key, signature, int(_cloud_allowed(conn, entry))))
-            for row in records:
-                if row["ref"] in pending:
-                    result[row["ref"]] = json.loads(row["embedding"])
-        return result
+                                   "AND (cloud=0 OR ?=1)", (entry["owner"], signature, int(_cloud_allowed(conn, entry))))
+            return {ref: json.loads(vector) for ref, vector in records if ref in pending}
 
     def save_vectors(self, source: Path | None, signature: str, values: dict[str, list[float]], *,
                      cloud: bool, cloud_generation: str | None = None) -> None:
-        key = self._source_key(source)
-        with self._connection(write=True) as conn:
-            if conn is None or key is None or (entry := self._source(conn, key)) is None:
+        with self._access(source, write=True) as access:
+            if access is None or cloud and not _cloud_allowed(*access, cloud_generation):
                 return
-            if cloud and not _cloud_allowed(conn, entry, cloud_generation):
-                return
+            conn, entry = access
+            key = entry["owner"]
             sources: dict[str, sqlite3.Row | None] = {key: entry}
             for ref, vector in values.items():
                 result = self._resolve(conn, ref, sources)
@@ -637,8 +650,8 @@ class HistoryStore:
                     continue
                 origin = result[0]
                 conn.execute("INSERT OR REPLACE INTO history_vectors VALUES (?,?,?,?,?,?,?,?,?)",
-                             (key, signature, ref, origin.session, origin.message, origin.start, origin.end,
-                              int(cloud), json.dumps(vector, allow_nan=False, separators=(",", ":"))))
+                             (key, signature, ref, *origin[1:], int(cloud),
+                              json.dumps(vector, allow_nan=False, separators=(",", ":"))))
 
     def clear_vectors(self) -> None:
         with self._connection(write=True) as conn:

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from ..config.settings_store import MISSING, readSetting, setUserSetting
-from .schema import objectSchema
+from ..json_codec import strictJson
+from .schema import objectSchema, parameter
 from .types import Tool, ToolContext
 
 _MODES = ("default", "auto", "bypassPermissions", "plan")
@@ -22,7 +22,7 @@ def _string(value: Any) -> str:
         return "[object Object]"
     if isinstance(value, list):
         return ",".join("" if v is None else _string(v) for v in value)
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return strictJson(value)
 
 
 def makeConfigTool(user_root: Path, *, user_files: Sequence[Path] = (),
@@ -51,7 +51,7 @@ def makeConfigTool(user_root: Path, *, user_files: Sequence[Path] = (),
         if setting == "checkpoint.enabled" and not isinstance(value, bool):
             return "无效值。checkpoint.enabled 可选:true/false"
         await asyncio.to_thread(setUserSetting, user_root, setting, value)
-        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        encoded = strictJson(value)
         return f"已设置 {setting} = {encoded}(写入 {user_root / 'settings.json'})"
 
     return Tool(
@@ -64,7 +64,7 @@ def makeConfigTool(user_root: Path, *, user_files: Sequence[Path] = (),
                       "Supports permissions.defaultMode, theme and checkpoint.enabled, plus dotted paths. "
                       "Reads project settings before user settings.",
         schema=objectSchema({
-            "setting": {"type": "string", "description": "配置项键名,如 'permissions.defaultMode' 或 'theme'"},
+            "setting": parameter("string", "配置项键名,如 'permissions.defaultMode' 或 'theme'"),
             "value": {"anyOf": [{"type": "string"}, {"type": "boolean"}, {"type": "number"}],
                       "description": "新值;省略则读取当前值"},
         }, ["setting"]), handler=handler,

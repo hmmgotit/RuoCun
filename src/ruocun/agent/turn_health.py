@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import math
 import os
 import re
 from collections.abc import Mapping
 from typing import NotRequired, TypedDict
 
-from ..client.resilient import _jsNumber
-from ..config.compat import resolve_env
+from ..config.compat import js_number_or, resolve_env
+from ..utf16 import utf16_hash, utf16_slice
 
 
 class TurnOutcome(TypedDict):
@@ -43,17 +42,12 @@ def initHealth() -> HealthState:
     return {"failureStreak": 0, "repeatedErr": 0, "turnsSinceRefocus": 0}
 
 
-def _number(value: str | None, fallback: float) -> float:
-    number = _jsNumber(value or "")
-    return fallback if not number or math.isnan(number) else number
-
-
 def defaultHealthConfig(environ: Mapping[str, str] | None = None) -> HealthConfig:
     env = os.environ if environ is None else environ
     refocus = resolve_env("REFOCUS_EVERY", env)
-    return {"failureStreakTrip": _number(resolve_env("FAIL_STREAK", env), 3),
-            "repeatedErrTrip": _number(resolve_env("REPEAT_ERR", env), 2),
-            "refocusEvery": 3 if refocus is None else max(0, _number(refocus, 0))}
+    return {"failureStreakTrip": js_number_or(resolve_env("FAIL_STREAK", env), 3),
+            "repeatedErrTrip": js_number_or(resolve_env("REPEAT_ERR", env), 2),
+            "refocusEvery": 3 if refocus is None else max(0, js_number_or(refocus, 0))}
 
 
 def assessTurn(state: HealthState, outcome: TurnOutcome, cfg: HealthConfig, opts: Mapping[str, bool]) -> HealthDecision:
@@ -75,13 +69,4 @@ def assessTurn(state: HealthState, outcome: TurnOutcome, cfg: HealthConfig, opts
 def errSignature(content: str) -> str:
     normalized = re.sub(r"\s+", " ", re.sub(r"[0-9]+", "", re.sub(r"/[^\s]+", "", re.sub(
         r"0x[0-9a-f]+", "", content.lower())))).strip()
-    encoded = normalized.encode("utf-16-le", errors="surrogatepass")[:400]
-    result = 5381
-    for offset in range(0, len(encoded), 2):
-        result = (result * 33 + int.from_bytes(encoded[offset:offset + 2], "little")) & 0xFFFFFFFF
-    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-    text = ""
-    while result:
-        result, remainder = divmod(result, 36)
-        text = digits[remainder] + text
-    return text or "0"
+    return utf16_hash(utf16_slice(normalized, 200))

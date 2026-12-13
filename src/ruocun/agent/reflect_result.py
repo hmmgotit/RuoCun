@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
+from ..json_codec import jsonReader
 from ..memory.types import MemoryType
 from .experience_memory import formatExperience
 
@@ -36,12 +36,14 @@ class ReflectResult(TypedDict):
     confirmed: list[str]
 
 
-def _safe() -> ReflectResult:
-    return {"onTrack": True, "advisory": None, "memories": [], "corrections": [], "confirmed": []}
-
-
 def _string(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+_SCORES: tuple[tuple[Literal["importance", "confidence"], int, int], ...] = (
+    ("importance", 1, 10), ("confidence", 0, 1),
+)
+_TEXT_LIMITS: tuple[tuple[Literal["source", "mergeInto"], int], ...] = (("source", 2048), ("mergeInto", 256))
 
 
 def _memory(value: Any, *, taskAware: bool = False) -> ReflectMem | None:
@@ -50,35 +52,30 @@ def _memory(value: Any, *, taskAware: bool = False) -> ReflectMem | None:
     title, text, kind = _string(value.get("title")), _string(value.get("text")), value.get("type")
     if not title or not text or kind not in ("user", "feedback", "procedural", "semantic", "episodic"):
         return None
-    if taskAware:
-        if len(title) > 256 or len(text) > 16384:
-            return None
-        for key, lower, upper in (("importance", 1, 10), ("confidence", 0, 1)):
-            number = value.get(key)
-            if type(number) in (int, float) and not lower <= cast(float, number) <= upper:
-                return None
-        for key, limit in (("source", 2048), ("mergeInto", 256)):
-            raw = value.get(key)
-            if raw is not None and (not isinstance(raw, str) or len(raw) > limit):
-                return None
-        if kind == "procedural" and "experience" not in value:
-            return None
-        if "experience" in value:
-            if kind not in ("semantic", "procedural", "episodic"):
-                return None
-            formatted = formatExperience(text, value["experience"])
-            if formatted is None:
-                return None
-            text = formatted
+    if taskAware and (len(title) > 256 or len(text) > 16384):
+        return None
     result: ReflectMem = {"title": title, "text": text, "type": cast(MemoryType, kind)}
-    if type(value.get("importance")) in (int, float):
-        result["importance"] = value["importance"]
-    if type(value.get("confidence")) in (int, float):
-        result["confidence"] = value["confidence"]
-    if content := _string(value.get("source")):
-        result["source"] = content
-    if content := _string(value.get("mergeInto")):
-        result["mergeInto"] = content
+    for score, lower, upper in _SCORES:
+        number = value.get(score)
+        if type(number) is int or type(number) is float:
+            if taskAware and not lower <= number <= upper:
+                return None
+            result[score] = number
+    for key, limit in _TEXT_LIMITS:
+        raw = value.get(key)
+        if taskAware and raw is not None and (not isinstance(raw, str) or len(raw) > limit):
+            return None
+        if content := _string(raw):
+            result[key] = content
+    if taskAware and "experience" in value:
+        if kind not in ("semantic", "procedural", "episodic"):
+            return None
+        formatted = formatExperience(text, value["experience"])
+        if formatted is None:
+            return None
+        result["text"] = formatted
+    elif taskAware and kind == "procedural":
+        return None
     return result
 
 
@@ -97,32 +94,31 @@ def _correction(value: Any) -> Correction | None:
     return result
 
 
-def _reject_constant(value: str) -> None:
-    raise ValueError("JSON不接受非标准数值")
+_FENCE = re.compile(r"```(?:json)?\s*([\s\S]*?)```")
+_BODY = re.compile(r"\{[\s\S]*\}")
+_readJson = jsonReader("JSON不接受非标准数值")
+
+
+def _items(group: object) -> list[object]:
+    return group if isinstance(group, list) else []
 
 
 def parseReflectResult(raw: str, *, taskAware: bool = False) -> ReflectResult:
-    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
-    body = fence[1] if fence else raw
-    match = re.search(r"\{[\s\S]*\}", body)
-    if match is None:
-        return _safe()
+    fence = _FENCE.search(raw)
+    match = _BODY.search(fence[1] if fence else raw)
     try:
-        value = json.loads(match[0], parse_constant=_reject_constant)
+        value = _readJson(match[0]) if match else None
     except (ValueError, TypeError):
-        return _safe()
+        value = None
     if not isinstance(value, dict):
-        return _safe()
+        return {"onTrack": True, "advisory": None, "memories": [], "corrections": [], "confirmed": []}
     advisory = _string(value.get("advisory")) or None
     on_track = value["onTrack"] if type(value.get("onTrack")) is bool else advisory is None
-    memories = value.get("memories", [])
-    corrections = value.get("corrections", [])
-    confirmed = value.get("confirmed", [])
     result: ReflectResult = {
         "onTrack": on_track, "advisory": None if on_track else advisory,
-        "memories": [memory for item in memories if (memory := _memory(item, taskAware=taskAware)) is not None] if isinstance(memories, list) else [],
-        "corrections": [correction for item in corrections if (correction := _correction(item)) is not None] if isinstance(corrections, list) else [],
-        "confirmed": [item.strip() for item in confirmed if isinstance(item, str) and item.strip()] if isinstance(confirmed, list) else [],
+        "memories": [m for item in _items(value.get("memories")) if (m := _memory(item, taskAware=taskAware)) is not None],
+        "corrections": [c for item in _items(value.get("corrections")) if (c := _correction(item)) is not None],
+        "confirmed": [title for item in _items(value.get("confirmed")) if (title := _string(item))],
     }
     if note := _string(value.get("note")):
         result["note"] = note

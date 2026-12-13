@@ -31,11 +31,11 @@ def observed_locations(observations: list[str], query: str, *, opening: bool) ->
                 candidates.setdefault((path, symbol), (score, -index, line))
     locate = [f"`{path}:{line}`（{symbol}）" for (path, symbol), (_, _, line)
               in sorted(candidates.items(), key=lambda item: item[1][:2], reverse=True)[:4]]
-    recent_diff = {match["path"] for item in observations for match in _DIFF.finditer(item)}
-    changed_tests = dict.fromkeys(
-        match["path"] for item in observations[-2:] for match in _CHANGE.finditer(item)
-        if _TEST_NAME.search(match["path"]) and match["path"] not in recent_diff
-    ) if opening else {}
+    changed_tests = {}
+    if opening:
+        recent_diff = {match["path"] for item in observations for match in _DIFF.finditer(item)}
+        changed_tests = dict.fromkeys(match["path"] for item in observations[-2:] for match in _CHANGE.finditer(item)
+                                     if _TEST_NAME.search(match["path"]) and match["path"] not in recent_diff)
     if changed_tests:
         paths = "、".join(f"`{path}`" for path in list(changed_tests)[:3])
         return f" 当前工作树回执列出测试文件 {paths}。下一次读取这些测试的相关差异或断言，同时定位对应实现。"

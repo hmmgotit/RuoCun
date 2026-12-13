@@ -92,10 +92,8 @@ class TaskClueRecall:
                                                      maxChars=self.max_chars, exclude_keys=self.used_keys,
                                                      clue_readable=self.clue_readable)
         self.candidates.clear()
-        for identity, version in self.pending.versions:
-            row = self.project.get(identity)
-            if row is not None and str(row.version) == version:
-                self.candidates.append(row)
+        self.candidates.extend(row for identity, version in self.pending.versions
+                               if (row := self.project.get(identity)) is not None and str(row.version) == version)
         return self.pending
 
     def observe(self, *, call_id: str, tool: str, content: str, used_key: str = "", attempted_key: str = "",
@@ -115,9 +113,10 @@ class TaskClueRecall:
                 signals += _FAILED_TEST.findall(sample) + _ERROR.findall(sample)
             if _MISSING.search(sample) and attempted_key.startswith("path:") and not used_key:
                 signals.append(attempted_key.removeprefix("path:"))
+        query = self.query.casefold() if signals else ""
         for signal in signals:
             signal = redactSecrets(signal.strip())[:256]
-            if signal and signal.casefold() not in self.query.casefold():
+            if signal and signal.casefold() not in query:
                 self.trigger_call, self.evidence = call_id, signal
                 break
 
@@ -158,10 +157,7 @@ class TaskClueRecall:
 
     def mark_sent(self, ids: Collection[str]) -> None:
         """记录最终出站投影中保留的版本。不会将候选误计为送达。"""
-        self.sent_rows.clear()
-        for row in self.candidates:
-            if row.id in ids:
-                self.sent_ids.add(row.id)
-                self.sent_rows.append(row)
+        self.sent_rows[:] = [row for row in self.candidates if row.id in ids]
+        self.sent_ids.update(row.id for row in self.sent_rows)
         self.candidates.clear()
         self.pending = TaskRecallResult()

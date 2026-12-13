@@ -20,6 +20,7 @@ DIFF = re.compile(
     r"^(?:diff --git |@@ .+ @@|\*\*\* Begin Patch)|^--- [ab]/|^\+\+\+ [ab]/", re.M
 )
 LINE_NUMBER = re.compile(r"^\s*\d+[\t:|]\s?", re.M)
+_SOURCE_LINE = re.compile(r"\d+[\t:|]|assert |def |if |return |#|\[tool_use")
 TRANSITION = re.compile(
     r"^(?:\[thinking\]\s*)?(?:(?:Now|Next)[, ]+)?(?:Let me|I will|I.ll) "
     r"(?:inspect|read|look|check|run|find|search)\b[^\n`=:<>]{0,140}[.!]?$",
@@ -76,14 +77,11 @@ def content_type(text: str) -> str:
         if not isinstance(payload, dict):
             return "unknown_call"
         if tool in {"edit", "multiedit", "write", "apply_patch"}:
-            if (
-                any(
-                    isinstance(payload.get(key), str) and payload[key]
-                    for key in ("new_string", "old_string", "content", "patch")
-                )
-                or isinstance(payload.get("edits"), list)
-                and payload["edits"]
-            ):
+            edits = payload.get("edits")
+            if isinstance(edits, list) and edits:
+                return "patch"
+            fields = ("new_string", "old_string", "content", "patch")
+            if any(isinstance(payload.get(key), str) and payload[key] for key in fields):
                 return "patch"
         command = payload.get("command")
         if isinstance(command, str) and DIFF.search(command):
@@ -100,13 +98,8 @@ def content_type(text: str) -> str:
 
 def observation_text(text: str) -> bool:
     """Visible stdout/stderr only; numbered source dumps are not observations."""
-    for line in text.removeprefix("[tool_result]").splitlines():
-        line = line.strip()
-        if re.match(r"^\d+[\t:|]|^(?:assert |def |if |return |#|\[tool_use)", line):
-            continue
-        if OBSERVATION.search(line):
-            return True
-    return False
+    lines = map(str.strip, text.removeprefix("[tool_result]").splitlines())
+    return any(not _SOURCE_LINE.match(line) and OBSERVATION.search(line) for line in lines)
 
 
 def typed_factor(text: str) -> float:
@@ -114,8 +107,6 @@ def typed_factor(text: str) -> float:
     return 0.15 if content_type(text) in {"invocation", "transition"} else 1.0
 
 
-def query_features(text: str, query: str) -> set[str]:
+def query_features(text: str, wanted: set[str]) -> set[str]:
     """Query terms present in the candidate, ignoring presentation line numbers."""
-    wanted = set(code_tokens(query)) - STOP
-    words = set(code_tokens(LINE_NUMBER.sub("", text))) - STOP
-    return {"q:" + token for token in wanted & words}
+    return wanted.intersection(code_tokens(LINE_NUMBER.sub("", text)))

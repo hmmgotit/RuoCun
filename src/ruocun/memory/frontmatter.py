@@ -59,21 +59,22 @@ def _formatNumber(number: int | float) -> str:
 
 
 def serializeMemory(memory: Memory) -> str:
-    lines = [f"name: {memory.name}"]
-    if memory.title:
-        lines.append(f"title: {memory.title}")
-    lines.extend((f"type: {memory.type}", f"importance: {_formatNumber(memory.importance)}",
-                  f"uses: {_formatNumber(memory.uses)}"))
-    if memory.confidence is not None:
-        lines.append(f"confidence: {_formatNumber(memory.confidence)}")
-    lines.extend((f"created: {memory.created}", f"lastUsed: {memory.lastUsed}"))
-    for key, value in (("source", memory.source), ("sourceHash", memory.sourceHash)):
-        if value:
-            lines.append(f"{key}: {value}")
-    lines.append(f"status: {memory.status}")
-    for key, value in (("supersededBy", memory.supersededBy), ("validUntil", memory.validUntil),
-                       ("origin", memory.origin)):
-        if value:
-            lines.append(f"{key}: {value}")
-    lines.append("locked: true" if memory.locked else "locked: false")
-    return "---\n" + "\n".join(lines) + "\n---\n" + memory.text.strip() + "\n"
+    # 只省略空的可选字段，数字零和必填字段的空字符串保留。
+    lines = (
+        f"name: {memory.name}",
+        f"title: {memory.title}" if memory.title else "",
+        f"type: {memory.type}",
+        f"importance: {_formatNumber(memory.importance)}",
+        f"uses: {_formatNumber(memory.uses)}",
+        f"confidence: {_formatNumber(memory.confidence)}" if memory.confidence is not None else "",
+        f"created: {memory.created}",
+        f"lastUsed: {memory.lastUsed}",
+        f"source: {memory.source}" if memory.source else "",
+        f"sourceHash: {memory.sourceHash}" if memory.sourceHash else "",
+        f"status: {memory.status}",
+        f"supersededBy: {memory.supersededBy}" if memory.supersededBy else "",
+        f"validUntil: {memory.validUntil}" if memory.validUntil else "",
+        f"origin: {memory.origin}" if memory.origin else "",
+        "locked: true" if memory.locked else "locked: false",
+    )
+    return "---\n" + "\n".join(filter(None, lines)) + "\n---\n" + memory.text.strip() + "\n"

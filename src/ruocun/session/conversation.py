@@ -10,15 +10,17 @@ import copy
 import hashlib
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, Unpack, cast
 
-from ..client.types import ImageData
+from ..client.types import ChatMessage, ImageData
 from ..tools.execute import ShellToolOutput
+from .archive import _message_body
 from .contract import (
     AcceptedInput,
     ArchiveImport,
@@ -35,14 +37,27 @@ from .contract import (
     StoreError,
     ToolRef,
     ToolResult,
+    _WriteOptions,
 )
-from .inputs import isHumanSubmission, modelInput, originalInput, packQueuedInput
+from .inputs import inputContent, originalInput, packQueuedInput, unpackInput
 from .messages import flushReadImages
 from .session import Session
-from .storage_worker import StorageWorker
+from .storage_worker import OperationHandle, StorageWorker
 
 if TYPE_CHECKING:
     from ..agent.background_runtime import BackgroundRuntime
+
+_T = TypeVar("_T")
+
+
+async def runSessionIO(operation: Callable[[], _T]) -> _T:
+    """一旦开始导出或账户写入，取消时也要等结果明确后再释放调用方的锁。"""
+    task = asyncio.create_task(asyncio.to_thread(operation))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
 
 
 class Conversation:
@@ -77,10 +92,12 @@ class Conversation:
             self._known_secrets.add(secret)
 
     def redact(self, text: str) -> str:
-        known = self._known_secrets | ({self.secret} if self.secret else set())
+        known = self._known_secrets.union((self.secret,)) if self.secret else self._known_secrets.copy()
         if not known:
             return text
-        pattern = "|".join(re.escape(key) for key in sorted(known, key=lambda key: (-len(key), key)))
+        if len(known) == 1:
+            return text.replace(next(iter(known)), "[REDACTED]")
+        pattern = "|".join(map(re.escape, sorted(known, key=len, reverse=True)))
         return re.sub(pattern, "[REDACTED]", text)
 
     def _safe(self, value: Any) -> Any:
@@ -91,8 +108,8 @@ class Conversation:
         if isinstance(value, dict):
             image = value.get("imageData")
             opaque_image = (
-                value.get("role") == "tool" and isinstance(value.get("tool_call_id"), str)
-                and isinstance(value.get("content"), str) and isinstance(image, dict)
+                isinstance(image, dict) and value.get("role") == "tool"
+                and isinstance(value.get("tool_call_id"), str) and isinstance(value.get("content"), str)
                 and set(image) == {"base64", "mediaType"}
                 and isinstance(image["base64"], str) and isinstance(image["mediaType"], str)
                 and re.fullmatch(r"image/[A-Za-z0-9][A-Za-z0-9.+-]*", image["mediaType"]) is not None
@@ -127,14 +144,13 @@ class Conversation:
     ) -> Conversation:
         if resume and not (directory / "session.db").is_file():
             raise ValueError("指定会话不存在，不能恢复为空会话。")
-        worker = StorageWorker.open(directory, session_id, cwd, runtime)
-        obj = cls(worker, session_id, secret)
-        obj.directory = directory.resolve()
+        worker = StorageWorker._connect(directory, session_id, cwd, runtime, restoring=True)
         try:
+            obj = cls(worker, session_id, secret)
+            obj.directory = directory.resolve()
             view = await worker.load_recovery_view()
             obj.owner_epoch = view.owner.owner_epoch
-            if view.checkpoint is not None:
-                checkpoint = view.checkpoint
+            if (checkpoint := view.checkpoint) is not None:
                 obj.revision = checkpoint.revision
                 obj._saved_background = copy.deepcopy(checkpoint.background)
                 obj._accepted_inputs = checkpoint.accepted_inputs
@@ -174,26 +190,28 @@ class Conversation:
             from .recovery import repairToolPairs
             messages = repairToolPairs(session.messages, view.tool_records)
             # 工具消息已配对时仍需检查图像投递标记，范围限于当前模型上下文。
-            candidate = flushReadImages(messages)
-            await self._commit(session, candidate, self._accepted_inputs, archive_import=archive_import)
-            session.messages = candidate
+            session.messages = await self._commit(session, flushReadImages(messages), archive_import=archive_import)
+
+    async def _confirmed(self, handle: OperationHandle[_T]) -> _T:
+        try:
+            return await handle.wait()
+        except BaseException:
+            if handle.status().state != "failed":
+                self.blocked = True
+            raise
 
     async def commit_recovery(self, session: Session, decision: RecoveryDecision) -> RecoveryReceipt:
         """会话被未决结果阻挡时，只有恢复入口允许写入。决定和对话历史一起提交。"""
         async with self._checkpoint_lock:
-            if self._safe(asdict(decision)) != asdict(decision):
+            payload = asdict(decision)
+            if self._safe(payload) != payload:
                 raise ValueError("恢复说明含账户凭据，请移除后重试。")
             view = await self.worker.load_recovery_view()
             if view.checkpoint is None:
                 raise ValueError("没有可信保存点，拒绝恢复决定。")
             checkpoint = replace(view.checkpoint, messages=tuple(self._safe(session.messages)))
             handle = self.worker.enqueue_recovery(decision, self.revision, checkpoint)
-            try:
-                receipt = await handle.wait()
-            except BaseException:
-                if handle.status().state != "failed":
-                    self.blocked = True
-                raise
+            receipt = await self._confirmed(handle)
             saved = await self.worker.load_recovery_view()
             if saved.checkpoint is None:
                 self.blocked = True
@@ -207,16 +225,14 @@ class Conversation:
 
     async def save(self, session: Session) -> None:
         async with self._checkpoint_lock:
-            await self._commit(session, session.messages, self._accepted_inputs)
+            await self._commit(session, session.messages)
 
     async def set_reflection_state(self, session: Session, state: dict[str, Any] | None, *,
                                    advisories: Sequence[str] = ()) -> None:
         async with self._checkpoint_lock:
             self._require_paired(session)
             messages = [*session.messages, *({"role": "system", "content": text} for text in advisories)]
-            await self._commit(session, messages, self._accepted_inputs,
-                               reflection=state, update_reflection=True)
-            session.messages = messages
+            session.messages = await self._commit(session, messages, reflection=state, update_reflection=True)
 
     def queued_inputs(self) -> tuple[AcceptedInput, ...]:
         return tuple(item for item in self._accepted_inputs if item.state == "queued")
@@ -245,13 +261,13 @@ class Conversation:
                 raise ValueError("没有已确认的排队输入身份。")
             if item.state != "queued":
                 return False
-            if self.queued_inputs()[0].input_id != input_id:
+            if next(entry for entry in self._accepted_inputs if entry.state == "queued") is not item:
                 raise ValueError("必须按已确认输入序号消费。")
             messages = session.messages
-            original = originalInput(item.payload)
+            original, saved_model, human = unpackInput(item.payload, project=not rejected and model_content is None)
             if not rejected:
                 self._require_paired(session)
-                projected = modelInput(item.payload) if model_content is None else model_content
+                projected = inputContent(saved_model) if model_content is None else model_content
                 if self._safe(projected) != projected:
                     raise ValueError("模型输入无法完整保存，保留排队原文，停止本次消费。")
                 messages = [*messages, {"role": "user", "content": copy.deepcopy(projected),
@@ -259,11 +275,9 @@ class Conversation:
                 if hook_context:
                     messages.append({"role": "system", "content": self.redact(hook_context)})
             replacement = replace(item, state="discarded" if rejected else "consumed",
-                                  payload=item.payload if rejected else packQueuedInput(original,
-                                                                                        human=isHumanSubmission(item.payload)))
+                                  payload=item.payload if rejected else packQueuedInput(original, human=human))
             updated = tuple(replacement if entry.input_id == input_id else entry for entry in self._accepted_inputs)
-            await self._commit(session, messages, updated)
-            session.messages = messages
+            session.messages = await self._commit(session, messages, updated)
             return not rejected
 
     async def discard_queued(self, session: Session, *, state: str = "paused") -> None:
@@ -274,7 +288,7 @@ class Conversation:
 
     async def set_foreground_state(self, session: Session, state: str) -> None:
         async with self._checkpoint_lock:
-            await self._commit(session, session.messages, self._accepted_inputs, state=state)
+            await self._commit(session, session.messages, state=state)
 
     async def replace_context(
         self, session: Session, messages: list[dict[str, Any]], *, reset_prompt: bool = True,
@@ -288,39 +302,31 @@ class Conversation:
             original = session.messages
             candidate = copy.deepcopy(messages)
             rewrite = self._context_rewrite(session.messages, messages)
-            await self._commit(session, candidate, self._accepted_inputs, archive_rewrite=rewrite)
+            await self._commit(session, candidate, archive_rewrite=rewrite)
             # 追加事实消息后仍保留已存在的用户消息对象，
             # 进程内代码回退检查点仍凭这些对象定位。
-            session.messages = ([*original, *candidate[len(original):]]
-                                if len(candidate) >= len(original) and candidate[:len(original)] == original else candidate)
-            if reset_prompt:
-                session.lastPromptTokens = None
-                session.lastSentLength = 0
+            if len(candidate) >= len(original) and candidate[:len(original)] == original:
+                candidate[:len(original)] = original
+            session.apply_context(candidate, reset_prompt=reset_prompt)
 
     @staticmethod
-    def _context_rewrite(original: list[dict[str, Any]], messages: list[dict[str, Any]]) -> ArchiveRewrite | None:
+    def _context_rewrite(original: list[ChatMessage], messages: list[ChatMessage]) -> ArchiveRewrite | None:
         """为已核验的上下文修改保留消息位置和对象身份，文字相同的消息各自记录。"""
         if len(messages) >= len(original) and messages[:len(original)] == original:
             return None
         expected = copy.deepcopy(original)
         positions = {id(message): index for index, message in enumerate(original)}
         mapping: list[int | None] = []
-        metadata = {"imageDelivered", "responseItems", "reasoning_content", "reasoning_details"}
+
         for index, message in enumerate(messages):
             source = positions.get(id(message))
-            if source is None and index < len(original):
-                left = {k: v for k, v in original[index].items() if k not in metadata}
-                right = {k: v for k, v in message.items() if k not in metadata}
-                if left == right:
-                    source = index
-                    expected[index] = copy.deepcopy(message)
-            if source is not None:
-                mapping.append(source)
-            elif message.get("role") == "system":
-                mapping.append(None)
-            else:
-                mapping.append(len(expected))
+            if source is None and index < len(original) and _message_body(original[index]) == _message_body(message):
+                source = index
+                expected[index] = copy.deepcopy(message)
+            if source is None and message.get("role") != "system":
+                source = len(expected)
                 expected.append(copy.deepcopy(message))
+            mapping.append(source)
         kind: Literal["rewind", "prefix"] = "rewind" if messages == original[:len(messages)] else "prefix"
         return ArchiveRewrite(kind, tuple(expected), tuple(mapping), reason="trusted context projection edit")
 
@@ -330,11 +336,8 @@ class Conversation:
             self._require_paired(session)
             if tuple(session.messages) != rewrite.expected_messages or not messages or messages[0] != session.messages[0]:
                 raise ValueError("压缩准备后的模型投影已变化，拒绝提交旧候选。")
-            candidate = copy.deepcopy(messages)
-            await self._commit(session, candidate, self._accepted_inputs, archive_rewrite=rewrite)
-            session.messages = candidate
-            session.lastPromptTokens = None
-            session.lastSentLength = 0
+            candidate = await self._commit(session, copy.deepcopy(messages), archive_rewrite=rewrite)
+            session.apply_context(candidate)
 
     async def change_model(self, session: Session, model: str, messages: list[dict[str, Any]], *,
                            previous_model: str, rewrite: ArchiveRewrite) -> None:
@@ -344,41 +347,35 @@ class Conversation:
                 raise ValueError("目标模型检查后的会话已变化，拒绝过期候选。")
             session.model = model
             try:
-                await self._commit(session, messages, self._accepted_inputs, archive_rewrite=rewrite)
+                await self._commit(session, messages, archive_rewrite=rewrite)
             except BaseException:
                 session.model = previous_model
                 raise
-            session.messages = copy.deepcopy(messages)
-            session.lastPromptTokens = None
-            session.lastSentLength = 0
+            session.apply_context(copy.deepcopy(messages))
 
     @staticmethod
     def _require_paired(session: Session) -> None:
         called = {call["id"] for m in session.messages for call in m.get("tool_calls", [])}
         paired = {m.get("tool_call_id") for m in session.messages if m.get("role") == "tool"}
-        if called - paired:
+        if not called.issubset(paired):
             raise ValueError("工具回合尚未配对，不能替换上下文或消费排队输入。")
 
     async def rename(self, session: Session, title: str) -> None:
         async with self._checkpoint_lock:
-            await self._commit(session, session.messages, self._accepted_inputs, title=title)
+            await self._commit(session, session.messages, title=title)
 
     async def clear(self, session: Session) -> None:
         async with self._checkpoint_lock:
             self._require_paired(session)
             candidate = copy.deepcopy(session.messages[:1])
-            await self._commit(session, candidate, self._accepted_inputs, clear_task=True,
-                archive_rewrite=ArchiveRewrite("clear", tuple(copy.deepcopy(session.messages)), (0,), reason="/clear"))
-            session.messages = candidate
-            session.lastPromptTokens = None
-            session.lastSentLength = 0
+            rewrite = ArchiveRewrite("clear", tuple(copy.deepcopy(session.messages)), (0,), reason="/clear")
+            await self._commit(session, candidate, clear_task=True, archive_rewrite=rewrite)
+            session.apply_context(candidate)
 
     async def branch(self, session: Session, directory: Path, runtime: RuntimeRecord, cwd: Path,
                      *, title: str | None = None) -> str:
         """为分支创建自己的工具账本，导入配对的对话快照，父会话执行仍归父会话。"""
         self._require_paired(session)
-        import uuid
-
         branch_id = str(uuid.uuid4())
         target = Session(str(session.messages[0]["content"]), session.model)
         target.mode = session.mode
@@ -405,7 +402,7 @@ class Conversation:
         from .log import writeArchiveExport, writeSessionExport
 
         async with self._checkpoint_lock:
-            await self._commit(session, session.messages, self._accepted_inputs)
+            await self._commit(session, session.messages)
             if context:
                 return await asyncio.to_thread(writeSessionExport, workspace,
                     {"session_id": self.session_id, "view": "context", "messages": self._safe(session.messages)},
@@ -418,22 +415,20 @@ class Conversation:
                 return asyncio.run_coroutine_threadsafe(read(scope, offset), loop).result()
             # 这是用户主动导出。可读范围由存储线程返回的已登记范围确定。
             scopes = await self.worker.archive_scopes()
-            task = asyncio.create_task(asyncio.to_thread(writeArchiveExport, workspace, self.session_id,
-                                                       scopes, page, json_format=json_format))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task  # 导出已进入发布阶段时继续持锁，等到发布结果明确才释放。
-                raise
+            return await runSessionIO(partial(writeArchiveExport, workspace, self.session_id,
+                                              scopes, page, json_format=json_format))
 
     async def _commit(
-        self, session: Session, messages: list[dict[str, Any]], inputs: tuple[AcceptedInput, ...],
+        self, session: Session, messages: list[ChatMessage], inputs: tuple[AcceptedInput, ...] | None = None,
         *, state: str | None = None, title: str | None = None, clear_task: bool = False,
         reflection: dict[str, Any] | None = None, update_reflection: bool = False,
         archive_rewrite: ArchiveRewrite | None = None, archive_import: ArchiveImport | None = None,
-    ) -> None:
+    ) -> list[ChatMessage]:
+        """只在确认后返回待发布的内存消息，入库脱敏副本保持独立。"""
         if self.blocked:
             raise RuntimeError("会话存在未确认结果，拒绝提交新上下文。")
+        if inputs is None:
+            inputs = self._accepted_inputs
         background = self._background
         if background is not None:
             if background.fault is not None:
@@ -456,24 +451,15 @@ class Conversation:
             raise ValueError("无效的会话执行状态。")
         checkpoint = Checkpoint(
             self.session_id, tuple(saved), session.model, session.mode, self.redact(title),
-            self.revision, inputs, tuple(event.eventId for event in background.events() if event.eventId not in consumed) if background else (), {
-                "promptTokens": session.usage["promptTokens"],
-                "completionTokens": session.usage["completionTokens"],
-                "cacheHitTokens": session.usage["cacheHitTokens"],
-                "cacheMissTokens": session.usage["cacheMissTokens"],
-            },
+            self.revision, inputs, tuple(event.eventId for event in background.events() if event.eventId not in consumed) if background else (),
+            {key: session.usage[key] for key in ("promptTokens", "completionTokens", "cacheHitTokens", "cacheMissTokens")},
             # 启动检查若再次中断，下一任会话所有者仍能核对原回合。
             "running" if state is None and self.was_running_at_open else foreground_state,
             self.revision, background_checkpoint, self.redact(task_title) if task_title else None,
             reflection_state,
         )
-        archive_args: dict[str, Any] = {}
-        if archive_rewrite is not None:
-            archive_args["archive_rewrite"] = replace(archive_rewrite,
-                expected_messages=tuple(self._safe(list(archive_rewrite.expected_messages))))
-        if archive_import is not None:
-            archive_args["archive_import"] = archive_import
-        handle = self.worker.enqueue_checkpoint(self.revision, checkpoint, consumed, **archive_args)
+        handle = self.worker.enqueue_checkpoint(self.revision, checkpoint, consumed,
+            archive_rewrite=self._safe_rewrite(archive_rewrite), archive_import=archive_import)
         try:
             revision = await handle.wait()
         except BaseException:
@@ -496,6 +482,12 @@ class Conversation:
         if state is not None:
             self.was_running_at_open = False
         self._saved_background = copy.deepcopy(background_checkpoint)
+        return messages
+
+    def _safe_rewrite(self, rewrite: ArchiveRewrite | None) -> ArchiveRewrite | None:
+        if rewrite is None:
+            return None
+        return replace(rewrite, expected_messages=tuple(self._safe(list(rewrite.expected_messages))))
 
     def bind_background(self, runtime: BackgroundRuntime) -> None:
         if runtime.sessionId != self.session_id:
@@ -507,28 +499,19 @@ class Conversation:
 
     def stage_background(self, run: RunRecord, event: OutboxEvent | None, *,
                          operation_id: str | None = None, archive_rewrite: ArchiveRewrite | None = None,
-                         archive_import: ArchiveImport | None = None) -> Any:
+                         archive_import: ArchiveImport | None = None) -> OperationHandle[OutboxEvent | None]:
         saved_run = replace(run, snapshot=self._safe(run.snapshot))
         saved_event = replace(event, snapshot=self._safe(event.snapshot)) if event is not None else None
-        safe_rewrite = (replace(archive_rewrite, expected_messages=tuple(self._safe(list(archive_rewrite.expected_messages))))
-                        if archive_rewrite is not None else None)
         return self.worker.enqueue_run_event(saved_run, saved_event, operation_id=operation_id,
-            archive_rewrite=safe_rewrite, archive_import=archive_import)
+            archive_rewrite=self._safe_rewrite(archive_rewrite), archive_import=archive_import)
 
-    async def publish_background(self, run: RunRecord, event: OutboxEvent | None, *,
-                                 operation_id: str | None = None, archive_rewrite: ArchiveRewrite | None = None,
-                                 archive_import: ArchiveImport | None = None) -> OutboxEvent | None:
-        handle = self.stage_background(run, event, operation_id=operation_id,
-            archive_rewrite=archive_rewrite, archive_import=archive_import)
-        try:
-            result = await handle.wait()
-        except BaseException:
-            if handle.status().state != "failed":
-                self.blocked = True
-            raise
+    async def publish_background(self, run: RunRecord, event: OutboxEvent | None,
+                                 **options: Unpack[_WriteOptions]) -> OutboxEvent | None:
+        handle = self.stage_background(run, event, **options)
+        result = await self._confirmed(handle)
         if run.status == "unknown":
             self.blocked = True
-        return result  # type: ignore[no-any-return]
+        return result
 
     async def register_background_attachment(self, file: str, digest: str) -> None:
         await self.worker.enqueue_attachment(file, digest).wait()
@@ -536,8 +519,7 @@ class Conversation:
     async def deliver_background(self, session: Session, messages: list[dict[str, Any]]) -> None:
         async with self._checkpoint_lock:
             self._require_paired(session)
-            await self._commit(session, messages, self._accepted_inputs)
-            session.messages = messages
+            session.messages = await self._commit(session, messages)
 
     def current_agent_parent(self) -> ToolRef:
         parent = self.current_tool_ref()

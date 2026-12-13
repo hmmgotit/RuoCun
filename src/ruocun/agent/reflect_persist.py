@@ -24,8 +24,10 @@ class ReflectApplied(TypedDict):
 
 
 def reflectMemToCand(memory: ReflectMem, existing: Sequence[Memory], today: str, origin: str | None = None) -> Memory:
-    target = next((item for item in existing if memory.get("mergeInto")
-                   and (item.title == memory["mergeInto"] or item.name == slug(memory["mergeInto"]))), None)
+    target = None
+    if title := memory.get("mergeInto"):
+        name = slug(title)
+        target = next((item for item in existing if item.title == title or item.name == name), None)
     candidate = newMemory(name=target.name if target else slug(memory["title"]), title=memory["title"],
                           text=memory["text"], type=target.type if target else memory["type"], today=today,
                           confidence=memory.get("confidence"), source=memory.get("source"), origin=origin)
@@ -33,7 +35,8 @@ def reflectMemToCand(memory: ReflectMem, existing: Sequence[Memory], today: str,
 
 
 def _target(existing: Sequence[MemoryEntry], title: str) -> MemoryEntry | None:
-    return next((entry for entry in existing if entry.memory.title == title or entry.memory.name == slug(title)), None)
+    name = slug(title)
+    return next((entry for entry in existing if entry.memory.title == title or entry.memory.name == name), None)
 
 
 def _acknowledge(existing: list[MemoryEntry], entry: MemoryEntry, candidate: Memory) -> None:
@@ -85,9 +88,8 @@ async def applyConfirmed(confirmed: Sequence[str], existing: Sequence[MemoryEntr
 async def applyReflectResult(result: ReflectResult, store: MemoryStore, *, today: str,
                              origin: str | None = None, signal: Event | None = None) -> ReflectApplied:
     """由调用方为整段写入建立意图记录。个别写入失败也会向上报告，供恢复区分已确认和未确认状态。"""
-    existing = await store.load()
-    memories = [entry.memory for entry in existing]
-    added = merged = 0
+    memories = [entry.memory for entry in await store.load()]
+    applied: ReflectApplied = {"added": 0, "merged": 0, "corrections": [], "confirmed": 0}
     for memory in result["memories"]:
         if findSecrets(memory["text"]) or findSecrets(memory["title"]):
             raise ToolRejected("反思记忆包含凭据，未写入。")
@@ -96,10 +98,10 @@ async def applyReflectResult(result: ReflectResult, store: MemoryStore, *, today
         if scope == "knowledge":
             candidate = replace(candidate, origin=origin or projectIdOf(store.cwd))
         receipt = await store.upsert(scope, candidate, signal=signal)
-        if receipt.action == "updated":
-            merged += 1
-        else:
-            added += 1
-    corrections = await applyCorrections(result["corrections"], await store.load(), store, today, signal=signal)
-    confirmed = await applyConfirmed(result["confirmed"], await store.load(includeSuperseded=True), store, today, signal=signal)
-    return {"added": added, "merged": merged, "corrections": corrections, "confirmed": confirmed}
+        applied["merged" if receipt.action == "updated" else "added"] += 1
+    if result["corrections"]:
+        applied["corrections"] = await applyCorrections(result["corrections"], await store.load(), store, today, signal=signal)
+    if result["confirmed"]:
+        existing = await store.load(includeSuperseded=True)
+        applied["confirmed"] = await applyConfirmed(result["confirmed"], existing, store, today, signal=signal)
+    return applied

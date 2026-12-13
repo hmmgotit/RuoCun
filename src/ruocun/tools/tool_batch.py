@@ -12,8 +12,9 @@ import json
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AbstractContextManager, AsyncExitStack, nullcontext
+from contextlib import AbstractContextManager, AsyncExitStack, suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 from typing import Any, Protocol
@@ -24,6 +25,7 @@ from ..hooks.hooks import HookDecision, HookOutcome, HookRuntime, HookSpec, RunC
 from ..hooks.journal import HookOutcomeUnknown, hookJSON, runJournaledHooks
 from ..obs.backend import getObsMeta, getObsSession, observationScope
 from ..obs.wrap import wrapToolHandler
+from ..platform.process_tree import MXC_PSEC_HINT, ShellLaunchUnconfirmed
 from ..session.contract import ToolResult
 from ..session.messages import projectToolResult
 from .edit_file import editFileTool
@@ -39,6 +41,7 @@ from .write_file import writeFileTool
 _MAX_CONCURRENCY = 8
 _EFFECTS = {"write", "exec"}
 _CANCELLED = "Error: 本轮已取消，工具未执行。"
+_WAIT_SKIPPED = "Error: TaskWait 必须单独调用,本批未登记等待。"
 _PLAN_DENIED = "Error: 当前为只读规划模式，工具未执行。"
 _APPROVAL_INCOMPLETE = "Error: 权限确认未完成，此调用未执行。"
 _BARRIER_SKIPPED = "已跳过:本批前一个命令失败，为避免连锁错误未执行。请先处理上一个错误再重试。"
@@ -77,15 +80,12 @@ class BatchOutcome:
     shell_failures: dict[str, bool] = field(default_factory=dict)
 
     def failure_messages(self) -> list[str]:
-        failures = []
-        for message in self.messages:
-            content = message["content"]
-            failed = self.shell_failures.get(message["tool_call_id"])
-            if failed is None:
-                failed = looksFailed(content)
-            if failed:
-                failures.append(content)
-        return failures
+        return [message["content"] for message in self.messages
+                if _failed(message["content"], self.shell_failures.get(message["tool_call_id"]))]
+
+
+def _failed(content: str, shell_failed: bool | None) -> bool:
+    return looksFailed(content) if shell_failed is None else shell_failed
 
 
 def _message(call_id: str, text: str, image: ImageData | None = None) -> ChatMessage:
@@ -117,6 +117,7 @@ async def executeToolBatch(
     authorize: Authorize | None, authorize_batch: BatchAuthorize | None,
     call_scope: CallScope | None, permission_mode: Callable[[], str] | None,
 ) -> BatchOutcome:
+    ordered = calls
     # TaskWait 登记的是整个回合的等待。混合调用只执行同批的其余工具。
     if ctx.subagentDepth == 0 and len(calls) > 1 and any(name == "TaskWait" for _, name, _ in calls):
         from ..agent.background_runtime import currentWaitControl
@@ -125,13 +126,9 @@ async def executeToolBatch(
             control.rollback()
         if ctx.rollbackTaskWait is not None:
             ctx.rollbackTaskWait()
-        others = [call for call in calls if call[1] != "TaskWait"]
-        completed = await executeToolBatch(others, registry, ctx, approve=approve, journal=journal,
-                                           authorize=authorize, authorize_batch=authorize_batch,
-                                           call_scope=call_scope, permission_mode=permission_mode) if others else BatchOutcome([], False)
-        by_id = {message["tool_call_id"]: message for message in completed.messages}
-        return BatchOutcome([by_id.get(call_id, _message(call_id, "Error: TaskWait 必须单独调用,本批未登记等待。"))
-                             for call_id, _, _ in calls], completed.approval_incomplete, completed.shell_failures)
+        calls = [call for call in ordered if call[1] != "TaskWait"]
+        if not calls:
+            return BatchOutcome([_message(key, _WAIT_SKIPPED) for key, _, _ in ordered], False)
     ctx.currentImageData = None
     todo_missing = False
     if ctx.headless and ctx.todoWriteRequired and not ctx.todoWriteRequired.get("done"):
@@ -154,7 +151,6 @@ async def executeToolBatch(
     ready: dict[str, BatchCall] = {}
     approval_checks: dict[str, Callable[[], bool]] = {}
     arguments: dict[str, dict[str, Any]] = {}
-    invalid_exec: set[str] = set()
     failed_exec: set[str] = set()
     shell_failures: dict[str, bool] = {}
     hooks = ctx.toolHooks
@@ -162,12 +158,12 @@ async def executeToolBatch(
     post_hooks: dict[str, tuple[HookSpec, ...]] = {}
     hook_cwd = ctx.workspaceRoot
 
-    def hook_denied(call: BatchCall) -> str:
+    def denied(call: BatchCall, reason: str | None = None) -> str:
         if call.hook_decision != "deny":
-            return "Error: 权限拒绝此操作，工具未执行。"
+            return f"Error: 工具未执行。{reason}" if reason else "Error: 权限拒绝此操作，工具未执行。"
         assert hooks is not None
-        reason = hooks.redacted(pre_hooks[call.call_id].reason) or "权限被 hook 拒绝(deny)。"
-        return f"[被 hook 阻止] {reason}"
+        detail = hooks.redacted(pre_hooks[call.call_id].reason) or "权限被 hook 拒绝(deny)。"
+        return f"[被 hook 阻止] {detail}"
 
     async def audit(call: BatchCall, status: str) -> None:
         if hooks is not None and (call.call_id in pre_hooks or call.call_id in post_hooks):
@@ -220,14 +216,14 @@ async def executeToolBatch(
         except (ValueError, TypeError, KeyError) as exc:
             if tool is not None and decision == "deny":
                 denied_call = BatchCall(call_id, tool, raw, decision)
-                results[call_id] = _message(call_id, hook_denied(denied_call))
+                results[call_id] = _message(call_id, denied(denied_call))
                 await audit(denied_call, "hook-deny")
                 continue
             results[call_id] = _message(call_id, f"Error: 工具参数无效：{exc}")
             if tool is not None:
                 await audit(BatchCall(call_id, tool, raw, decision), "invalid")
                 if tool.capability == "exec":
-                    invalid_exec.add(call_id)
+                    failed_exec.add(call_id)
             continue
         if tool is None:
             results[call_id] = _message(call_id, "Error: 未注册的工具。")
@@ -237,17 +233,18 @@ async def executeToolBatch(
 
     journal_lock = asyncio.Lock()
 
-    async def dispatch(call: BatchCall) -> ChatMessage:
+    async def dispatch(call: BatchCall, *, file_group: bool) -> ChatMessage:
         call_id, tool, raw = call.call_id, call.tool, call.raw_args
         async with AsyncExitStack() as execution:
             token = currentApproval.set(approval_checks.get(call_id))
             execution.callback(currentApproval.reset, token)
-            execution.enter_context(call_scope() if call_scope is not None else nullcontext())
+            if call_scope is not None:
+                execution.enter_context(call_scope())
             if reason := stop_reason(tool):
                 return _message(call_id, reason)
             if call.hook_decision == "deny":
                 await audit(call, "hook-deny")
-                return _message(call_id, hook_denied(call))
+                return _message(call_id, denied(call))
             if authorize_batch is None:
                 try:
                     if approve is None:
@@ -266,39 +263,35 @@ async def executeToolBatch(
                     return _message(call_id, f"Error: {kind}拒绝此操作，工具未执行。")
 
             dispatch_ctx = ctx
-            if journal is not None and call_id in file_targets:
-                # 耐久存储要求副作用开始前所有旧意图已经结算。区外审批在排队之前完成。
-                target = file_targets[call_id]
-                try:
-                    absolute = await approvedPath(ctx, arguments[call_id]["path"], write=tool.capability == "write")
-                    if Path(absolute).resolve() != target:
-                        raise ToolRejected("文件审批期间目标已改变，工具未执行。")
-                except (OSError, ValueError, RuntimeError) as exc:
-                    return _message(call_id, f"Error: {exc}")
+            if journal is not None and file_group:
+                target = parallel_targets[call_id]
+                if target is not None:
+                    # 耐久存储要求副作用开始前所有旧意图已经结算。区外审批在排队之前完成。
+                    try:
+                        absolute = await approvedPath(ctx, arguments[call_id]["path"], write=tool.capability == "write")
+                        if Path(absolute).resolve() != target:
+                            raise ToolRejected("文件审批期间目标已改变，工具未执行。")
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        return _message(call_id, f"Error: {exc}")
 
-                async def same_approved_file(current: str) -> bool:
-                    return Path(current) == Path(absolute) and Path(current).resolve() == target
+                    async def same_approved_file(current: str) -> bool:
+                        return Path(current) == Path(absolute) and Path(current).resolve() == target
 
-                if call_scope is None:
-                    # 独立工具调用方没有本次授权缓存，绑定已批准的对象及读写动作。
-                    dispatch_ctx = (replace(ctx, approveExternalWrite=same_approved_file) if tool.capability == "write"
-                                    else replace(ctx, approveExternalRead=same_approved_file))
+                    if call_scope is None:
+                        # 独立工具调用方没有本次授权缓存，绑定已批准的对象及读写动作。
+                        dispatch_ctx = (replace(ctx, approveExternalWrite=same_approved_file) if tool.capability == "write"
+                                        else replace(ctx, approveExternalRead=same_approved_file))
                 await execution.enter_async_context(journal_lock)
                 if reason := stop_reason(tool):
                     return _message(call_id, reason)
-                if Path(absolute).resolve() != target:
+                if target is not None and Path(absolute).resolve() != target:
                     return _message(call_id, "Error: 等待执行期间文件目标已改变，工具未执行。")
-            elif journal is not None and call_id in journaled_remote_reads:
-                await execution.enter_async_context(journal_lock)
-                if reason := stop_reason(tool):
-                    return _message(call_id, reason)
             effect = _has_persistent_effect(tool)
             if journal is not None:
                 cached = await journal.intent(call_id, tool.name, raw, effect)
                 if cached is not None:
-                    shell_failed = cached.get("shellFailed") if isinstance(cached, dict) else None
-                    if isinstance(cached, ShellToolOutput):
-                        shell_failed = cached.failed
+                    shell_failed = (cached.get("shellFailed") if isinstance(cached, dict)
+                                    else cached.failed if isinstance(cached, ShellToolOutput) else None)
                     if type(shell_failed) is bool:
                         shell_failures[call_id] = shell_failed
                     message = projectToolResult(cached, call_id)
@@ -311,10 +304,7 @@ async def executeToolBatch(
                     journal, "file_evidence", None,
                 )
                 if file_evidence is not None and tool.handler in (writeFileTool.handler, editFileTool.handler):
-                    async def persist_file_evidence(evidence: dict[str, Any]) -> None:
-                        await file_evidence(call_id, evidence)
-
-                    dispatch_ctx = replace(dispatch_ctx, persistFileRecoveryEvidence=persist_file_evidence)
+                    dispatch_ctx = replace(dispatch_ctx, persistFileRecoveryEvidence=partial(file_evidence, call_id))
             image = None
             finished_handler = False
             if reason := stop_reason(tool) or ("Error: 审批期间权限已收紧，工具未执行。" if approvalChanged() else None):
@@ -327,7 +317,11 @@ async def executeToolBatch(
                 call_ctx = replace(dispatch_ctx, currentImageData=None, toolCallId=call_id) if tool.name == "Read" else dispatch_ctx
                 if tool.name in {"Grep", "Bash", "RemoteCheck"}:
                     call_ctx = replace(call_ctx, toolCallId=call_id)
-                if tool.name in {"Bash", "Monitor", "FetchLockedWheels", "PushBranch"}:
+                if tool.name == "Bash":
+                    # 该调用已拥有独立上下文，在审批结束时固定沙箱开关。
+                    call_ctx.sandboxEnabled = ctx.currentSandboxEnabled()
+                    call_ctx.sessionSandboxEnabled = None
+                elif tool.name in {"Monitor", "FetchLockedWheels", "PushBranch"}:
                     call_ctx = replace(call_ctx, sandboxEnabled=ctx.currentSandboxEnabled(), sessionSandboxEnabled=None)
                 started_at, trace_ok = time.monotonic(), False
                 try:
@@ -341,12 +335,8 @@ async def executeToolBatch(
                         result += "\n[hook 提示] " + hooks.redacted(pre.additional_context)
                     if tool.name == "Read":
                         image = call_ctx.currentImageData
-                    if call_id in shell_failures:
-                        failed = shell_failures[call_id]
-                        trace_ok = not failed
-                    else:
-                        failed = looksFailed(result)
-                        trace_ok = not failed and "被 hook 阻止" not in result
+                    failed = _failed(result, shell_failures.get(call_id))
+                    trace_ok = not failed and (call_id in shell_failures or "被 hook 阻止" not in result)
                 except ToolRejected as exc:
                     result = f"Error: {exc}"
                     failed = True
@@ -354,6 +344,8 @@ async def executeToolBatch(
                     if effect:
                         if isinstance(exc, UnknownToolOutcome):
                             raise
+                        if tool.name == "Bash" and type(exc) is ShellLaunchUnconfirmed and exc.mxc_psec_denied is True:
+                            raise UnknownToolOutcome("Shell 启动结果未确认，已停止。" + MXC_PSEC_HINT) from None
                         raise UnknownToolOutcome(
                             f"工具执行结果未确认（{type(exc).__name__}），已停止；请检查工作目录。"
                         ) from exc
@@ -361,12 +353,10 @@ async def executeToolBatch(
                     failed = True
                 finally:
                     if ctx.toolAudit is not None:
-                        try:
+                        with suppress(Exception):  # 审计失败时保留已经取得的工具结果，避免重放。
                             ctx.toolAudit.call(tool.name, tool.capability, trace_ok,
                                 (time.monotonic() - started_at) * 1000, raw,
                                 metadata={**getObsMeta(), "sessionId": getObsSession() or "", "toolCallId": call_id})
-                        except Exception:
-                            pass  # 审计失败时保留已经取得的工具结果，避免重放。
                 if tool.capability == "exec" and failed:
                     failed_exec.add(call_id)
             if journal is not None:
@@ -404,20 +394,18 @@ async def executeToolBatch(
                 results[call.call_id] = _message(call.call_id, _CANCELLED)
             elif not approved.get(call.call_id, False) or call.hook_decision == "deny":
                 reason = approved.reasons.get(call.call_id) if isinstance(approved, BatchDecisions) else None
-                text = f"Error: 工具未执行。{reason}" if reason and call.hook_decision != "deny" else hook_denied(call)
-                results[call.call_id] = _message(call.call_id, text)
+                results[call.call_id] = _message(call.call_id, denied(call, reason))
                 await audit(call, "hook-deny" if call.hook_decision == "deny" else "denied")
 
-    async def settle(groups: Sequence[Sequence[BatchCall]], *, authorize_each: bool = False) -> None:
+    async def settle(groups: Sequence[Sequence[BatchCall]], *, file_group: bool = False) -> None:
+        if not groups:
+            return
         failed = False
         pending = iter(groups)
 
         async def worker() -> None:
             nonlocal failed
-            while not failed:
-                group = next(pending, None)
-                if group is None:
-                    return
+            for group in pending:
                 try:
                     change_failed = False
                     for call in group:
@@ -426,19 +414,17 @@ async def executeToolBatch(
                         if change_failed:
                             results[call.call_id] = _message(call.call_id, "已跳过:前一个文件改动未完成，此操作依赖同一目标。")
                             continue
-                        if authorize_each:
+                        if file_group:
                             await authorize_group((call,))
                         if call.call_id not in results:
-                            results[call.call_id] = await dispatch(call)
-                        change_failed = (authorize_each and call.tool.capability == "write"
+                            results[call.call_id] = await dispatch(call, file_group=file_group)
+                        change_failed = (file_group and call.tool.capability == "write"
                                          and results[call.call_id]["content"].startswith("Error:"))
                 except BaseException:
                     failed = True
                     raise
 
-        if not groups:
-            return
-        workers = len(groups) if authorize_each else min(_MAX_CONCURRENCY, len(groups))
+        workers = len(groups) if file_group else min(_MAX_CONCURRENCY, len(groups))
         tasks = asyncio.gather(*(worker() for _ in range(workers)),
                                return_exceptions=True)
         try:
@@ -447,10 +433,8 @@ async def executeToolBatch(
             ctx.signal.set()
             # 取消后仍需等待已开始的工具及其存储回执，以便确认副作用。
             while not tasks.done():
-                try:
+                with suppress(asyncio.CancelledError):
                     await asyncio.shield(tasks)
-                except asyncio.CancelledError:
-                    pass
             raise
         errors = [outcome for outcome in settled if isinstance(outcome, BaseException)]
         # 审批失败只证明对应调用未开始，其他并行调用仍以各自结果为准。
@@ -464,19 +448,20 @@ async def executeToolBatch(
 
     async def run_ordered(ids: list[str]) -> None:
         nonlocal barrier_aborted
-        await authorize_group([ready[key] for key in ids if key in ready])
-        group: list[BatchCall] = []
+        if authorize_batch is not None:
+            await authorize_group([ready[key] for key in ids if key in ready])
+        group: list[tuple[BatchCall]] = []
         for call_id in ids:
-            if call_id in invalid_exec:
+            if call_id in failed_exec:
                 barrier_aborted = True
             if call_id not in ready or call_id in results:
                 continue
             call = ready[call_id]
             if not _has_persistent_effect(call.tool) and call_id not in post_hooks:
-                group.append(call)
+                group.append((call,))
                 continue
             # 先等待前面的并行工具全部收尾，再单独执行含持久副作用或事后钩子的调用。
-            await settle([(item,) for item in group])
+            await settle(group)
             group.clear()
             if reason := stop_reason(call.tool):
                 results[call_id] = _message(call_id, reason)
@@ -485,15 +470,15 @@ async def executeToolBatch(
             else:
                 await settle([(call,)])
                 barrier_aborted = barrier_aborted or call_id in failed_exec
-        await settle([(item,) for item in group])
+        await settle(group)
 
-    file_targets: dict[str, Path] = {}
-    remote_reads: set[str] = set()
+    # 文件目标按父子关系分组。None 表示远端读取，只有与文件同段时才单独排队。
+    parallel_targets: dict[str, Path | None] = {}
     if len(calls) > 1 and not (pre_hooks or post_hooks):
         for call in ready.values():
             # 这两个内置读取只接收模型已给出的查询/URL。可选的模型提取回调保留原有顺序。
             if (call.tool is webSearchTool or call.tool is fetchUrlTool and not arguments[call.call_id].get("prompt")):
-                remote_reads.add(call.call_id)
+                parallel_targets[call.call_id] = None
                 continue
             if call.tool.handler not in (readFileTool.handler, writeFileTool.handler, editFileTool.handler):
                 continue
@@ -505,42 +490,43 @@ async def executeToolBatch(
             except (OSError, ValueError, RuntimeError):
                 continue
             if not {".ruocun", ".git"}.intersection(part.casefold() for part in target.parts):
-                file_targets[call.call_id] = target
+                parallel_targets[call.call_id] = target
 
     incomplete = False
-    independent = file_targets.keys() | remote_reads
-    journaled_remote_reads: set[str] = set()
     try:
-        for bounded, sequence in groupby((key for key, _, _ in calls), key=independent.__contains__):
+        call_ids = (key for key, _, _ in calls)
+        segments = groupby(call_ids, key=parallel_targets.__contains__) if parallel_targets else ((False, call_ids),)
+        for bounded, sequence in segments:
             ids = list(sequence)
-            if not bounded or not any(key in file_targets for key in ids):
+            targets = {file for key in ids if (file := parallel_targets[key]) is not None} if bounded else None
+            if not targets:
                 await run_ordered(ids)
                 continue
-            journaled_remote_reads.update(remote_reads.intersection(ids))
-            targets = {file_targets[key] for key in ids if key in file_targets}
             groups: dict[Path | None, list[BatchCall]] = {}
             for key in ids:
                 call = ready[key]
                 if barrier_aborted and _has_persistent_effect(call.tool):
                     results[key] = _message(key, _BARRIER_SKIPPED)
                     continue
-                if key in remote_reads:
-                    # 共同的远端读取按提交顺序处理；其审批与本地文件分开。
-                    groups.setdefault(None, []).append(call)
-                    continue
-                target = file_targets[key]
-                # 相同目标及其父子路径按原顺序处理；不透明工具两侧保持整体顺序。
-                root = next((parent for parent in reversed(target.parents) if parent in targets), target)
+                root = parallel_targets[key]
+                if root is not None and len(targets) > 1:
+                    # 相同目标及其父子路径按原顺序处理；不透明工具两侧保持整体顺序。
+                    root = next((parent for parent in reversed(root.parents) if parent in targets), root)
                 groups.setdefault(root, []).append(call)
             # 只给实际文件 I/O 分配并发名额，等待终端回答的路径不占它。
             token = fileIOSlots.set(asyncio.Semaphore(_MAX_CONCURRENCY))
             try:
-                await settle(tuple(groups.values()), authorize_each=True)
+                await settle(tuple(groups.values()), file_group=True)
             finally:
                 fileIOSlots.reset(token)
     except _ApprovalIncomplete:
         incomplete = True
         for call_id, _, _ in calls:
-            results.setdefault(call_id, _message(call_id, _APPROVAL_INCOMPLETE))
+            if call_id not in results:
+                results[call_id] = _message(call_id, _APPROVAL_INCOMPLETE)
 
-    return BatchOutcome([results[call_id] for call_id, _, _ in calls], incomplete, shell_failures)
+    messages = [results[key] for key, _, _ in calls]
+    if ordered is not calls:
+        by_id = {message["tool_call_id"]: message for message in messages}
+        messages = [by_id[key] if key in by_id else _message(key, _WAIT_SKIPPED) for key, _, _ in ordered]
+    return BatchOutcome(messages, incomplete, shell_failures)

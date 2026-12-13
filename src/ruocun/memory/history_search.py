@@ -44,129 +44,43 @@ class HistoryHit:
 
 
 def _make_chunks(
-    rows: tuple[HistoryRow, ...],
-) -> tuple[list[Chunk], dict[str, list[HistoryRow]]]:
+    store: HistoryStore, rows: tuple[HistoryRow, ...], *, documents_only: bool = False,
+) -> tuple[list[Chunk], dict[str, list[HistoryRow]], dict[str, str], dict[str, str]]:
+    """Bind vector documents to their exact source row while slicing it."""
+    references: dict[str, str] = {}
+    documents: dict[str, str] = {}
     chunks: list[Chunk] = []
     messages: dict[str, list[HistoryRow]] = {}
     first_user: dict[str, str] = {}
     for index, row in enumerate(rows):
-        message = stable_id(
-            "history-message", str(row.workspace), row.session_id, row.message_id
-        )
-        messages.setdefault(message, []).append(row)
-        if row.role == "user":
-            kind = (
-                "issue_prompt"
-                if first_user.setdefault(row.session_id, row.message_id)
-                == row.message_id
-                else "unknown"
+        if not documents_only:
+            message = stable_id(
+                "history-message", str(row.workspace), row.session_id, row.message_id
             )
-        elif row.role == "assistant":
-            kind = "tool_call" if row.kind == "tool_call" else "assistant_text"
-        else:
-            kind = _TOOL_KINDS.get(row.role, "unknown")
-        for ordinal, (start, end) in enumerate(
-            chunk_spans(
-                row.text,
-                _CONFIG.chunk_units,
-                _CONFIG.overlap_units,
-                _CONFIG.max_chunk_chars,
-            )
-        ):
+            messages.setdefault(message, []).append(row)
+            if row.role == "user":
+                first = first_user.setdefault(row.session_id, row.message_id)
+                kind = "issue_prompt" if first == row.message_id else "unknown"
+            elif row.role == "assistant":
+                kind = "tool_call" if row.kind == "tool_call" else "assistant_text"
+            else:
+                kind = _TOOL_KINDS.get(row.role, "unknown")
+        spans = chunk_spans(row.text, _CONFIG.chunk_units, _CONFIG.overlap_units, _CONFIG.max_chunk_chars)
+        for ordinal, (start, end) in enumerate(spans):
             left, right = row.start + start, row.start + end
-            chunks.append(
-                {
-                    "chunk_id": stable_id(
-                        "chunk", message, left, right, PROFILE_VERSION
-                    ),
-                    "message_id": message,
-                    "start_char": left,
-                    "end_char": right,
-                    "raw_content": row.text[start:end],
-                    "ordinal": ordinal,
-                    "message_index": index,
-                    "ingest_seq": 1,
-                    "role": row.role,
-                    "kind": kind,
-                    "timestamp_ms": row.timestamp_ms,
-                }
-            )
-    return chunks, messages
-
-
-def _vector_documents(
-    store: HistoryStore,
-    chunks: list[Chunk],
-    messages: dict[str, list[HistoryRow]],
-) -> tuple[dict[str, str], dict[str, str]]:
-    references: dict[str, str] = {}
-    documents: dict[str, str] = {}
-    for chunk in chunks:
-        start, end = chunk["start_char"], chunk["end_char"]
-        row = next(
-            row
-            for row in messages[chunk["message_id"]]
-            if row.start <= start and row.end >= end
-        )
-        ref = store.reference(row, start, end)
-        references[chunk["chunk_id"]] = ref
-        documents[ref] = chunk["raw_content"]
-    return references, documents
-
-
-def _search(
-    store: HistoryStore,
-    chunks: list[Chunk],
-    messages: dict[str, list[HistoryRow]],
-    query: str,
-    limit: int,
-    *,
-    include_superseded: bool,
-    vectors: dict[str, list[float]],
-    query_vector: list[float],
-) -> list[HistoryHit]:
-    hits = rank_sources(
-        chunks,
-        query,
-        limit,
-        _CONFIG,
-        vectors=vectors,
-        query_vector=query_vector,
-        dense_threshold=float("-inf") if include_superseded else 0.84,
-        text_behavior={
-            identity: message_behavior(
-                rows[0].role, rows[0].kind, "\n".join(row.text for row in rows)
-            )
-            for identity, rows in messages.items()
-        },
-    )
-    result = []
-    for hit, (identity, start, end) in hits:
-        row = next(
-            row for row in messages[identity] if row.start <= start and row.end >= end
-        )
-        ref = store.reference(row, start, end)
-        current = store.read(ref, context=0)
-        if current is None or (
-            current.superseded_by is not None and not include_superseded
-        ):
-            continue
-        if current.text != body(hit.content):
-            continue
-        result.append(
-            HistoryHit(
-                ref,
-                row.workspace,
-                row.session_id,
-                row.message_id,
-                row.role,
-                start,
-                end,
-                current.text,
-                current.superseded_by,
-            )
-        )
-    return result
+            ref = store.reference(row, left, right)
+            documents[ref] = row.text[start:end]
+            if documents_only:
+                continue  # 重建只用签名和原文，不建检索所需的片段和反向映射。
+            identity = stable_id("chunk", message, left, right, PROFILE_VERSION)
+            references[identity] = ref
+            chunks.append(Chunk(
+                chunk_id=identity, message_id=message,
+                start_char=left, end_char=right, raw_content=documents[ref],
+                ordinal=ordinal, message_index=index, ingest_seq=1,
+                role=row.role, kind=kind, timestamp_ms=row.timestamp_ms,
+            ))
+    return chunks, messages, references, documents
 
 
 async def search_history(
@@ -186,14 +100,9 @@ async def search_history(
         return []
     store = HistoryStore(project)
     rows = await asyncio.to_thread(store.rows, source)
-    visible = (
-        rows
-        if include_superseded
-        else tuple(row for row in rows if row.superseded_by is None)
-    )
-    if not visible:
-        return []
-    return await _rank_rows(project, store, visible, query, limit, source=source,
+    if not include_superseded:
+        rows = tuple(row for row in rows if row.superseded_by is None)
+    return await _rank_rows(store, rows, query, limit, source=source,
                             include_superseded=include_superseded, allow_remote=allow_remote)
 
 
@@ -205,10 +114,10 @@ async def recall_task_history(project: ProjectMemory, text: str, session: str) -
     store = HistoryStore(project)
     rows = await asyncio.to_thread(store.rows, complete_turns=True)
     visible, query = await asyncio.to_thread(task_history_sources, rows, query, session)
-    if not visible:
-        return ""
-    hits = await _rank_rows(project, store, visible, query, 2, source=None,
+    hits = await _rank_rows(store, visible, query, 2, source=None,
                             include_superseded=False, allow_remote=True)
+    if not hits:
+        return ""
     search = identifier_matcher(query)
     for hit in hits:
         match = search(hit.text) if search else None
@@ -220,33 +129,45 @@ async def recall_task_history(project: ProjectMemory, text: str, session: str) -
 
 
 async def _rank_rows(
-    project: ProjectMemory, store: HistoryStore, visible: tuple[HistoryRow, ...], query: str, limit: int,
+    store: HistoryStore, visible: tuple[HistoryRow, ...], query: str, limit: int,
     *, source: Path | None, include_superseded: bool, allow_remote: bool,
 ) -> list[HistoryHit]:
-    chunks, messages = await asyncio.to_thread(_make_chunks, visible)
-    refs, documents = await asyncio.to_thread(
-        _vector_documents, store, chunks, messages
-    )
+    if not visible:
+        return []
+    chunks, messages, refs, documents = await asyncio.to_thread(_make_chunks, store, visible)
     embeddings, query_vector = await history_vectors(
-        project,
-        store,
-        source,
-        documents,
-        query,
-        timeout=4.0 if include_superseded else 0.40,
-        allow_remote=allow_remote,
+        store.project, store, source, documents, query,
+        timeout=4.0 if include_superseded else 0.40, allow_remote=allow_remote,
     )
-    vectors = {
-        chunk_id: embeddings[ref] for chunk_id, ref in refs.items() if ref in embeddings
-    }
-    return await asyncio.to_thread(
-        _search,
-        store,
-        chunks,
-        messages,
-        query,
-        limit,
-        include_superseded=include_superseded,
-        vectors=vectors,
-        query_vector=query_vector,
-    )
+    vectors = {key: embeddings[ref] for key, ref in refs.items() if ref in embeddings}
+
+    def select() -> list[HistoryHit]:
+        hits = rank_sources(
+            chunks,
+            query,
+            limit,
+            _CONFIG,
+            vectors=vectors,
+            query_vector=query_vector,
+            dense_threshold=float("-inf") if include_superseded else 0.84,
+            text_behavior={
+                identity: message_behavior(
+                    rows[0].role, rows[0].kind, "\n".join(row.text for row in rows)
+                )
+                for identity, rows in messages.items()
+            },
+        )
+        result = []
+        for hit, (identity, start, end) in hits:
+            row = next(
+                row for row in messages[identity] if row.start <= start and row.end >= end
+            )
+            ref = store.reference(row, start, end)
+            current = store.read(ref, context=0)
+            if (current is not None and (include_superseded or current.superseded_by is None)
+                    and current.text == body(hit.content)):
+                result.append(HistoryHit(ref, row.workspace, row.session_id, row.message_id, row.role,
+                                         start, end, current.text, current.superseded_by))
+        return result
+
+    return await asyncio.to_thread(select)

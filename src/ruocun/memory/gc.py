@@ -6,7 +6,7 @@ from datetime import date, timedelta
 from threading import Event
 
 from ..tools.types import ToolRejected
-from .audit import daysBetween, retention
+from .audit import _lowValueUser, daysBetween, retention
 from .store import MemoryStore
 from .types import Memory, Scope
 
@@ -38,9 +38,7 @@ def shouldPrune(memory: Memory, today: str, *, provisionalDays: float = 7) -> bo
         return True
 
     confidence = memory.confidence if memory.confidence is not None else 1
-    low_value_user = (memory.type == "user" and confidence < 0.5
-                      and memory.uses == 0 and memory.importance < 6)
-    if memory.type == "feedback" or (memory.type == "user" and not low_value_user):
+    if memory.type == "feedback" or (memory.type == "user" and not _lowValueUser(memory)):
         return False
     if memory.importance >= 6:
         return False

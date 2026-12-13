@@ -6,18 +6,13 @@
 from __future__ import annotations
 
 import json
-import os
 import socket
-import threading
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Mapping, cast
+from typing import Any, Mapping
 
+from .chat_demo import DemoServer, demo_options
 from .client import client, responses
-from .client.types import StreamChatOptions
-from .config import compat, credential, env_file, profiles_store
-from .prompt import system_prompt
 
 
 class ResponsesDemoError(RuntimeError):
@@ -78,38 +73,13 @@ def _encode_responses_sse(events: list[dict[str, Any]]) -> bytes:
     return "".join(parts).encode("utf-8")
 
 
-class _ResponsesHandler(BaseHTTPRequestHandler):
-    def do_POST(self) -> None:  # noqa: N802
-        length = int(self.headers.get("Content-Length", "0"))
-        raw_body = self.rfile.read(length) if length else b""
-        server = cast("SyntheticResponsesServer", self.server)
-        try:
-            parsed: Any = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            parsed = None
-        server.captured.append({"path": self.path, "body": parsed})
-        turn = len(server.captured)  # 回合从 1 开始编号，与服务端已收到的请求数量对齐。
-        data = server.sse_bytes(turn)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        for i in range(0, len(data), 17):
-            self.wfile.write(data[i:i + 17])
-            self.wfile.flush()
-
-    def log_message(self, format: str, *args: Any) -> None:
-        return
-
-
-class SyntheticResponsesServer(ThreadingHTTPServer):
-    """在回环地址和临时端口启动合成 Responses 服务。"""
-
-    daemon_threads = True
-
+class SyntheticResponsesServer(DemoServer):
     def __init__(self, turns: list[list[dict[str, Any]]]) -> None:
-        super().__init__(("127.0.0.1", 0), _ResponsesHandler)
+        super().__init__(17)
         self.turns = turns
-        self.captured: list[dict[str, Any]] = []
+
+    def payload(self, turn: int) -> bytes:
+        return self.sse_bytes(turn)
 
     def sse_bytes(self, turn: int) -> bytes:
         events = self.turns[min(turn - 1, len(self.turns) - 1)]
@@ -127,13 +97,7 @@ def _loopback_transport(port: int) -> client.Transport:
             local_url, data=body, headers=headers, method="POST",
         )
         with urllib.request.urlopen(request, timeout=30) as response:
-            pieces: list[bytes] = []
-            while True:
-                piece = response.read(4096)
-                if not piece:
-                    break
-                pieces.append(piece)
-            raw = b"".join(pieces)
+            raw = response.read()
             status = int(response.status)
         chunks = [raw[i:i + 17] for i in range(0, len(raw), 17)]
         return client.HttpResponse(status, {}, tuple(chunks))
@@ -148,78 +112,26 @@ def run_responses_demo(
     environ: Mapping[str, str] | None = None,
     model_override: str | None = None,
 ) -> dict[str, Any]:
-    root = Path(config_dir).resolve()
-    env: dict[str, str] = dict(os.environ if environ is None else environ)
-
-    # 演示只读显式传入的合成账户目录，并用内存凭据库承接密钥查询。
-    env_file.applyDotenv(root / ".env", env)
-    config = profiles_store.loadProfiles(root / "config.json")
-    store = credential.MemoryKeychain()
-    resolved = credential.resolveCredential(config, store)
-    if resolved is None:
-        raise ResponsesDemoError(
-            "缺少有效凭据：激活 profile 无内联 key，且未配置可用的合成 keyRef")
-
-    model = model_override or resolved["model"]
-    # 路由必须实际命中 Responses，避免以 Chat 路径的数据误作演示结果。
-    if not responses.usesResponses(resolved["baseUrl"], model):
-        raise ResponsesDemoError(
-            "配置未命中 Responses 路由判据：需 https://api.openai.com/v1 + gpt-6 模型")
-
-    system_text = system_prompt.buildSystemPrompt({
-        "modelId": model,
-        "toolSummaries": "- Read:读取文件",
-        "cwd": str(root),
-        "platform": "win32",
-        "interactive": False,
-    })
-
+    env, resolved, opts = demo_options(config_dir, [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,test"}},
+    ], environ, model_override, ResponsesDemoError, require_responses=True)
+    model = opts["model"]
     turns = _turn_events()
     server = SyntheticResponsesServer(turns)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with server.serving() as thread:
         port = int(server.server_address[1])
         transport = _loopback_transport(port)
-        base_url = resolved["baseUrl"]
-        reasoning_effort = compat.reasoning_effort(env)
-        messages1: list[dict[str, Any]] = [
-            {"role": "system", "content": system_text},
-            {"role": "user", "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,test"}},
-            ]},
-        ]
-        opts1: StreamChatOptions = {
-            "baseUrl": base_url, "apiKey": resolved["key"], "model": model,
-            "messages": messages1, "tools": _TOOLS,
-            "extra": {"reasoning_effort": reasoning_effort},
-        }
-        first = client.streamChat(opts1, transport=transport, env=env)
-
-        # 用第一轮回复的响应项和工具调用，加上工具结果构造下一轮请求。
-        messages2: list[dict[str, Any]] = [
-            *messages1, first.message,
-            {"role": "tool", "tool_call_id": "call_1", "content": "文件内容"},
-        ]
-        opts2: StreamChatOptions = {
-            "baseUrl": base_url, "apiKey": resolved["key"], "model": model,
-            "messages": messages2,
-            "extra": {"reasoning_effort": reasoning_effort},
-        }
-        second = client.streamChat(opts2, transport=transport, env=env)
-
+        first = client.streamChat({**opts, "tools": _TOOLS}, transport=transport, env=env)
+        # 第二次请求保留第一轮的响应项和工具结果，不再提供工具。
+        opts["messages"] = [*opts["messages"], first.message,
+                            {"role": "tool", "tool_call_id": "call_1", "content": "文件内容"}]
+        second = client.streamChat(opts, transport=transport, env=env)
+        results = first, second
         captured = list(server.captured)
-        wire_ok = (
-            len(captured) == 2
-            and all(c.get("path") == "/responses" for c in captured)
-            and captured[0].get("body") == first.request_body
-            and captured[1].get("body") == second.request_body
-        )
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+        wire_ok = len(captured) == len(results) and all(
+            entry.get("path") == "/responses" and entry.get("body") == result.request_body
+            for entry, result in zip(captured, results, strict=True))
     try:
         socket_fileno = server.socket.fileno()
     except OSError:
@@ -240,16 +152,12 @@ def run_responses_demo(
         },
         "answer": second.message.get("content"),
         # 保留服务端接到的请求体，便于核对编码后的内容。
-        "request_golden": [first.request_body, second.request_body],
+        "request_golden": [result.request_body for result in results],
         # 保留服务端发出的事件序列，便于核对协议输入。
         "responses_events_golden": turns,
         # 保留客户端转换后的事件，便于查看统一接口的解析结果。
-        "event_golden": [
-            {"deltas": first.deltas, "finish_reason": first.finish_reason,
-             "usage": first.usage, "message": first.message},
-            {"deltas": second.deltas, "finish_reason": second.finish_reason,
-             "usage": second.usage, "message": second.message},
-        ],
+        "event_golden": [{"deltas": result.deltas, "finish_reason": result.finish_reason,
+                          "usage": result.usage, "message": result.message} for result in results],
         "server_captured": captured,
         "wire_request_validated": wire_ok,
         "configured_base_url": resolved["baseUrl"],

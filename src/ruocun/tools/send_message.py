@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
 
-from .schema import objectSchema
-from .types import Tool, ToolContext
+from ..utf16 import utf16_clip, utf16_slice
+from .schema import parameter
+from .types import ToolArgs, ToolContext, builtinTool
 
 
-async def _handle(args: dict[str, Any], ctx: ToolContext) -> str:
+async def _handle(args: ToolArgs, ctx: ToolContext) -> str:
     parts = [args["message"]]
     for path in args.get("attachments", []):
         absolute = Path(path)
@@ -18,15 +18,12 @@ async def _handle(args: dict[str, Any], ctx: ToolContext) -> str:
             absolute = Path(ctx.cwd or ctx.workspaceRoot) / absolute
         try:
             content = (await asyncio.to_thread(absolute.read_bytes)).decode("utf-8", errors="replace")
-            encoded = content.encode("utf-16-le", errors="surrogatepass")
-            excerpt = encoded[:8000].decode("utf-16-le", errors="surrogatepass")
-            suffix = "\n…(已截断)" if len(encoded) > 8000 else ""
-            parts.append(f"\n---\n附件:{Path(path).name}\n```\n{excerpt}{suffix}\n```")
+            excerpt = utf16_clip(content, 4000, "\n…(已截断)")
+            parts.append(f"\n---\n附件:{Path(path).name}\n```\n{excerpt}\n```")
         except (OSError, ValueError):
             parts.append(f"\n(附件 {path} 读取失败)")
     if args["status"] == "proactive" and ctx.notifyUser is not None:
-        preview = args["message"].encode("utf-16-le", errors="surrogatepass")[:200]
-        ctx.notifyUser(preview.decode("utf-16-le", errors="surrogatepass"))
+        ctx.notifyUser(utf16_slice(args["message"], 100))
     return "\n".join(parts)
 DESCRIPTION = (
     "发送用户可见的 Markdown 消息，可附工作区文件路径。回复当前问题用 status=normal；主动汇报进展或阻塞用 status=proactive。"
@@ -38,14 +35,12 @@ DESCRIPTION_EN = (
 )
 
 
-sendMessageTool = Tool(
-    name="SendUserMessage", description=DESCRIPTION, descriptionEn=DESCRIPTION_EN,
-    capability="plan", handler=_handle,
-    schema=objectSchema({
-        "message": {"type": "string", "description": "要发给用户的消息(支持 markdown)"},
+sendMessageTool = builtinTool(
+    "SendUserMessage", "plan", _handle, DESCRIPTION, DESCRIPTION_EN,
+    {
+        "message": parameter("string", "要发给用户的消息(支持 markdown)"),
         "attachments": {"type": "array", "items": {"type": "string"},
                         "description": "要附带的文件路径(绝对或相对工作区根)"},
-        "status": {"type": "string", "enum": ["normal", "proactive"],
-                   "description": "'normal'=回复;'proactive'=主动推送"},
-    }, ["message", "status"]),
+        "status": parameter("string", "'normal'=回复;'proactive'=主动推送", enum=["normal", "proactive"]),
+    }, required=["message", "status"],
 )

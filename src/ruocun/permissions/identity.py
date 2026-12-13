@@ -4,6 +4,7 @@ import hashlib
 import json
 from collections.abc import Iterable
 
+from ..json_codec import readJson
 from .rules import CallIdentity, parseRule
 
 _MAP = {"Bash": ("Bash", "command"), "Read": ("Read", "path"), "Edit": ("Edit", "path"),
@@ -19,10 +20,6 @@ def deniedToolNames(deny: Iterable[str]) -> set[str]:
     return (denied - _MAP.keys()) | {name for name, (tool, _) in _MAP.items() if tool in denied}
 
 
-def _rejectConstant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant: {value}")
-
-
 def toCcIdentity(toolName: str, argsJson: str) -> CallIdentity | None:
     if toolName.startswith("mcp__"):
         return {"ccTool": toolName, "value": ""}
@@ -30,7 +27,7 @@ def toCcIdentity(toolName: str, argsJson: str) -> CallIdentity | None:
         return None
     tool, argument = _MAP[toolName]
     try:
-        args = json.loads(argsJson, parse_constant=_rejectConstant)
+        args = readJson(argsJson)
     except ValueError:
         args = {}
     value = args.get(argument) if isinstance(args, dict) else None
@@ -42,7 +39,7 @@ def rememberRule(toolName: str, argsJson: str, scope: str | None = None) -> str 
         if scope is None:
             return None
         try:
-            arguments = json.loads(argsJson, parse_constant=_rejectConstant)
+            arguments = readJson(argsJson)
         except ValueError:
             return None
         bound = json.dumps([scope, arguments], ensure_ascii=True, sort_keys=True, separators=(",", ":"))
