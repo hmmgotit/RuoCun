@@ -519,3 +519,109 @@ def test_protected_edit_rolls_back_when_authorization_changes_before_commit(tmp_
     with pytest.raises(EditVersionChanged):
         replaceVersionedFile(target, identity, b"verified source", b"merged content", lambda: next(permissions))
     assert target.read_bytes() == b"verified source"
+
+
+@pytest.mark.parametrize("with_draft,changed_tools,child", [(False, False, False), (True, False, False),
+    (True, True, False), pytest.param(True, False, True, id="child"),
+    pytest.param("repeated", False, False, id="repeated")])
+def test_recovery262_reopens_after_model_process_exit(tmp_path, with_draft, changed_tools, child):
+    home, project = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    requests = []
+    crash_at = 2 if with_draft else 1
+    marker = project / "exit-synthetic"
+    main_busy = threading.Event()
+    child_requests = []
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if child and len(requests) == 1:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                agent = {"index":0,"id":"launch","type":"function","function":{"name":"Agent",
+                         "arguments":json.dumps({"task":"synthetic child work","background":True})}}
+                frame = {"choices":[{"delta":{"tool_calls":[agent]}, "finish_reason":"tool_calls"}]}
+                self.wfile.write(("data: "+json.dumps(frame)+"\n\ndata: [DONE]\n\n").encode())
+                return
+            is_child = child and any(m.get("content") == "synthetic child work" for m in requests[-1]["messages"])
+            if is_child:
+                child_requests.append(requests[-1])
+            if child and not is_child and not marker.exists():
+                main_busy.set()
+                threading.Event().wait(4)
+                return
+            if (not child and len(requests) == crash_at) or (is_child and len(child_requests) == 2) or (
+                    with_draft == "repeated" and len(requests) > crash_at):
+                if child:
+                    main_busy.wait(3)
+                marker.touch()
+                threading.Event().wait(0.5)
+                return
+            cut = len(child_requests) == 1 if child else len(requests) < crash_at
+            text, finish = ("class Demo", "length") if cut else ("class Demo {}", "stop")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            frame = {"choices":[{"delta":{"content":text},"finish_reason":finish}]}
+            self.wfile.write(("data: " + json.dumps(frame) + "\n\ndata: [DONE]\n\n").encode())
+
+    env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT") if k in os.environ}
+    env.update(HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
+               TEMP=str(tmp_path), TMP=str(tmp_path), RUOCUN_LANG="zh")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        config = home / "config.json"
+        config.write_text(json.dumps({"version":2,"activeProfile":"synthetic","profiles":{"synthetic":{
+            "provider":"deepseek","key":"local-fixture-key-927","model":"synthetic-recovery",
+            "baseUrl":f"http://127.0.0.1:{server.server_port}/v1"}}}), encoding="utf-8")
+        args = ["--config", str(config), "--cwd", str(project), "--no-memory", "--no-skills", "--no-hooks",
+                "--no-mcp", "--permission-mode", "bypassPermissions"]
+        base = [sys.executable, "-I", "-X", "utf8"]
+        crash = """
+import os, runpy, threading, time
+def crash():
+    while not os.path.exists('exit-synthetic'):
+        time.sleep(.02)
+    os._exit(37)
+threading.Thread(target=crash, daemon=True).start()
+runpy.run_module('ruocun', run_name='__main__')
+"""
+        def cli(arguments, text):
+            return subprocess.run(base + arguments, cwd=project, env=env, input=text,
+                                  capture_output=True, encoding="utf-8", timeout=30)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            first = cli(["-c", crash, *args, *(["--no-web"] if changed_tools else [])], "生成 class Demo\n")
+            assert first.returncode == 37, first.stderr + first.stdout
+            path, = (home / ".ruocun" / "sessions").glob("*/*/session.db")
+            start = ["-m", "ruocun", *args, "--continue", path.parent.name]
+            if with_draft == "repeated":
+                for _ in range(3):
+                    marker.unlink()
+                    again = cli(["-c", crash, *start[2:]], "/exit\n")
+                    assert again.returncode == 37, again.stdout + again.stderr
+                limited = cli(start, "/exit\n")
+                assert len(requests) == 5 and "class Demo" in limited.stdout and "上限" in limited.stdout
+                return
+            resumed = cli(start, "/exit\n")
+            if child:
+                assert len(child_requests) == 3, resumed.stderr + resumed.stdout
+                assert child_requests[-1]["messages"][-1]["content"].endswith("class Demo")
+                assert resumed.returncode == 0
+                return
+            if changed_tools:
+                assert len(requests) == crash_at
+                return
+            assert resumed.returncode == 0 and len(requests) == crash_at + 1, resumed.stderr + resumed.stdout
+            if with_draft:
+                assert requests[-1]["messages"][-1]["content"].endswith("class Demo")
+            assert "class Demo {}" in resumed.stdout
+            assert cli(start, "/exit\n").returncode == 0 and len(requests) == crash_at + 1
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)

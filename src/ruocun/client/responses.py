@@ -24,6 +24,13 @@ _ASTRA_SOL = re.compile(r"astra|6\.1-sol")
 _MAX_OUTPUT_TOKENS = 128_000
 
 
+def incomplete_reason(response: dict[str, Any]) -> str:
+    reason = _object(response.get("incomplete_details")).get("reason")
+    if reason in ("max_output_tokens", "max_tokens", "length"):
+        return "length"
+    return "content_filter" if reason == "content_filter" else "incomplete"
+
+
 def usesResponses(baseUrl: str, model: str) -> bool:
     """官方 v1 端点与 GPT-6 前缀同时满足时走 Responses。"""
     return baseUrl.rstrip("/") == "https://api.openai.com/v1" and bool(_GPT6.match(model))
@@ -92,6 +99,11 @@ def responsesMessage(output: list[dict[str, Any]]) -> dict[str, Any]:
         result["tool_calls"] = calls
     result["responseItems"] = reasoning
     return result
+
+
+def has_refusal(items: list[dict[str, Any]]) -> bool:
+    return any(part.get("type") == "refusal" or part.get("refusal")
+               for item in _objects(items) for part in _objects(item.get("content")))
 
 
 def _output(
@@ -180,6 +192,10 @@ def _expand(frame: _Frame) -> dict[str, Any]:
     return {"choices": [{"delta": {key: value}}]}
 
 
+class ResponsesDisconnected(ResponsesStreamError):
+    retryableStatus = True
+
+
 class ResponsesToChat:
     """把 Responses SSE 增量转为 Chat SSE 帧。字节解码、CRLF 和空行分帧复用 SSEStreamParser，输出可交给原有 Chat 累积器。"""
 
@@ -210,7 +226,7 @@ class ResponsesToChat:
                 for frame in frames[start:]:
                     _chatFrame(_expand(frame))
         if chunk is None and not self._completed:
-            raise ResponsesStreamError("Responses stream closed unexpectedly")
+            raise ResponsesDisconnected("Responses stream closed unexpectedly")
         return map(_expand, frames)
 
     def _call(self, frames: list[_Frame], index: int, item: dict[str, Any]) -> None:
@@ -251,7 +267,10 @@ class ResponsesToChat:
                 raise TypeError(f'can only concatenate str (not "{type(delta).__name__}") to str')
             self._calls[index] += len(delta)
             frames.append((index, delta))
-        elif etype in ("response.output_text.delta", "response.refusal.delta"):
+        elif etype == "response.refusal.delta":
+            self._had_text = True
+            frames.append(("refusal", delta))
+        elif etype == "response.output_text.delta":
             self._had_text = True
             frames.append(delta if isinstance(delta, str) else ("content", delta))
         elif etype == "response.reasoning_summary_text.delta":
@@ -269,7 +288,8 @@ class ResponsesToChat:
             usage_raw = data.get("usage")
             if isinstance(usage_raw, dict):
                 final["usage"] = responsesUsage(usage_raw)
-            finish = ("length" if etype == "response.incomplete"
+            finish = ("content_filter" if has_refusal(items)
+                      else incomplete_reason(data) if etype == "response.incomplete"
                       else "tool_calls" if self._calls else "stop")
             final["choices"] = [{"delta": {}, "finish_reason": finish}]
             frames.append(final)

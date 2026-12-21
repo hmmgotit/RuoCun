@@ -100,6 +100,10 @@ class ModelRecovery:
             self._notice(f"[限流,等待 {max(0, ms) / 1000:g}s 后用当前模型重试…]")
         return await self._retry_delay(ms)
 
+    async def wait_for_network(self, attempts: int) -> _Stop | None:
+        base = _retry_setting("HARD_RETRY_DELAY_MS", 1000, self._env)
+        return await self._retry_delay(min(base * 2**attempts, 30000))
+
     async def recover_unavailable(self) -> _Stop | None:
         if not self._generic_retried:
             self._generic_retried = True

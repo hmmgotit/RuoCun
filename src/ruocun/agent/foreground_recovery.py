@@ -147,3 +147,45 @@ def describeForegroundRecovery(saved: ForegroundRecovery, view: RecoveryView,
     if view.missing_attachments:
         lines.append("原任务有缺失的附件。")
     return "\n".join(lines), progress
+
+
+def recoverGeneration(view: RecoveryView, binding: str, opened_revision: int,
+                      key: str, max_turns: float) -> tuple[AcceptedInput, dict[str, Any]] | None:
+    """仅恢复尚未接纳助手消息的模型步骤。新工具批永远走原有工具回执核验。"""
+    marker = view.foreground_recovery or {}
+    saved = marker.get("generation")
+    point = view.checkpoint
+    if (not isinstance(saved, dict) or marker.get("binding") != binding or marker.get("calls") != []
+            or marker.get("revision") != opened_revision or view.recovery_attempt is not None
+            or point is None or view.missing_attachments or any(run.status == "unknown" for run in view.runs)
+            or marker.get("owner_epoch", view.owner.owner_epoch) >= view.owner.owner_epoch
+            or any(t.state != "result_committed" for t in view.tool_records)
+            or any(i.state == "queued" for i in point.accepted_inputs)):
+        return None
+    original = next((i for i in reversed(point.accepted_inputs) if i.state == "consumed"), None)
+    if (original is None or original.input_id != marker.get("input") or not isHumanSubmission(original.payload)
+            or marker.get("signature") != recoveryBinding(key, binding, original.input_id, opened_revision, saved)
+            or any(type(saved.get(k)) is not int or saved[k] < 0
+                   for k in ("attempts", "used", "children", "turns", "restarts", "stalled"))
+            or not isinstance(saved.get("text"), str)
+            or type(saved.get("tools")) is not bool):
+        return None
+    limited = saved["attempts"] >= 5 or saved["used"] >= 20 or saved["turns"] >= max_turns or saved["restarts"] >= 3
+    return original, {**saved, "limited": limited}
+
+
+def interruptedAgents(view: RecoveryView, key: str, input_id: str) -> dict[str, dict[str, Any]]:
+    """仅接续最近一代普通代理的已签名生成状态，未决工具不在此处处理。"""
+    latest = {run.run_ref.task_id: run for run in view.runs}
+    pending = {}
+    for run in latest.values():
+        record = run.snapshot.get("generation")
+        if (run.status != "interrupted" or run.kind != "agent" or run.cancel_requested
+                or run.snapshot.get("recovery_previous_status") != "running" or run.snapshot.get("task_inbox")
+                or not isinstance(record, dict) or not isinstance(record.get("state"), dict)):
+            continue
+        state = record["state"]
+        if (record.get("signature") == recoveryBinding(key, input_id, run.run_ref.run_id, state)
+                and state["attempts"] < 5 and state["restarts"] < 3 and state["children"] < 15):
+            pending[run.run_ref.run_id] = state
+    return pending

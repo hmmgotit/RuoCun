@@ -56,6 +56,7 @@ class SessionScheduler:
         background_runtime: BackgroundRuntime | None = None,
         deliver_background: Callable[[], Awaitable[None]] | None = None,
         on_combined_inputs: Callable[[list[str]], None] | None = None,
+        start_paused: bool = False,
     ) -> None:
         self._queued, self._queue, self._consume = queued_inputs, queue_user, consume_user
         self._on_combined_inputs = on_combined_inputs
@@ -65,7 +66,7 @@ class SessionScheduler:
         self._wait: WaitHandle | None = None
         self._preserving_wait = False
         self._unsubscribe = background_runtime.subscribe(self._on_background) if background_runtime is not None else lambda: None
-        self._state: State = "idle"
+        self._state: State = "paused" if start_paused else "idle"
         self._generation = 0
         self._active_generation: int | None = None
         self._signal: threading.Event | None = None

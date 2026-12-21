@@ -341,3 +341,54 @@ def test_public_cancel_between_coalesced_frames_keeps_only_first_delta():
     assert result.status == "partial"
     assert result.message["content"] == "first"
     assert observed == [{"kind": "content", "text": "first"}]
+
+
+def test_recovery262_early_eof_needs_a_terminal_but_disconnect_after_stop_is_complete():
+    part = {"choices": [{"delta": {"content": "data"}}]}
+    result = r.streamChatResilient(_opts(), transport=_Script([_ok(part)]), context=_ctx(), env={})
+    assert result.status == "partial" and result.message["content"] == "data"
+
+    def after_stop():
+        yield _sse(part)
+        yield _sse({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+        raise ConnectionResetError("synthetic")
+    result = r.streamChatResilient(_opts(), transport=_Script([client.HttpResponse(200, {}, after_stop())]),
+                                   context=_ctx(), env={})
+    assert result.status == "complete" and result.finish_reason == "stop"
+
+
+def test_recovery262_responses_distinguishes_limits_filters_and_disconnects():
+    opts = _opts(baseUrl="https://api.openai.com/v1", model="gpt-6")
+    text = {"type": "response.output_text.delta", "delta": "part"}
+    for reason, expected in [("content_filter", "content_filter"), ("max_output_tokens", "length"), ("other", "incomplete")]:
+        event = {"type": "response.incomplete", "response": {"incomplete_details": {"reason": reason}}}
+        result = r.streamChatResilient(opts, transport=_Script([_ok(text, event)]), context=_ctx(), env={})
+        assert result.finish_reason == expected
+    result = r.streamChatResilient(opts, transport=_Script([_ok(text)]), context=_ctx(), env={})
+    assert result.status == "partial" and result.message["content"] == "part"
+
+
+def test_recovery262_only_transport_damage_can_resume_policy_errors_stop():
+    import http.client
+    def damaged():
+        yield _sse({"choices":[{"delta":{"content":"keep"}}]})
+        raise http.client.IncompleteRead(b"partial data")
+    result = r.streamChatResilient(_opts(), transport=_Script([client.HttpResponse(200, {}, damaged())]),
+                                   context=_ctx(), env={})
+    assert result.status == "partial" and result.message["content"] == "keep"
+    for code in ("invalid_api_key", "content_filter", "content_policy_violation"):
+        script = _Script([_ok({"choices":[{"delta":{"content":"preface"}}]}, {"error":{"code":code}})])
+        result = r.streamChatResilient(_opts(), transport=script, context=_ctx(), env={})
+        assert result.status == "failed" and len(script.calls) == 1
+
+
+def test_recovery262_truncated_refusal_is_never_a_continuation():
+    for opts, frame in [
+        (_opts(), {"choices": [{"delta": {"refusal": "blocked"}}]}),
+        (_opts(baseUrl="https://api.openai.com/v1", model="gpt-6"),
+         {"type": "response.refusal.delta", "delta": "blocked"}),
+    ]:
+        script = _Script([_ok(frame)])
+        result = r.streamChatResilient(opts, transport=script, context=_ctx(), env={})
+        assert result.finish_reason == "content_filter"
+        assert len(script.calls) == 1

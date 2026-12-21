@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from ..agent.agent_defs import AgentDefinition
     from ..agent.agent_mcp import AgentMcpRuntime
     from ..agent.background_types import WaitRequest
+    from ..agent.response_recovery import RecoveryBudget
     from ..agent.tasks import TaskManager
     from ..agent.worktree import ActiveWorktree, Worktree
     from ..hooks.hooks import HookRuntime
@@ -125,6 +126,9 @@ class ToolContext:
     ] | None = None
     historySourceRefs: tuple[str, ...] = ()
     webAccess: WebAccess = field(default_factory=WebAccess)
+    recoveryInput: str = ""
+    recoveryBudget: RecoveryBudget | None = None
+    stagedWrite: dict[str, str] | None = None
     persistFileRecoveryEvidence: Callable[[dict[str, Any]], Awaitable[None]] | None = None
     toolCallId: str | None = None
     projectReadReceipts: dict[str, ReadReceipt] | None = None

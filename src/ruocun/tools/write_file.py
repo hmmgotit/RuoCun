@@ -16,6 +16,8 @@ async def _write(args: ToolArgs, ctx: ToolContext) -> str:
 
 def _prepare_write(absolute: str, args: ToolArgs, ctx: ToolContext) -> PreparedFileWrite:
     exists = os.path.exists(absolute)
+    if ctx.stagedWrite is not None and (args != ctx.stagedWrite or os.path.lexists(absolute)):
+        raise ToolRejected("暂存文件必须按原参数新建，目标已存在或参数有变化。")
     if exists:
         if absolute not in ctx.readFiles:
             raise ToolRejected(f"覆盖已存在文件前请先用 Read 读过它:{args['path']}")

@@ -70,6 +70,7 @@ class Conversation:
         self.owner_epoch = 0
         self.blocked = False
         self.was_running_at_open = False
+        self.opened_revision = -1
         self.historical_usage = False
         self._accepted_inputs: tuple[AcceptedInput, ...] = ()
         self._title = "RuoCun"
@@ -151,7 +152,7 @@ class Conversation:
             view = await worker.load_recovery_view()
             obj.owner_epoch = view.owner.owner_epoch
             if (checkpoint := view.checkpoint) is not None:
-                obj.revision = checkpoint.revision
+                obj.revision = obj.opened_revision = checkpoint.revision
                 obj._saved_background = copy.deepcopy(checkpoint.background)
                 obj._accepted_inputs = checkpoint.accepted_inputs
                 obj._title = checkpoint.title

@@ -131,7 +131,7 @@ from ..session.contract import (
     StoreError,
 )
 from ..session.conversation import Conversation, runSessionIO
-from ..session.inputs import modelInput, originalInput
+from ..session.inputs import isHumanSubmission, modelInput, originalInput
 from ..session.log import findResumableId, listSessions, loadState
 from ..session.recovery import (
     AgentContinuation,
@@ -187,9 +187,11 @@ from .deck_bridge import DeckBridge, DeckOptions, deck_managed
 from .files import filesReport
 from .foreground_recovery import (
     describeForegroundRecovery,
+    interruptedAgents,
     matchForegroundRecovery,
     pendingEditForRecovery,
     recoverForegroundBatch,
+    recoverGeneration,
     recoveryBinding,
 )
 from .input_broker import InputBroker
@@ -202,6 +204,7 @@ from .reflect_persist import applyReflectResult
 from .reflect_prompts import CHALLENGER_PROMPT, REFOCUSER_PROMPT
 from .reflect_result import ReflectResult
 from .reflection_runtime import ControlledLearningSignal, ReflectionRuntime
+from .response_recovery import RecoveryBudget, ResponseRecovery
 from .resume_agent import (
     continuationMessages,
     continuationToolPolicy,
@@ -813,6 +816,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     event_loop = asyncio.get_running_loop()
     revoke_recovery: Callable[[], None] | None = None
     recovered_batches = 0
+    recovered_generation: dict[str, Any] | None = None
     claimed_recovery_input: str | None = None
 
     def cancel_approval() -> None:
@@ -1140,9 +1144,14 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         opts: StreamChatOptions, context: ResilientContext, *,
         observed_history: Callable[[list[list[str]]], None] | None = None,
     ) -> ResilientResult:
-        def permitted_memory(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        def visible_memory(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return project_memory_view(ctx.cwd or ctx.workspaceRoot, messages, observed_history,
                                        history_project=project_memory)
+
+        def permitted_memory(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if observed_history is not None and context.project_generation:
+                return context.project_generation(messages, visible_memory)
+            return visible_memory(messages)
 
         messages = opts.get("messages", [])
         if (observed_history is not None and context.messages_for_attempt is None and messages
@@ -1351,6 +1360,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         controlled=controlled_learning, controlled_budget=getattr(args, "_controlled_learning_budget", None))
     current_input_id = ""
     current_original: str | None = None
+    last_human_input = ""
     human_submissions: set[str] = set()
 
     async def challenge(kind: str) -> str | None:
@@ -1428,7 +1438,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         return item
 
     async def consume_user(input_id: str) -> bool:
-        nonlocal prompt_rejected, exit_code, current_input_id, current_original, task_clues
+        nonlocal prompt_rejected, exit_code, current_input_id, current_original, task_clues, last_human_input
         next_clues: TaskClueRecall | None = None
         item = next(entry for entry in conversation.queued_inputs() if entry.input_id == input_id)
         original = originalInput(item.payload)
@@ -1512,12 +1522,14 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         if accepted:
             task_clues = next_clues
             current_input_id = input_id
+            ctx.recoveryInput = input_id if submitted_by_user else ""
             ctx.webAccess = ctx.webAccess.next_turn()
             accounting.accept(input_id)
             if (foreground_task := asyncio.current_task()) is not None:
                 track_model_task(foreground_task)
             current_original = conversation.redact(original) if isinstance(original, str) else None
             if submitted_by_user:
+                last_human_input = input_id
                 permissions.acceptUserInput(input_id, conversation.redact(acceptedText(original)))
             else:
                 permissions.endTask()
@@ -1617,6 +1629,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         await recovery.recover()
         resume_on_open = (args.resume and not args.prompt and not managed_deck
                           and conversation.was_running_at_open)
+        resume_queued = (resume_on_open and not conversation.blocked and
+                         any(isHumanSubmission(item.payload) for item in conversation.queued_inputs()))
+        if resume_queued:
+            resume_on_open = False
         inspection_requests = 0
 
         def verified_recovery(view: RecoveryView) -> tuple[AcceptedInput, int] | None:
@@ -1931,6 +1947,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         ctx.launchAgent = partial(agent_runner, background=task_manager)
         ctx.agentRunsInBackground = runs_in_background
 
+        auto_children: dict[str, dict[str, Any]] = {}
+
         async def prepare_continuation(continuation: AgentContinuation) -> PreparedAgentRun:
             prepared: PreparedAgentRun | None = None
             saved = continuation.material
@@ -1964,6 +1982,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     raise ValueError("原代理 MCP 执行配置已变化，未授权继续。")
                 await openPreparedAgentMcp(prepared)
                 restorePreparedContinuation(prepared, continuation)
+                if continuation.decision_id.startswith("generation-restart:"):
+                    state = auto_children.pop(continuation.previous.run_ref.run_id)
+                    prepared = replace(prepared, resume_generation=state)
             except BaseException as error:
                 if prepared is not None:
                     await closePreparedAgentMcp(prepared)
@@ -1999,6 +2020,13 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         def api_tools() -> list[dict[str, Any]]:
             return apiToolsForMode(registry, "plan" if permissions.getMode() == "plan" else "normal", ctx.lang,
                                    denied=permissions.deniedTools())
+
+        def generation_binding() -> str:
+            location = Path(ctx.cwd or cwd).resolve(strict=True)
+            info = location.stat()
+            return recoveryBinding(account["key"], foreground_binding(), str(location), info.st_dev, info.st_ino,
+                                   api_tools(), ctx.mcpConfigDigest, args.no_web, args.no_mcp, args.no_memory,
+                                   args.no_skills, args.no_hooks, args.no_project_instructions)
 
         permission_commands = asyncio.Lock()
 
@@ -2191,7 +2219,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         raise RuntimeError("Shell停止未确认，保留原运行记录。")
 
         async def run(signal_event: threading.Event, boundary: Callable[[], Awaitable[None]], generation: int) -> TurnResult:
-            nonlocal controlled_signal, recovered_batches, claimed_recovery_input
+            nonlocal controlled_signal, recovered_batches, claimed_recovery_input, recovered_generation
             nonlocal active, cancelled, plain_line_open, last_result, exit_code, preserve_pause, prompt_language
             assert scheduler is not None
             current_scheduler = scheduler
@@ -2207,7 +2235,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     output(message["content"])
 
             resumed_batches, recovered_batches = recovered_batches, 0
-            first_recovered_request = bool(resumed_batches)
+            generation_start, recovered_generation = recovered_generation, None
+            first_recovered_request = bool(resumed_batches or generation_start)
+            if generation_start and (signal_event.is_set() or not permissions.hasAcceptedTask(current_input_id)):
+                return TurnResult("cancelled", "生成接续已取消。")
             cancelled = ctx.signal = signal_event
             if resumed_batches and claimed_recovery_input is None:
                 if signal_event.is_set() or not permissions.hasAcceptedTask(current_input_id):
@@ -2359,6 +2390,34 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     }], reset_prompt=False)
                     del environment_notices[:len(notices)]
 
+            def recovery_notice(text: str) -> None:
+                nonlocal plain_line_open
+                if plain_line_open and text == "[以下为恢复后的完整回答]" and not completed_reply_only:
+                    output("\n" + text)
+                    plain_line_open = False
+                elif broker is not None:
+                    output(text)
+                else:
+                    # 后台 Deck 可与普通命令行同时存在，不能把进度插进 stdout 的源码。
+                    safe = _display(conversation.redact(text))
+                    if deck_events is not None:
+                        deck_events.notice(safe)
+                    print(safe, file=sys.stderr, flush=True)
+
+            async def save_generation(state: dict[str, Any]) -> None:
+                if (not current_scheduler.is_current(generation) or not permissions.hasAcceptedTask(current_input_id)
+                        or ctx.activeWorktree is not None or ctx.toolHooks is not None or managed_deck
+                        or claimed_recovery_input is not None or resumed_batches):
+                    return
+                binding = generation_binding()
+                revision = conversation.revision
+                state["text"] = conversation.redact(state["text"])
+                await conversation.worker.enqueue_foreground_recovery({
+                    "input": current_input_id, "binding": binding, "calls": [], "revision": revision,
+                    "generation": state,
+                    "signature": recoveryBinding(account["key"], binding, current_input_id, revision, state),
+                }).wait()
+
             async def save_recovery_batch(turns: int, call_ids: list[str]) -> None:
                 if (not current_scheduler.is_current(generation) or not permissions.hasAcceptedTask(current_input_id)
                         or ctx.activeWorktree is not None or ctx.toolHooks is not None or managed_deck):
@@ -2367,6 +2426,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 if any(call.get("function", {}).get("name") in {"Bash", "Write", "Edit"} for call in calls):
                     await conversation.worker.enqueue_foreground_recovery({
                         "input": current_input_id, "binding": foreground_binding(), "calls": call_ids, "turns": turns,
+                        "used": ctx.recoveryBudget.used if ctx.recoveryBudget else 0,
+                        "children": ctx.recoveryBudget.children if ctx.recoveryBudget else 0,
                     }).wait()
 
             wake_lock = acquireWakeLock(environ=env)
@@ -2446,6 +2507,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                             ),
                             accepts_delta=lambda: scheduler is not None and scheduler.is_current(generation),
                             on_tool_batch_saved=save_recovery_batch,
+                            on_generation=save_generation, recovery_notice=recovery_notice,
+                            human_input_id=lambda: last_human_input,
                         ),
                         context_hooks=ContextHooks(
                             compact=context_manager.recover_overflow, request_preflight=clue_preflight,
@@ -2455,7 +2518,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                             reasoning_effort=compat.reasoning_effort(env),
                             empty_max_retries=context_manager.empty_max_retries,
                             empty_retry_max_tokens=context_manager.empty_retry_max_tokens,
-                            completed_tool_batches=resumed_batches,
+                            completed_tool_batches=generation_start["turns"] if generation_start else resumed_batches,
+                            resume_generation=generation_start,
                         ),
                         env=env,
                         recovery=ModelRecoveryHooks(
@@ -2561,7 +2625,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
         scheduler = SessionScheduler(
             queued_inputs=conversation.queued_inputs, queue_user=queue_user, consume_user=consume_user,
-            on_combined_inputs=accounting.combine,
+            on_combined_inputs=accounting.combine, start_paused=resume_on_open,
             discard_queued=discard_queued, set_state=set_state, run=run, notice=output,
             background_runtime=background, deliver_background=lambda: delivery.deliver(background.events()),
         )
@@ -2620,7 +2684,54 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if claimed_recovery_input is not None:
                 await recovery.recover()
             view = await conversation.worker.load_recovery_view()
-            candidate = None if cancelled.is_set() else verified_recovery(view)
+            if (not conversation.blocked and not cancelled.is_set() and ctx.toolHooks is None and not background.running()
+                    and not background.recoveredWait and not (context_manager.budget_hard and session.overBudget())):
+                pending_generation = recoverGeneration(view, generation_binding(), conversation.opened_revision,
+                                                       account["key"], context_manager.max_turns)
+                if pending_generation is not None:
+                    request_input, saved_state = pending_generation
+                    auto_children = interruptedAgents(view, account["key"], request_input.input_id)
+                    if saved_state["limited"] and permissions.canResumeAcceptedTask(request_input.input_id):
+                        output("[自动恢复] 已达到自动接续上限，停止本轮。")
+                        if saved_state["text"]:
+                            draft = ResponseRecovery(text=saved_state["text"], sources=saved_state.get("sources", [])).draft()
+                            session.messages.append(draft)
+                            await conversation.save(session)
+                            output(project_memory_view(str(cwd), [draft])[0]["content"])
+                        await end_task()
+                    elif (not saved_state["limited"] and all(event.run_ref.run_id in auto_children for event in view.pending_events)
+                            and permissions.resumeAcceptedTask(request_input.input_id)):
+                        current_input_id = request_input.input_id
+                        original_content = originalInput(request_input.payload)
+                        current_original = conversation.redact(original_content) if isinstance(original_content, str) else None
+                        accounting.accept(current_input_id)
+                        ctx.recoveryInput = current_input_id
+                        recovered_generation = saved_state
+                        ctx.recoveryBudget = RecoveryBudget(saved_state["used"], saved_state["children"])
+                        for snapshot in auto_children.values():
+                            ctx.recoveryBudget.restore(snapshot)
+                        if auto_children:
+                            recovery.activate_continuation = partial(task_manager.activate_continuation, wait=True)
+                            try:
+                                for run_record in view.runs:
+                                    run_id = run_record.run_ref.run_id
+                                    if run_id not in auto_children or cancelled.is_set():
+                                        continue
+                                    try:
+                                        await recovery.command(
+                                            f"/recovery continue {run_record.run_ref.task_id} 接续原任务中断的生成，不重复已完成操作。",
+                                            decision_id="generation-restart:" + run_id)
+                                    except ValueError:
+                                        output("[自动恢复] 子代理材料不足或权限变化，原进度保留。")
+                                        recovered_generation = None
+                                        break
+                                if recovered_generation:
+                                    await delivery.deliver(background.events())
+                            finally:
+                                recovery.activate_continuation = partial(task_manager.activate_continuation, wait=bool(args.prompt))
+                        if recovered_generation:
+                            output("[自动恢复] 正在继续中断的模型响应。")
+            candidate = None if cancelled.is_set() or recovered_generation else verified_recovery(view)
             if candidate is not None:
                 original, turns = candidate
                 if permissions.resumeAcceptedTask(original.input_id):
@@ -2628,6 +2739,11 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     original_content = originalInput(original.payload)
                     current_original = conversation.redact(original_content) if isinstance(original_content, str) else None
                     accounting.accept(current_input_id)
+                    marker = view.foreground_recovery or {}
+                    used, children = marker.get("used", 0), marker.get("children", 0)
+                    if not (type(used) is int and type(children) is int and 0 <= children <= used <= 20):
+                        return 74
+                    ctx.recoveryBudget = RecoveryBudget(used, children)
                     recovered_batches = turns + inspection_requests
                     output("[自动恢复] 恢复证据齐备，继续未完成的回合。")
         if claimed_recovery_input is not None and (not recovered_batches or cancelled.is_set()):
@@ -2639,7 +2755,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 for evidence_line in await recovery.startup_evidence():
                     output(evidence_line)
             return 130 if cancelled.is_set() else 74
-        await scheduler.recover(conversation.foreground_state, resume_turn=bool(recovered_batches))
+        await scheduler.recover("idle" if resume_queued else conversation.foreground_state,
+                                resume_turn=bool(recovered_batches or recovered_generation))
         output(f"RuoCun · {session.model}\n会话：{selected}\n目录：{cwd}")
         if controlled_learning:
             output("受控自动积累已开启：有本轮依据才提炼，最多6次分析/本次启动，每次最多2条项目经验。")

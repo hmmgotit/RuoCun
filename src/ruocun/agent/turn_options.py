@@ -70,6 +70,9 @@ class TurnEvents:
     on_tool_message: Callable[[ChatMessage, ChatMessage], None] | None = None
     on_tool_result: Callable[[str, str], None] | None = None
     notice: Callable[[str], None] | None = None
+    on_generation: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+    human_input_id: Callable[[], str] | None = None
+    recovery_notice: Callable[[str], None] | None = None
     on_tool_batch_saved: Callable[[int, list[str]], Awaitable[None]] | None = None
 
 
@@ -91,6 +94,7 @@ class TurnPolicy:
     empty_max_retries: float = 2
     empty_retry_max_tokens: float = 256000
     completed_tool_batches: int = 0
+    resume_generation: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

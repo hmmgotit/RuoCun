@@ -10,11 +10,12 @@ import copy
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.resources import files
 from typing import Any, Protocol, cast
 
 from ..client.resilient import (
+    IdleTimeoutError,
     ResilientContext,
     ResilientResult,
     isContextLengthError,
@@ -30,15 +31,24 @@ from ..session.messages import flushReadImages
 from ..session.session import Session
 from ..tools.execute import Registry
 from ..tools.registry import ToolRegistry
+from ..tools.staged_write import STAGE_TOOL
 from ..tools.tool_batch import (
     ToolJournal,
     UnknownToolOutcome,
     executeToolBatch,
 )
 from ..tools.types import ToolContext
+from ..tools.write_file import writeFileTool
 from .background_runtime import WaitControl, currentWaitControl
 from .background_types import WaitHandle
+from .execution_memory import single_line_reply
 from .model_recovery import ModelRecovery
+from .response_recovery import (
+    RecoveryBudget,
+    ResponseRecovery,
+    effect_key,
+    summary_reservation,
+)
 from .tool_batch_feedback import ToolBatchFeedback
 from .turn_options import (
     ContextHooks,
@@ -67,6 +77,33 @@ class _RequestStream:
     text: list[str] = field(default_factory=list)
     exposed: bool = False
     empty_truncation: bool = False
+    matched: int = 0
+    emitted: int = 0
+    pending: str = ""
+
+    def suffix(self, text: str, recovery: ResponseRecovery) -> str:
+        anchor = recovery.anchor
+        if self.matched < 0:
+            return ""
+        remaining = anchor[self.matched:]
+        common = min(len(text), len(remaining))
+        if text[:common] != remaining[:common]:
+            self.matched = -1
+            return ""
+        self.matched += common
+        suffix = self.pending + text[common:]
+        # 第二次复述也可能跨多个流式片段，排除它之前暂缓显示。
+        if not self.emitted and suffix:
+            for tail in recovery.echo_tails():
+                if suffix.startswith(tail):
+                    self.matched = -1
+                    return ""
+                if tail.startswith(suffix):
+                    self.pending = suffix
+                    return ""
+            self.pending = ""
+        self.emitted += len(suffix)
+        return suffix
 
 
 Request = Callable[[StreamChatOptions, ResilientContext], ResilientResult]
@@ -156,8 +193,27 @@ async def run_turn(
 ) -> TurnResult:
     """执行一个已保存用户输入的回合。造成副作用前须先提交相应执行意图。"""
     wait_control = (wait_control or currentWaitControl()) if ctx.subagentDepth == 0 else None
+    saved_generation = policy.resume_generation
+    recovery_state = ResponseRecovery()
+    restarts = 0
+    repeat = bool(saved_generation)
+    user_id = events.human_input_id() if events.human_input_id else None
+    if saved_generation:
+        recovery_state = ResponseRecovery(text=saved_generation["text"], tools=saved_generation["tools"],
+                                          attempts=saved_generation["attempts"], stalled=saved_generation["stalled"],
+                                          restarted=True, effects=set(saved_generation.get("effects", [])),
+                                          sources=saved_generation.get("sources", []))
+        restarts = saved_generation["restarts"] + 1
+        if ctx.recoveryBudget is None:
+            ctx.recoveryBudget = RecoveryBudget()
+        ctx.recoveryBudget.restore(saved_generation)
+    elif ctx.recoveryBudget is None or not ctx.subagentDepth and not policy.completed_tool_batches:
+        ctx.recoveryBudget = RecoveryBudget()
+    if policy.completed_tool_batches and not saved_generation:
+        recovery_state.remember_batch(session.messages)
+    budget = ctx.recoveryBudget
     empty = 0
-    turns = policy.completed_tool_batches
+    turns = policy.completed_tool_batches  # 子代理的剩余轮数已从持久化任务扣除。
     context_retries = 0
     boundary = True
     budget_warned = False
@@ -165,8 +221,26 @@ async def run_turn(
     forcing_unsupported = False
     recovery_env = env if env is not None else {}
     notice = events.notice
+    report = events.recovery_notice or notice
     on_delta = events.on_delta
     compact = context_hooks.compact
+
+    def reserve_retry() -> bool:
+        if ctx.signal.is_set() or policy.budget_hard and session.overBudget():
+            return False
+        return budget.take(recovery_state, bool(ctx.subagentDepth))
+
+    async def checkpoint_generation() -> None:
+        if events.on_generation is not None and not ctx.signal.is_set():
+            await events.on_generation(recovery_state.checkpoint(budget, turns, restarts))
+
+    def reserve_wire_retry() -> bool:
+        # 传输重试发生在请求线程。取得存储回执后才允许下一次发送。
+        if not reserve_retry():
+            return False
+        if events.on_generation is not None:
+            asyncio.run_coroutine_threadsafe(checkpoint_generation(), event_loop).result()
+        return not ctx.signal.is_set()
 
     async def save() -> None:
         if journal is not None:
@@ -178,6 +252,12 @@ async def run_turn(
                         session.messages[-1]["content"] = "Error: 等待状态保存失败,未激活等待;后台结果仍待投递。"
                     wait_control.rollback()
                 raise
+
+    async def stop_recovery(reason: str, status: str = "failed") -> TurnResult:
+        if recovery_state.text:
+            session.messages.append(recovery_state.draft())
+        await save()
+        return TurnResult(status, reason)
 
     async def save_assistant_notice(text: str) -> None:
         assistant = {"role": "assistant", "content": text}
@@ -229,7 +309,11 @@ async def run_turn(
         assert compact is not None
         original = copy.deepcopy(session.messages)
         try:
-            await compact()
+            token = summary_reservation.set(reserve_wire_retry if recovery_state.active else None)
+            try:
+                await compact()
+            finally:
+                summary_reservation.reset(token)
         except InterruptedError:
             return TurnResult("cancelled", "压缩已取消，原上下文保留。")
         except Exception:
@@ -258,6 +342,32 @@ async def run_turn(
                 if ctx.signal.is_set():
                     break
             boundary = False
+        if recovery_state.active:
+            await checkpoint_generation()
+        if recovery_state.active and on_boundary is not None and not ctx.subagentDepth:
+            previous = len(session.messages)
+            await on_boundary()
+            if ctx.signal.is_set():
+                break
+            if (events.human_input_id() != user_id if events.human_input_id
+                    else any(m.get("role") == "user" for m in session.messages[previous:])):
+                user_id = events.human_input_id() if events.human_input_id else None
+                recovery_state = ResponseRecovery()
+                if notice:
+                    notice("[已接纳新输入，停止拼接旧回答]")
+        if repeat and not reserve_retry():
+            if ctx.signal.is_set():
+                break
+            if policy.budget_hard and session.overBudget():
+                return await stop_recovery("已达显式硬预算上限，本轮停止。", "budget_limit")
+            return await stop_recovery("已达到恢复次数上限，未完成的回答已保存。")
+        if recovery_state.active:
+            if recovery_state.network:
+                pause = await model_recovery.wait_for_network(recovery_state.attempts)
+                if pause:
+                    return await stop_recovery(pause[1], pause[0])
+            if report:
+                report(f"[正在自动续写 {recovery_state.attempts}/5]")
         opts = cast(StreamChatOptions, dict(options))
         opts["model"] = session.model
         opts["messages"] = copy.deepcopy(session.messages)
@@ -273,18 +383,53 @@ async def run_turn(
                 productive = [tool for tool in opts["tools"] if tool["function"]["name"] in _FORCED_TOOLS]
                 opts["tools"] = productive or opts["tools"]
                 opts["extra"]["tool_choice"] = "required"
+        structured = single_line_reply(session.messages) or bool(opts["extra"].get("response_format"))
+        if recovery_state.active and (structured or opts["extra"].get("tool_choice") == "none"):
+            opts["tools"] = []
+            opts["extra"].pop("tools", None)
+            opts.pop("parallelToolCalls", None)
+        staging = (recovery_state.tools and registry.get("Write") is writeFileTool
+                   and any(t["function"]["name"] == "Write" for t in opts["tools"]))
+        if recovery_state.active:
+            if structured:
+                recovery_state.stalled = 2
+            instruction = recovery_state.instruction()
+            if staging:
+                opts["tools"] = [*opts["tools"], STAGE_TOOL]
+                opts["parallelToolCalls"] = False
+                instruction += recovery_state.stage.prompt()
+            tail: list[dict[str, Any]] = []
+            if recovery_state.text and not recovery_state.rewriting and not recovery_state.minimal:
+                tail.append({"role": "assistant", "content": recovery_state.text[-16384:]})
+            tail.append({"role": "user", "content": instruction})
+            opts["recoveryTail"] = tail
+            opts["messages"].extend(tail)
         if context_hooks.request_preflight is not None:
             try:
-                opts = await context_hooks.request_preflight(opts)
+                token = summary_reservation.set(reserve_wire_retry if recovery_state.active else None)
+                try:
+                    opts = await context_hooks.request_preflight(opts)
+                finally:
+                    summary_reservation.reset(token)
             except InterruptedError:
+                if recovery_state.active:
+                    return await stop_recovery("上下文检查已取消，原文保留。", "cancelled")
                 return TurnResult("cancelled", "上下文检查已取消，原文保留。")
             except Exception as preflight_error:
+                if recovery_state.active:
+                    return await stop_recovery("无法容纳必要的任务和续写内容，已保存进度。")
                 return TurnResult("compaction_failed", f"上下文检查未完成，原文保留；本轮停止。{preflight_error}")
             if ctx.signal.is_set():
-                return TurnResult("cancelled", "本轮已取消。")
+                break
         if (ctx.subagentDepth == 0 and isinstance(registry, ToolRegistry)
                 and (ctx.runAgent is not None or ctx.launchAgent is not None)):
-            ctx.forkToolSnapshot = registry.forkSnapshot(opts["tools"])
+            ctx.forkToolSnapshot = registry.forkSnapshot([t for t in opts["tools"] if t is not STAGE_TOOL])
+        if policy.budget_hard and session.overBudget():
+            return await stop_recovery("已达显式硬预算上限，本轮停止。", "budget_limit")
+        await checkpoint_generation()
+        if ctx.signal.is_set():
+            break
+        repeat = True
         stream = _RequestStream()
 
         def on_empty_truncation(current: _RequestStream = stream) -> None:
@@ -308,6 +453,16 @@ async def run_turn(
                 current.text.append(value["text"])
             if on_delta is None:
                 return
+            if kind == "content":
+                if structured:
+                    return
+                if recovery_state.text and not recovery_state.tools:
+                    if recovery_state.rewriting or recovery_state.restarted:
+                        return
+                    suffix = current.suffix(str(value.get("text", "")), recovery_state)
+                    if not suffix:
+                        return
+                    value = {"kind": "content", "text": suffix}
             # 业务循环关闭后丢弃迟到的展示事件，可信结果由完成路径接收。
             with suppress(RuntimeError):
                 event_loop.call_soon_threadsafe(deliver, current, value)
@@ -317,8 +472,10 @@ async def run_turn(
             if wait_control is not None:
                 wait_control.runtime.modelRequested()
             response = await asyncio.to_thread(
-                request, opts, ResilientContext(cancel=ctx.signal.is_set, on_delta=receive_delta,
-                    available_tool_names=(lambda: {tool["function"]["name"] for tool in api_tools()}) if api_tools else None),
+                request, opts, ResilientContext(cancel=ctx.signal.is_set, on_delta=receive_delta, reserve_retry=reserve_wire_retry,
+                    project_generation=recovery_state.projection(len(opts.get("recoveryTail", []))),
+                    available_tool_names=(lambda: {tool["function"]["name"] for tool in api_tools()}
+                        | ({"StageWrite"} if staging else set())) if api_tools else None),
             )
         except Exception as exc:
             request_error, response = exc, None
@@ -341,6 +498,48 @@ async def run_turn(
         message = copy.deepcopy(response.message) if response is not None else {}
         content = message.get("content") or "".join(stream.text)
         cancelled = ctx.signal.is_set() or (response is not None and response.cancelled)
+        if not cancelled and response is not None:
+            if response.finish_reason in {"content_filter", "incomplete"}:
+                return await stop_recovery("模型响应受限或中断原因不明，未执行本批工具。")
+            network = response.status == "partial" or isinstance(response.error_exception, IdleTimeoutError)
+            interrupted = network or response.finish_reason in {"length", "max_tokens", "max_output_tokens"}
+            if network and not content and not message.get("tool_calls"):
+                recovery_state.restarted |= not recovery_state.text
+                recovery_state.network = True
+                continue
+            if interrupted and (message.get("tool_calls") or recovery_state.tools):
+                recovery_state.stalled += int(recovery_state.tools)
+                recovery_state.tools = True
+                recovery_state.network = network
+                recovery_state.text = recovery_state.text or content
+                continue
+            if recovery_state.active and response.status == "complete" and message.get("tool_calls"):
+                offered = {t["function"]["name"] for t in opts.get("tools", [])}
+                if any(not isinstance(c, dict) or not isinstance(c.get("function"), dict)
+                       or c["function"].get("name") not in offered for c in message["tool_calls"]):
+                    recovery_state.stalled += 1
+                    continue
+            if recovery_state.text and not recovery_state.tools and not message.get("tool_calls") and (response.status == "complete" or network):
+                merged = recovery_state.merge(content)
+                if merged is None:
+                    recovery_state.stalled += 1
+                    recovery_state.network = network
+                    continue
+                replaces = not merged.startswith(recovery_state.text) or recovery_state.restarted
+                if replaces and report:
+                    report("[以下为恢复后的完整回答]")
+                suffix = merged if replaces else merged[len(recovery_state.text) + stream.emitted:]
+                if suffix and on_delta is not None and not structured and not ctx.signal.is_set():
+                    if events.accepts_delta is None or events.accepts_delta():
+                        on_delta({"kind": "content", "text": suffix})
+                content = merged
+                recovery_state.stalled = 0
+                recovery_state.restarted = False
+            if interrupted and content and content.strip():
+                recovery_state.text = content
+                recovery_state.restarted = False
+                recovery_state.network = network
+                continue
         if cancelled or response is None or response.status != "complete":
             if cancelled:
                 failure = "本轮已取消。"
@@ -348,6 +547,8 @@ async def run_turn(
                 failure = f"模型请求失败：{type(request_error).__name__}"
             else:
                 failure = response.error or "模型回答未完成，工具未执行。"
+            if recovery_state.active and (cancelled or stream.exposed or content or message.get("tool_calls")):
+                return await stop_recovery(failure, "cancelled" if cancelled else "failed")
             if (cancelled or stream.exposed or content or message.get("tool_calls") or
                     response is not None and (response.status == "partial" or response.deltas)):
                 # 已显示的部分文字可以保存，未完成的工具调用不得派发。
@@ -359,13 +560,17 @@ async def run_turn(
             status = response.error_status if response is not None else getattr(error, "status", None)
             if isContextLengthError(error) or isContextLengthError(RuntimeError(failure)):
                 await save()
+                if recovery_state.active:
+                    recovery_state.minimal = True
                 if compact and context_retries < 2:
                     context_retries += 1
                     stopped = await compress()
                     if stopped:
-                        return stopped
+                        return await stop_recovery(stopped.error, stopped.status) if recovery_state.active else stopped
                     continue
-                return TurnResult("context_limit", "上下文仍达模型上限，记录已保留；请调整窗口或启动新会话。")
+                return await stop_recovery("上下文仍达模型上限，记录已保留；请调整窗口或启动新会话。", "context_limit")
+            if recovery_state.active:
+                return await stop_recovery(failure)
             recover = None
             if foreground:
                 if status == 429 or isRateLimitError(error):
@@ -385,12 +590,40 @@ async def run_turn(
                 continue
             await save()
             return TurnResult("failed", failure)
+        staged: dict[str, str] | None = None
         model_recovery.reset()
         try:
             saved_calls, calls, names = _safe_calls(message.get("tool_calls", []))
-        except ValueError as exc:
+            if recovery_state.active:
+                for _, name, raw in calls:
+                    if not isinstance(_readJson(raw), dict):
+                        raise ValueError("工具参数不是完整对象。")
+                    if name != "StageWrite":
+                        registry.validate(name, raw)
+            if staging and ("StageWrite" in names.values() or recovery_state.stage.parts):
+                staged = recovery_state.stage.receive(saved_calls)
+                if staged is None:
+                    recovery_state.network = False
+                    recovery_state.stalled = 0
+                    continue
+                saved_calls, calls, names = _safe_calls(saved_calls)
+        except (ValueError, TypeError, KeyError) as exc:
+            if recovery_state.active:
+                recovery_state.tools = True
+                recovery_state.stalled += 1
+                continue
             await save()
             return TurnResult("failed", str(exc))
+        effects = [effect_key(name, raw) for _, name, raw in calls if (tool := registry.get(name)) is not None
+                   and (tool.persistentEffect or tool.capability in {"write", "exec"} or name.startswith("mcp__"))]
+        checking = recovery_state.active or recovery_state.checking
+        if checking and effects:
+            if len(set(effects)) != len(effects) or recovery_state.effects.intersection(effects):
+                recovery_state.duplicate = True
+                recovery_state.tools = True
+                recovery_state.stage.parts.clear()
+                recovery_state.stage.path = ""
+                continue
         if not (isinstance(content, str) and content.strip()) and not calls:
             empty += 1
             if empty > policy.empty_max_retries:
@@ -405,6 +638,8 @@ async def run_turn(
                 if notice:
                     notice("[思考耗尽输出预算，提示收敛后重试…]")
             continue
+        recovery_state.effects.update(effects)
+        recovery_state = ResponseRecovery(effects=recovery_state.effects, checking=checking and not effects)
         empty = 0
         retry_reasoning = False
         forcing_unsupported = False
@@ -422,6 +657,8 @@ async def run_turn(
         if events.on_assistant_saved is not None:
             events.on_assistant_saved(message)
         if not calls:
+            if structured and on_delta is not None:
+                on_delta({"kind": "content", "text": content})
             return TurnResult("complete")
 
         if events.on_tool_batch_saved is not None and not ctx.signal.is_set():
@@ -430,7 +667,7 @@ async def run_turn(
         try:
             async with tool_batch_scope if tool_batch_scope is not None else nullcontext():
                 batch = await executeToolBatch(
-                    calls, registry, ctx, approve=authorization.approve, journal=journal,
+                    calls, registry, replace(ctx, stagedWrite=staged) if staged else ctx, approve=authorization.approve, journal=journal,
                     authorize=authorization.authorize, authorize_batch=authorization.authorize_batch,
                     call_scope=authorization.call_scope, permission_mode=authorization.permission_mode,
                 )
@@ -475,5 +712,8 @@ async def run_turn(
         if turns == policy.max_turns - 5 and notice:
             notice(f"[轮数提醒：接近最大轮数 {turns + 1}/{policy.max_turns:g}]")
         turns += 1
+        repeat = False
         boundary = True
+    if recovery_state.active:
+        return await stop_recovery("本轮已取消。", "cancelled")
     return TurnResult("cancelled", "本轮已取消。")

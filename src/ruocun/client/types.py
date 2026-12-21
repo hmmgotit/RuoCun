@@ -33,6 +33,7 @@ class StreamChatOptions(TypedDict, total=False):
     model: str
     messages: list[ChatMessage]
     tools: list[ApiTool]
+    recoveryTail: list[ChatMessage]
     parallelToolCalls: bool
     extra: dict[str, Any]
     maxTokens: int

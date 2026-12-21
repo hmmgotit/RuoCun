@@ -57,7 +57,7 @@ def model(respond):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            finish = "tool_calls" if "tool_calls" in delta else "stop"
+            finish = delta.pop("_finish", "tool_calls" if "tool_calls" in delta else "stop")
             frames = [{"choices": [{"delta": delta}]}, {"choices": [{"delta": {}, "finish_reason": finish}]},
                       {"choices": [], "usage": {"prompt_tokens": 16, "completion_tokens": 4}}]
             wire = "".join("data: " + json.dumps(frame) + "\n\n" for frame in frames) + "data: [DONE]\n\n"

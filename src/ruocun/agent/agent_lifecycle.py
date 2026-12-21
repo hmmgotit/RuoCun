@@ -98,6 +98,17 @@ class AgentJournal:
                 return warning + "\n\n" + result
         return result
 
+    async def save_generation(self, state: dict[str, Any]) -> None:
+        from .foreground_recovery import recoveryBinding
+
+        p = self.prepared
+        if (not self.recoverable or not p.ctx.recoveryInput or p.ctx.signal.is_set()
+                or p.lifecycle_hooks or p.exact_tools or not p.options.get("apiKey")):
+            return
+        state["text"] = self.redact(state["text"])
+        signature = recoveryBinding(p.options["apiKey"], p.ctx.recoveryInput, self.record.run_ref.run_id, state)
+        await self._save_messages(p.session.messages, generation={"state": state, "signature": signature})
+
     async def save(self, session: Session) -> None:
         await self._save_messages(session.messages, session=session)
 
@@ -133,6 +144,10 @@ class AgentJournal:
                         raise RuntimeError("后台子代理压缩期间上下文已变化，原检查点保留。")
                     raise RuntimeError("子代理压缩期间上下文已变化，保留原检查点。")
                 data = current.snapshot.copy()
+                if "generation" in metadata:
+                    data["generation"] = metadata.pop("generation")
+                else:
+                    data.pop("generation", None)
                 candidate = [*messages, *pending] if pending else messages
                 if bg:
                     candidate = self.conversation.redacted_messages(candidate)

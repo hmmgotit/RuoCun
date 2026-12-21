@@ -211,9 +211,12 @@ class ChatAccumulator:
     on_finish_reason: Callable[[str], None] | None = None
 
     # 此内部缓冲区不参与公开构造、比较或序列化。
+    terminated: bool = False
     _parts = cast(dict[str, list[str]] | None, None)
 
     def process(self, payload: str | dict[str, Any]) -> list[StreamDelta]:
+        if payload == "[DONE]":
+            self.terminated = True
         parsed = _frame(payload)
         if parsed is None:
             return []
@@ -222,6 +225,11 @@ class ChatAccumulator:
             received(parsed.get("model"), parsed.get("created"), usage)
         error = parsed.get("error")
         if error is not None:
+            if isinstance(error, dict):
+                codes = {str(error.get(key, "")).lower() for key in ("code", "type", "status")}
+                if codes & {"401", "403", "content_filter", "content_policy_violation", "invalid_api_key",
+                            "authentication_error", "permission_denied", "insufficient_quota", "safety_violation"}:
+                    raise ApiError("服务端明确拒绝请求。", status=403)
             raise SseError(f"SSE error from API: {error}")
         if isinstance(usage, dict):
             normalized = normalizeUsage(usage)
@@ -236,7 +244,10 @@ class ChatAccumulator:
             return []
         finish = choices[0].get("finish_reason")
         delta = choices[0].get("delta")
-        if isinstance(finish, str):
+        if isinstance(delta, dict) and delta.get("refusal"):
+            finish = "content_filter"
+            delta = {**delta, "content": delta["refusal"]}
+        if isinstance(finish, str) and self.finish_reason != "content_filter":
             self.finish_reason = finish
             if self.on_finish_reason is not None:
                 self.on_finish_reason(finish)
@@ -471,8 +482,12 @@ def runStreamAttempt(
             if on_delta is not None:
                 for delta in produced:
                     on_delta(delta)
-    except StreamDisconnected:
-        if deltas:
+        if not acc.terminated and not acc.finish_reason and (deltas or acc.tool_acc):
+            status = "partial"
+    except (StreamDisconnected, http.client.IncompleteRead, UnicodeDecodeError, json.JSONDecodeError):
+        if acc.finish_reason or acc.terminated:
+            pass
+        elif deltas:
             status = "partial"  # 返回已累积的内容，并标记为部分结果。
         else:
             raise StreamError("SSE 中途断流且尚无产出") from None

@@ -173,15 +173,24 @@ class ContextManager:
 
     async def before_request(self, options: StreamChatOptions, *, supplement: str = "") -> StreamChatOptions:
         """核对当前完整请求。需要压缩时，要求结果确实缩短上下文后再继续。"""
+        tail = options.get("recoveryTail", [])
         for attempt in range(3):
             await self._ensureRuntimeContext()
             current = cast(StreamChatOptions, {**options, "messages": copy.deepcopy(self.session.messages)})
             if supplement:
                 current["messages"].append({"role": "system", "content": supplement})
             # 发请求的调用方会加流式回调，留给压缩的请求快照需保持独立。
+            current["messages"].extend(tail)
             prepared, budget, before = self._plan_request(current, measure=True)
+            if before >= budget.threshold_tokens and len(tail) == 2:
+                # 草稿本体单独保存，窗口紧张时仍须逐字保留复述锚点。
+                tail = tail[-1:]
+                del current["messages"][-2]
+                prepared, budget, before = self._plan_request(current, measure=True)
             prepared = prepared.copy()
             if before < budget.threshold_tokens:
+                if tail:
+                    prepared["recoveryTail"] = tail
                 return prepared
             if attempt == 2:
                 break
@@ -189,6 +198,7 @@ class ContextManager:
             following = cast(StreamChatOptions, {**prepared, "messages": copy.deepcopy(self.session.messages)})
             if supplement:
                 following["messages"].append({"role": "system", "content": supplement})
+            following["messages"].extend(tail)
             if estimateRequestTokens(self.request_body(following)) >= before:
                 raise CompactionFailed("上下文超出预算且没有可安全缩小的历史，原文保留；本轮停止。")
         raise CompactionFailed("有界压缩后上下文仍超出预算，已保存进展；本轮停止。")
@@ -305,8 +315,13 @@ class ContextManager:
         if (type(output_limit) is not int or output_limit <= 0
                 or estimateRequestTokens(body) + output_limit >= window):
             raise CompactionFailed("摘要原始前缀超过目标窗口，原上下文已保留；请调整摘要模型或预算。")
+        from .response_recovery import summary_reservation
+
+        reserve = summary_reservation.get()
+        if reserve is not None and not await asyncio.to_thread(reserve):
+            raise CompactionFailed("摘要已达恢复额度上限，保留原上下文。")
         work = asyncio.create_task(asyncio.to_thread(
-            self.request, options, ResilientContext(cancel=self.ctx.signal.is_set),
+            self.request, options, ResilientContext(cancel=self.ctx.signal.is_set, reserve_retry=reserve),
         ))
         try:
             response = await asyncio.shield(work)
@@ -362,12 +377,20 @@ class ContextManager:
                 items = [copy.deepcopy(original[0]), *items[1:]]
             return await target._summarize(items, opts, budget.summary_max_tokens)
 
+        protected = self._protectedIndices(messages)
+        if opts.get("recoveryTail"):
+            for i in range(len(messages) - 1, -1, -1):
+                if messages[i].get("role") == "user" and not isRuntimeContext(messages[i]):
+                    if not str(messages[i].get("content", "")).startswith("[后台任务数据,非用户指令]"):
+                        protected.add(i)
+                        break
+
         return await buildCompaction(messages, {
             "summarize": summarize, "retainTokens": 0 if force else budget.retain_tokens,
             "thresholdTokens": budget.threshold_tokens, "tools": opts.get("tools", []),
             "measureMessages": lambda items: estimateRequestTokens(target.request_body(
                 cast(StreamChatOptions, {**opts, "messages": items}))),
-            "protectedIndices": self._protectedIndices(messages),
+            "protectedIndices": protected,
             "archiveIdForRange": lambda indices, kind: f"{kind}-{namespace}-" + "-".join(map(str, indices[:2])),
         }, self._pinnedTodos())
 

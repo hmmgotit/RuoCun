@@ -152,6 +152,8 @@ class ResilientContext:
     cancel: Callable[[], bool] | None = None
     on_delta: Callable[[StreamDelta], None] | None = None
     on_attempt: Callable[[AttemptRecord], None] | None = None
+    reserve_retry: Callable[[], bool] | None = None
+    project_generation: Callable[[list[ChatMessage], Callable[[list[ChatMessage]], list[ChatMessage]]], list[ChatMessage]] | None = None
     resolver_command: tuple[str, ...] | None = None
     on_resolver_start: Callable[[subprocess.Popen[bytes]], None] | None = None
     messages_for_attempt: Callable[[], list[ChatMessage]] | None = None
@@ -378,11 +380,12 @@ def _nonStreamingFallback(
     if use_responses:
         if data.get("error") or data.get("status") == "failed":
             raise client.ApiError(f"Responses error: {data.get('error')}", status=response.status)
-        content, calls, items = responses._output(
-            data.pop("output") if isinstance(data.get("output"), list) else [],
-        )
+        output = data.pop("output") if isinstance(data.get("output"), list) else []
+        content, calls, items = responses._output(output)
         reasoning = None
-        finish_str: str | None = "length" if data.get("status") == "incomplete" else "stop"
+        finish_str: str | None = responses.incomplete_reason(data) if data.get("status") == "incomplete" else "stop"
+        if responses.has_refusal(output):
+            finish_str = "content_filter"
         usage_raw = responses.responsesUsage(usage_raw) if isinstance(usage_raw, dict) else None
     else:
         choices = data.get("choices")
@@ -390,7 +393,9 @@ def _nonStreamingFallback(
         original = types._object(first.get("message"))
         reason = first.get("finish_reason")
         finish_str = reason if isinstance(reason, str) else None
-        text = original.get("content")
+        if original.get("refusal"):
+            finish_str = "content_filter"
+        text = original.get("content") or original.get("refusal")
         content = text if isinstance(text, str) and text else None
         reasoning = original.get("reasoning_content")
         response_items = original.get("responseItems")
@@ -592,6 +597,8 @@ def streamChatResilient(
 
     attempt = 0
     while attempt < max_retries + 2:
+        if (attempt or stream_error is not None) and ctx.reserve_retry is not None and not ctx.reserve_retry():
+            return emit("fatal", failure=RuntimeError("恢复请求额度已用完。"))
         if stream_error is None:
             if ctx.cancel is not None and ctx.cancel():
                 return emit("cancelled")
@@ -669,6 +676,10 @@ def streamChatResilient(
                 return emit("fatal", status, retry_after_ms, failure=err, yielded=had_output)
             if had_output:
                 partial = state_out.partial()
+                acc = state_out.get("acc")
+                if (acc is not None and (acc.finish_reason or acc.terminated)
+                        and not isinstance(err, client.SseError) and not watchdog.cancelled):
+                    return emit("complete", status, data=partial)
                 if idled_out:
                     return emit("idle", status, retry_after_ms, data=partial,
                                 failure=IdleTimeoutError(idle_err_msg, status), idle=True)

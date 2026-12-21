@@ -194,14 +194,17 @@ def fileLock(absolute: str) -> Iterator[None]:
         yield
 
 
-def atomicWrite(absolute: str, content: str) -> None:
+def atomicWrite(absolute: str, content: str, *, create_only: bool = False) -> None:
     parent = os.path.dirname(absolute)
     os.makedirs(parent, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f"{Path(absolute).name}.ruocun-", suffix=".tmp", dir=parent)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(content.encode("utf-8"))
-        os.replace(temporary, absolute)
+        if create_only:
+            os.link(temporary, absolute)
+        else:
+            os.replace(temporary, absolute)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)

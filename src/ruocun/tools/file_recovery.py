@@ -287,7 +287,10 @@ async def runRecoverableFileWrite(
     def publish(plan: PreparedFileWrite) -> str:
         if ctx.signal.is_set():
             raise InterruptedError("工具调用已取消")
-        atomicWrite(absolute, plan.content)
+        if ctx.stagedWrite is not None:
+            atomicWrite(absolute, plan.content, create_only=True)
+        else:
+            atomicWrite(absolute, plan.content)
         refreshReadBaseline(absolute, ctx)
         if track_write:
             ctx.pendingUnverifiedWrites.add(absolute)

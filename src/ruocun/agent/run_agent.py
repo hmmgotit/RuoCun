@@ -161,6 +161,7 @@ class PreparedAgentRun:
     mcp_runtime: AgentMcpRuntime | None = None
     archive_source_scope: str | None = None
     archive_source_indices: tuple[int, ...] | None = None
+    resume_generation: dict[str, Any] | None = None
 
     def apiTools(self) -> list[dict[str, Any]]:
         denied = self.permission.deniedTools()
@@ -210,6 +211,7 @@ def prepareAgentRun(
             raise AgentFailure("代理转录缺少原系统提示，拒绝继续。")
         prompt = initial_messages[0]["content"]
     child = Session(prompt, model, env=env)
+    child.process_cost = parent.process_cost
     child.mode = "plan" if mode == "plan" else "normal"
     if initial_messages is None:
         child.messages.append({"role": "user", "content": task.task})
@@ -275,7 +277,7 @@ async def runPreparedAgent(
         workspace = prepared.ctx.cwd or prepared.ctx.workspaceRoot
         response_refs.clear()
 
-        def child_view(messages: list[ChatMessage]) -> list[ChatMessage]:
+        def visible_memory(messages: list[ChatMessage]) -> list[ChatMessage]:
             history_view = prepared.ctx.projectHistoryView
             if history_view is not None:
                 return history_view(workspace, messages, observe)
@@ -283,6 +285,11 @@ async def runPreparedAgent(
             if view is None:
                 return filter_projection(messages, lambda _identity, _version: False)
             return view(prepared.ctx.cwd or prepared.ctx.workspaceRoot, messages)
+
+        def child_view(messages: list[ChatMessage]) -> list[ChatMessage]:
+            if context.project_generation:
+                return context.project_generation(messages, visible_memory)
+            return visible_memory(messages)
 
         opts, context = bind_request_view(opts, context, child_view)
         if request is not None:
@@ -309,11 +316,13 @@ async def runPreparedAgent(
                 authorization=ToolAuthorization.for_run(prepared.ctx, permit),
                 request=request_model, journal=journal, tool_batch_scope=tool_batch_scope,
                 api_tools=prepared.apiTools, on_boundary=on_boundary,
-                events=TurnEvents(prepare_assistant=protect_response, prepare_tool=protect_response),
+                events=TurnEvents(prepare_assistant=protect_response, prepare_tool=protect_response,
+                                  on_generation=getattr(journal, "save_generation", None)),
                 context_hooks=ContextHooks(
                     compact=context.recover_overflow, request_preflight=context.before_request,
                 ),
-                policy=TurnPolicy(max_turns=prepared.max_turns, reasoning_effort=prepared.reasoning_effort),
+                policy=TurnPolicy(max_turns=prepared.max_turns, reasoning_effort=prepared.reasoning_effort,
+                                  budget_hard=context.budget_hard, resume_generation=prepared.resume_generation),
                 feedback=ToolFeedbackOptions(self_challenge=True),
             )
     finally:
