@@ -85,6 +85,10 @@ class ProjectReview:
             raise ToolRejected("项目规则审批记录格式无效。")
         return {(row[0], row[1], row[2]) for row in rows}
 
+    def preview(self, proposed: set[Entry], sources: list[str], base: PermissionMode) -> set[Entry]:
+        approved = self._unpack(readNativeObjectForWrite(self.path))
+        return _effective(approved, proposed, sources, base)
+
     def update(self, proposed: set[Entry], sources: list[str], base: PermissionMode) -> set[Entry]:
         self.proposed = proposed
         self.approved = self._unpack(readNativeObjectForWrite(self.path))

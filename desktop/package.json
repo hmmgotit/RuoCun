@@ -1,0 +1,28 @@
+{
+  "name": "ruocun-desktop",
+  "version": "3.0.0",
+  "main": "desktop.cjs",
+  "private": true,
+  "scripts": {
+    "start": "electron desktop.cjs",
+    "build": "node build.cjs",
+    "check": "tsc --noEmit",
+    "qa": "node qa.cjs"
+  },
+  "dependencies": {
+    "lucide-react": "0.536.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.24",
+    "@types/react-dom": "18.3.7",
+    "electron": "45.8.2",
+    "esbuild": "0.25.10",
+    "pe-library": "2.0.3",
+    "playwright-core": "1.58.2",
+    "prettier": "3.6.2",
+    "resedit": "3.1.1",
+    "typescript": "5.9.3"
+  }
+}

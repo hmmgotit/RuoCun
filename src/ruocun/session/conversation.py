@@ -50,6 +50,10 @@ if TYPE_CHECKING:
 _T = TypeVar("_T")
 
 
+class PendingForeground(StoreError):
+    """调用方不能接管仍在执行或有排队输入的检查点。"""
+
+
 async def runSessionIO(operation: Callable[[], _T]) -> _T:
     """一旦开始导出或账户写入，取消时也要等结果明确后再释放调用方的锁。"""
     task = asyncio.create_task(asyncio.to_thread(operation))
@@ -142,6 +146,7 @@ class Conversation:
     async def open(
         cls, directory: Path, session_id: str, cwd: Path, runtime: RuntimeRecord,
         session: Session, secret: str, *, resume: bool, archive_import: ArchiveImport | None = None,
+        require_settled: bool = False,
     ) -> Conversation:
         if resume and not (directory / "session.db").is_file():
             raise ValueError("指定会话不存在，不能恢复为空会话。")
@@ -152,6 +157,10 @@ class Conversation:
             view = await worker.load_recovery_view()
             obj.owner_epoch = view.owner.owner_epoch
             if (checkpoint := view.checkpoint) is not None:
+                # 配对修复会保存新检查点。先查看原状态，不能以是否有自动恢复材料代替运行状态。
+                if require_settled and (checkpoint.background_state == "running"
+                                        or any(item.state == "queued" for item in checkpoint.accepted_inputs)):
+                    raise PendingForeground("原会话存在排队输入或中断的执行，请先在终端恢复并核对，不会自动重发。")
                 obj.revision = obj.opened_revision = checkpoint.revision
                 obj._saved_background = copy.deepcopy(checkpoint.background)
                 obj._accepted_inputs = checkpoint.accepted_inputs
@@ -253,7 +262,7 @@ class Conversation:
     async def consume_user(
         self, session: Session, input_id: str, *,
         model_content: str | list[dict[str, Any]] | None = None, rejected: bool = False,
-        hook_context: str = "",
+        hook_context: str = "", retain_input_id: bool = False,
     ) -> bool:
         """在调度器安全边界消费排队输入，待在途请求结束后再更新模型上下文。"""
         async with self._checkpoint_lock:
@@ -271,8 +280,9 @@ class Conversation:
                 projected = inputContent(saved_model) if model_content is None else model_content
                 if self._safe(projected) != projected:
                     raise ValueError("模型输入无法完整保存，保留排队原文，停止本次消费。")
-                messages = [*messages, {"role": "user", "content": copy.deepcopy(projected),
-                                        **({"ruocun_input_id": item.input_id} if projected != original else {})}]
+                # 桌面用接纳身份定位一轮，重复文本、分页和压缩都不能靠位置或字符串匹配。
+                identity = {"ruocun_input_id": item.input_id} if retain_input_id or projected != original else {}
+                messages = [*messages, {"role": "user", "content": copy.deepcopy(projected), **identity}]
                 if hook_context:
                     messages.append({"role": "system", "content": self.redact(hook_context)})
             replacement = replace(item, state="discarded" if rejected else "consumed",

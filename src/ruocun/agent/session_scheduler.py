@@ -57,12 +57,14 @@ class SessionScheduler:
         deliver_background: Callable[[], Awaitable[None]] | None = None,
         on_combined_inputs: Callable[[list[str]], None] | None = None,
         start_paused: bool = False,
+        has_background_events: Callable[[], bool] | None = None,
     ) -> None:
         self._queued, self._queue, self._consume = queued_inputs, queue_user, consume_user
         self._on_combined_inputs = on_combined_inputs
         self._discard, self._persist_state, self._run = discard_queued, set_state, run
         self._notice = notice
         self._background, self._deliver_background = background_runtime, deliver_background
+        self._has_background_events = has_background_events
         self._wait: WaitHandle | None = None
         self._preserving_wait = False
         self._unsubscribe = background_runtime.subscribe(self._on_background) if background_runtime is not None else lambda: None
@@ -117,6 +119,8 @@ class SessionScheduler:
         self._notify(schedule=True)
 
     def _has_events(self) -> bool:
+        if self._has_background_events is not None:
+            return self._has_background_events()
         return bool(self._background is not None and self._background.events())
 
     def subscribe(self, callback: Callable[[SchedulerStatus], None]) -> Callable[[], None]:
@@ -218,6 +222,14 @@ class SessionScheduler:
     @property
     def _busy(self) -> bool:
         return self._active_generation is not None or self._scheduled
+
+    @property
+    def foreground_idle(self) -> bool:
+        return not self._busy and self._state in {"idle", "paused"}
+
+    @property
+    def foreground_settled(self) -> bool:
+        return self.foreground_idle and not self._queued()
 
     def _can_start(self) -> bool:
         return self._state == "idle" and (self._recovered_turn or bool(self._queued()) or self._has_events())

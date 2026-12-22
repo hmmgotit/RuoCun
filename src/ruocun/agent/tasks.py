@@ -7,7 +7,7 @@ import copy
 import threading
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from time import time_ns
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -132,6 +132,15 @@ class TaskManager:
         self._tasks: dict[str, BgTask] = {}
         self._manual_counter = 0
         self._closed = False
+        self.on_agent: Callable[[BgTask, str, bool], None] | None = None
+
+    def _notify_agent(self, task: BgTask, record: RunRecord, *, sender: dict[str, Any] | None = None) -> None:
+        if self.on_agent is None:
+            return
+        source = sender or record.snapshot.get("task_send_ref") or record.snapshot.get("parent_tool_ref")
+        if isinstance(source, dict) and source.get("scope") == "main" and isinstance(source.get("tool_call_id"), str):
+            with suppress(Exception):  # 展示回调不参与任务准入和持久提交。
+                self.on_agent(task, source["tool_call_id"], sender is not None)
 
     @asynccontextmanager
     async def _admit(self, prepared: PreparedAgentRun) -> AsyncIterator[AsyncExitStack]:
@@ -304,12 +313,14 @@ class TaskManager:
         entry = ForegroundAgent(task, signal, eligible, self._lock, record)
         self._foreground[task.runId] = entry
         self._tasks[task.id] = task
+        self._notify_agent(task, record)
         return entry
 
     def finish_foreground(self, entry: ForegroundAgent, status: ExecutionStatus, *, result: str | None = None,
                           ended_at: int | None = None, transferred: bool = False) -> None:
         self._foreground.pop(entry.task.runId, None)
         entry.task.finish(status, ended_at, result)
+        self._notify_agent(entry.task, entry.record)
         if entry.requested is not None and not entry.requested.done():
             entry.requested.set_result(transferred)
         self._gc()
@@ -379,6 +390,7 @@ class TaskManager:
                 return True
             updated = replace(record, snapshot={**record.snapshot, "task_inbox": [*inbox, {"sender": sender, "message": safe}]})
             await self._persist_task(updated)
+            self._notify_agent(task, updated, sender=sender)
             return True
 
     async def create(self, description: str) -> str:
@@ -606,11 +618,15 @@ class TaskManager:
         with original_task_turn(task_usage_owners(execution.record.snapshot)):
             execution.executor = asyncio.create_task(execution.run(), name="ruocun-agent-" + task.runId)
             track_model_task(execution.executor)
+        if execution.task_send is not None:
+            self._notify_agent(task, execution.record, sender=asdict(execution.task_send))
+        self._notify_agent(task, execution.record)
 
-    async def cancel(self, task_id: str) -> Literal["canceling", "canceled"] | None:
+    async def cancel(self, task_id: str, *, run_id: str | None = None) -> Literal["canceling", "canceled"] | None:
         async with self._lock:
             task = self._tasks.get(task_id)
-            if task is None or task.status not in {"launching", "running"}:
+            if (task is None or run_id is not None and task.runId != run_id
+                    or task.status not in {"launching", "running"}):
                 return None
             if task.kind == "manual":
                 record = await self._task_record(task)
@@ -644,7 +660,18 @@ class TaskManager:
                                 event_id=f"{ref.run_id}:message-parent:{sender.tool_call_id}" if sender is not None else None)
             return True
 
-    async def close(self) -> None:
+    @property
+    def executors_idle(self) -> bool:
+        return not (self._foreground or self._runs or self._monitors)
+
+    async def wait_executors(self, previous: set[str]) -> None:
+        """等待本轮代理和监控完成停止钩子及资源回收，保留任务管理器供下一轮使用。"""
+        active = [item.executor for group in (self._monitors, self._runs)
+                  for key, item in group.items() if key not in previous and item.executor is not None]
+        if active:
+            await asyncio.gather(*(asyncio.shield(task) for task in active))
+
+    async def close(self, *, preserve_manual: bool = False) -> None:
         from .run_agent import closePreparedAgentMcp
 
         self._closed = True
@@ -664,7 +691,7 @@ class TaskManager:
                     signal = execution.signal if isinstance(execution, _MonitorExecution) else execution.prepared.ctx.signal
                     signal.set()
             await asyncio.gather(*(item.executor for item in active if item.executor is not None))
-        if not self.conversation.blocked:
+        if not self.conversation.blocked and not preserve_manual:
             for task in self.running():
                 if task.kind == "manual":
                     await self.cancel(task.id)

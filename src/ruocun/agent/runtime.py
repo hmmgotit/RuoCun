@@ -129,8 +129,9 @@ from ..session.contract import (
     RecoveryView,
     RuntimeRecord,
     StoreError,
+    ToolRecord,
 )
-from ..session.conversation import Conversation, runSessionIO
+from ..session.conversation import Conversation, PendingForeground, runSessionIO
 from ..session.inputs import isHumanSubmission, modelInput, originalInput
 from ..session.log import findResumableId, listSessions, loadState
 from ..session.recovery import (
@@ -184,6 +185,7 @@ from .controlled_learning import (
     reflectControlled,
 )
 from .deck_bridge import DeckBridge, DeckOptions, deck_managed
+from .desktop_session import DesktopSession, capture_baseline
 from .files import filesReport
 from .foreground_recovery import (
     describeForegroundRecovery,
@@ -532,6 +534,11 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         managed_deck = deck_managed(env) and not args.prompt
     except ValueError as exc:
         raise CliError(str(exc)) from exc
+    # 桌面控制权与收尾凭据目录只取自启动进程，工作区 .env 无权开启此入口。
+    desktop_mode = (managed_deck and os.environ.get("RUOCUN_DECK_MANAGED") == "1"
+                    and os.environ.get("RUOCUN_DESKTOP") == "1")
+    if desktop_mode and not Path(os.environ.get("AGENT_DECK_HOME", "")).is_absolute():
+        raise CliError("桌面启动缺少实例私有目录。")
     terminal_session = not args.prompt and not managed_deck and (broker_factory is not None or sys.stdin.isatty())
     interactive = bool(terminal_session or managed_deck)
     terminal_approval = bool(args.prompt) and sys.stdin.isatty()
@@ -645,6 +652,14 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     skill_controls = SkillControls(user_root, cwd)
     skill_discovery = SkillDiscovery(cwd, disk_enabled=not no_disk_skills)
     agent_definitions = await loadAgentDefinitions(cwd, user_root, extension_sources, env=env, disabled=no_disk_skills)
+    def project_config_present() -> bool:
+        project_agent_hooks = not args.no_hooks and any(
+            definition.source == "projectSettings" and definition.hooks for definition in agent_definitions.values())
+        return trust.hasProjectConfig(cwd) or project_agent_hooks
+
+    if desktop_mode and not await trust.shouldTrustProject(
+            cwd, userRoot=user_root, environ=os.environ, projectConfigPresent=project_config_present()):
+        raise CliError("项目尚未信任，请先核对配置，再在该目录的终端执行 ruocun trust。")
     skills = await loadRuntimeSkills(cwd, user_root, extension_sources, disabled=args.no_skills,
                                      controls=skill_controls, discovery=skill_discovery)
     disabled_skills = frozenset(skill_controls.disabled)  # 当前进程仍使用启动时记录的开关值。
@@ -717,6 +732,12 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 text += "使用 MemoryRead 的 project: 查询或工程 ID 查看证据。"
             if "MemoryWrite" in names:
                 text += "明确忘记或更正时用 MemoryWrite 提交并报告回执。"
+        if desktop_mode and "SendUserMessage" in names:
+            text += ("\n\n桌面进展说明：多步任务开始时，以及有重要发现需要调整方案时，"
+                     "主动用 SendUserMessage（status=proactive，不附文件）向用户简短说明下一步和原因。"
+                     "将说明和紧接着的实际操作放在同一批工具调用里，不为汇报单独安排一轮。"
+                     "只说可公开的行动、依据和已验证的事实，不披露内部推理或敏感信息。"
+                     "简单问答直接回复，无需汇报每一步。")
         if terminal_session and getLang() == "zh":
             text += ("\n\n中文终端思考语言：除非用户明确指定思考语言，推理正文始终使用简体中文。"
                      "即使输入或工具结果包含英文也保持中文思考。代码、命令和标识符保留原文。")
@@ -746,10 +767,14 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             raise CliError("指定会话仍有活动所有者，未接管。")
         del previous_state
     session_dir = sessions_root / selected
-    conversation = await Conversation.open(
-        session_dir, selected, cwd, runtime, session, account["key"],
-        resume=args.resume is not None,
-    )
+    try:
+        conversation = await Conversation.open(
+            session_dir, selected, cwd, runtime, session, account["key"],
+            resume=args.resume is not None, require_settled=desktop_mode,
+        )
+    except PendingForeground as error:
+        print(str(error), file=sys.stderr)
+        return 74
     accounting = SessionUsage(session_dir / "model-usage.sqlite3",
                               has_history=args.resume is not None)
     session.process_cost = lambda: accounting.process_cost(session.reference_cost)
@@ -803,6 +828,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
     observer_stop = asyncio.Event()
     scheduler: SessionScheduler | None = None
     deck: DeckBridge | None = None
+    desktop: DesktopSession | None = None
     deck_events: TurnDisplay | None = None
     deck_stop = asyncio.Event()
     mcp_manager: Any = None
@@ -1054,11 +1080,19 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         kind = value.get("kind")
         if broker is None and deck_events is None and kind != "content":
             return
+        progress = desktop.progress if desktop is not None else None
+        if progress is not None and kind in ("tool_call", "content"):
+            progress.end_thinking()
         if kind in ("content", "reasoning"):
             text = str(value.get("text", ""))
             safe = _display(conversation.redact(text))
             if deck_events is not None:
                 (deck_events.content if kind == "content" else deck_events.reasoning)(safe)
+                if kind == "reasoning" and progress is not None:
+                    if value.get("publicSummary") is True:
+                        progress.record("summary", safe)
+                    elif value.get("displayThinking") is True:
+                        progress.record("thinking", safe)
             if broker is not None:
                 broker.emit_event(kind, text=safe)
             elif kind == "content":
@@ -1081,6 +1115,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         safe_requests = []
         for request in requests:
             safe = request.copy()
+            if desktop_mode and "executionCwd" in safe and render_value(safe["executionCwd"]) != safe["executionCwd"]:
+                del safe["executionCwd"]
             safe["summary"] = render_value(safe["summary"])
             safe["toolName"] = render_value(safe["toolName"])
             if "argsJson" in safe:
@@ -1513,7 +1549,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             if history_text:
                 contexts.append(history_text)
         accepted = await conversation.consume_user(session, input_id, model_content=projection, rejected=outcome.block,
-                                                   hook_context="\n\n".join(contexts))
+                                                   hook_context="\n\n".join(contexts), retain_input_id=desktop_mode)
         if accepted and task_memory is not None:
             memory_audit.task_recalled(task_memory.ids, task_memory.statistics)
         if deck is not None:
@@ -1552,6 +1588,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         return accepted
 
     async def discard_queued(state: str) -> None:
+        if desktop is not None and desktop.abandoned:
+            return  # 保留尚未消费的输入及检查点，交给原终端恢复流程。
         await conversation.discard_queued(session, state=state)
 
     async def set_state(state: str) -> None:
@@ -1561,11 +1599,24 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
 
     try:
         startup.pop_all()  # 现在由普通会话的退出清理接管同一个输入代理。
+        if desktop_mode:
+            # 最先注册，待后续回调、会话文件和受管资源均已关闭再发布凭据。
+            def confirm_exit(error_type: object, _error: object, _trace: object) -> None:
+                if deck is not None and background is not None:
+                    deck.publish_closed(error_type is None and not conversation.blocked and exit_code != 74
+                                        and background.fault is None and not background.checkpointUnknown)
+
+            startup.push(confirm_exit)
         on_session_pause = pause
         signal.signal(signal.SIGINT, interrupt)
         if managed_deck:
             signal.signal(signal.SIGTERM, interrupt)
-        shell_manager = ManagedShellManager(session_dir, selected, conversation)
+        runner = None
+        if desktop_mode:
+            from ..desktop.runner import runner_command
+
+            runner = runner_command()
+        shell_manager = ManagedShellManager(session_dir, selected, conversation, runner_command=runner)
         ctx.managedShell = shell_manager
         await shell_manager.restore(report_errors=True)
         background = BackgroundRuntime(store=conversation, workspaceRoot=cwd)
@@ -1593,12 +1644,25 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         if permissions.projectReview.proposed != permissions.projectReview.approved:
             output("项目权限规则有待认可变更。使用 /permissions review 查看并整批认可。")
         saved_inputs: tuple[AcceptedInput, ...] = ()
-        if args.resume and (session_dir / "task-permissions.json").is_file():
+        previous_runs: set[str] = set()
+        previous_tools: tuple[ToolRecord, ...] = ()
+        if args.resume and (desktop_mode or (session_dir / "task-permissions.json").is_file()):
             task_view = await conversation.worker.load_recovery_view()
+            if desktop_mode:
+                previous_runs = {run.run_ref.run_id for run in task_view.runs}
+                previous_tools = task_view.tool_records
             if task_view.checkpoint is not None:
                 saved_inputs = task_view.checkpoint.accepted_inputs
+            del task_view
         permissions.bindTaskRecovery(session_dir, saved_inputs)
         revoke_recovery = permissions.endTask
+
+        def desktop_may_read(path: Path) -> bool:
+            return permissions.mayReadForRecovery(path.as_posix())
+
+        # 直接发送触发启动时，在 MCP 服务和 SessionStart 等可写扩展启动前取样。
+        first_id = os.environ.get("RUOCUN_DESKTOP_FIRST_ID", "") if desktop_mode else ""
+        first_baseline = await capture_baseline(cwd, desktop_may_read) if first_id else None
 
         def foreground_binding() -> str:
             return recoveryBinding(account["key"], os.path.normcase(str(cwd)), session.model, account["provider"],
@@ -1627,6 +1691,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         recovery = RecoveryController(conversation, session, background, shell_manager, workspace_root=cwd,
                                       may_read_file=permissions.mayReadForRecovery)
         await recovery.recover()
+        if desktop_mode and background.recoveredWait is not None:
+            output("原会话仍有未结束的等待，请先在终端核对并恢复。")
+            return 74
         resume_on_open = (args.resume and not args.prompt and not managed_deck
                           and conversation.was_running_at_open)
         resume_queued = (resume_on_open and not conversation.blocked and
@@ -1803,14 +1870,13 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         conversation.policy_version, conversation.approval_ref = "permissions-v1", "gate-approved"
         if onboarding_trust is not None:
             output(t("onboard.done"))
-        project_agent_hooks = not args.no_hooks and any(
-            definition.source == "projectSettings" and definition.hooks for definition in agent_definitions.values())
-        project_present = trust.hasProjectConfig(cwd) or project_agent_hooks
-        trusted = await trust.shouldTrustProject(cwd, userRoot=user_root, environ=env,
-                                                projectConfigPresent=project_present)
+        trusted = await trust.shouldTrustProject(cwd, userRoot=user_root, environ=os.environ if desktop_mode else env,
+                                                projectConfigPresent=project_config_present())
         if onboarding_trust is False:
             output(t("trust.untrusted"))
         elif onboarding_trust is None and not trusted:
+            if desktop_mode:
+                raise CliError("项目尚未信任，请在终端核对配置并执行 ruocun trust。")
             if interactive and (await ask(f"是否信任项目 {cwd} 并加载其 settings/hook 配置？[y/N] ")).strip().lower() in {"y", "yes"}:
                 await trust.addTrusted(cwd, userRoot=user_root)
                 trusted = True
@@ -1918,6 +1984,8 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         bind_classifier()
         permissions.bindAudit(session_dir, env, redact=conversation.redact)
 
+        if desktop_mode:
+            permissions.approvalCwd = lambda: Path(ctx.cwd or ctx.executionRoot)
         bind_tool_permissions(ctx, permissions)
         handoff = createAgentHandoff(classifier_context, call_classifier, output)
         ctx.runAgent = agent_runner = createAgentRunner(
@@ -2205,10 +2273,15 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         account_actions = AccountActions(list_accounts, switch_account, remove_account, add_account, fetchModels)
 
         def other_accounts() -> list[str]:
+            if desktop_mode:
+                return []
             return [name for name in profile_config.get("profiles", {}) if name != profile_config.get("activeProfile")]
 
         async def stop_unavailable_background() -> None:
             assert background is not None and shell_manager is not None
+            if desktop is not None:
+                await desktop.cancel_background()
+                return
             for task in task_manager.running():
                 if task.status == "running":
                     await task_manager.cancel(task.id)
@@ -2473,6 +2546,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                                                    active_clues.trigger, active_clues.trigger_call, active_clues.evidence,
                                                    attempt.index, attempt.http_status)
 
+                # 只改本次桌面主任务，避免共享给学习、子代理或其他后台请求。
+                if desktop is not None and not completed_reply_only:
+                    opts = {**opts, "desktopSummary": True}
                 response = request(opts, replace(context, on_attempt=audit_attempt), observed_history=observe)
                 if active_clues is not None:
                     if response.status == "complete":
@@ -2499,6 +2575,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                         on_tool_boundary=None if args.no_skills else publish_skills,
                         events=TurnEvents(
                             on_delta=None if completed_reply_only else delta, on_tool_result=tool_result, notice=output,
+                            on_tool_status=desktop.tool_observer() if desktop is not None else None,
                             prepare_assistant=protect_response,
                             prepare_tool=protect_response,
                             on_assistant_saved=emit_saved_reply,
@@ -2619,15 +2696,17 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 exit_code = 75 if result.status == "context_limit" else 74
             if exit_code and broker is not None:
                 await broker.close()
-            if exit_code and managed_deck:
+            if exit_code and managed_deck and not desktop_mode:
                 deck_stop.set()
             return result
 
         scheduler = SessionScheduler(
             queued_inputs=conversation.queued_inputs, queue_user=queue_user, consume_user=consume_user,
-            on_combined_inputs=accounting.combine, start_paused=resume_on_open,
+            on_combined_inputs=accounting.combine, start_paused=resume_on_open or desktop_mode,
             discard_queued=discard_queued, set_state=set_state, run=run, notice=output,
-            background_runtime=background, deliver_background=lambda: delivery.deliver(background.events()),
+            background_runtime=background,
+            has_background_events=(lambda: desktop is not None and bool(desktop.events())) if desktop_mode else None,
+            deliver_background=lambda: delivery.deliver(desktop.events() if desktop else background.events()),
         )
         if broker is not None:
             terminal = broker
@@ -2637,6 +2716,17 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         await persist_goal_mode(long_task)
         await maybeCleanup(cwd, sessions_dir=sessions_root, runtime=runtime, environ=env,
                            protection_root=user_root / "sessions")
+        if desktop_mode:
+            desktop = DesktopSession(
+                scheduler=scheduler, background=background, tasks=task_manager, shell=shell_manager,
+                conversation=conversation, sandbox=ctx.currentSandboxEnabled,
+                accounting=accounting, context_window=lambda: context_manager.context_window,
+                may_read=desktop_may_read, first_id=first_id, first_baseline=first_baseline,
+                pause=pause, end_task=end_task, shutdown=deck_stop, uncertain=lambda: exit_code == 74,
+            )
+            ctx.onProgress = desktop.update
+            task_manager.on_agent = desktop.agent_event
+            first_baseline = None
         start_hook = await session_hook("SessionStart", lifecycle_id,
                                         RunCtx(str(cwd), source="resume" if args.resume else "startup"), cancelled)
         messages = [message for message in session.messages if not (
@@ -2652,15 +2742,34 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             broker.restore_history(render_value([message for message in session.messages if not isRuntimeContext(message)]))
             await broker.drain_render()
 
+        previous_todos = ctx.todos if desktop is not None and args.resume else None
+
         def deck_tasks() -> list[dict[str, Any]]:
-            return [{"taskId": task.id, "runId": task.runId, "kind": task.kind,
+            rows = [{"taskId": task.id, "runId": task.runId, "kind": task.kind,
                      "description": task.description, "status": task.status, "progress": task.summary,
-                     "result": (task.result or task.error or "")[:8000]} for task in task_manager.all()]
+                     "result": (task.result or task.error or "")[:8000]} for task in task_manager.all()
+                    if task.runId not in previous_runs]
+            if desktop is not None:
+                rows.extend({"taskId": run.taskId, "runId": run.runId, "kind": run.kind,
+                             "description": run.description, "status": run.status, "progress": run.progress,
+                             "result": (run.result or "")[:8000]} for run in desktop.background.snapshots()
+                            if run.kind == "shell" and run.runId not in previous_runs)
+            return rows
 
         def set_deck_mode(mode: str) -> None:
             permissions.setDeckMode(cast(PermissionMode, mode))
             options["tools"] = api_tools()
             update_terminal_status()
+
+        async def set_desktop_sandbox(enabled: bool) -> None:
+            async with permission_commands:
+                previous = args.sandbox
+                args.sandbox = ctx.sandboxEnabled = enabled
+                try:
+                    await refresh_system_prompt(sanitize=True)
+                except BaseException:
+                    args.sandbox = ctx.sandboxEnabled = previous
+                    raise
 
         async def submit_deck_message(text: str) -> AcceptedInput | None:
             if conversation.blocked or closing or exit_code:
@@ -2668,17 +2777,26 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             assert scheduler is not None
             return await scheduler.submit(text, queue_user=lambda item: queue_human(item, deck_input=True))
 
+        if desktop is not None:
+            if args.resume:
+                from ..desktop.preview import HistoryProjection
+
+                desktop.history = HistoryProjection(cwd, desktop.may_read, saved_inputs, previous_tools, session.messages)
+                previous_tools = ()
+            await scheduler.recover(conversation.foreground_state)
         deck = await DeckBridge.start(DeckOptions(
             scheduler=scheduler, session=session, runtime=background, cwd=cwd, version=__version__,
-            writable=not args.prompt, tasks=deck_tasks, todos=lambda: ctx.todos,
+            writable=not args.prompt, tasks=deck_tasks, todos=lambda: [] if ctx.todos is previous_todos else ctx.todos,
             getPermissionMode=permissions.getMode, setPermissionMode=set_deck_mode,
+            setDesktopSandbox=set_desktop_sandbox if desktop is not None else None,
             title=lambda: conversation._title, redact=conversation.redact, submitMessage=submit_deck_message,
+            desktop=desktop,
         ), env=env)
         if deck is not None:
             deck_events = deck.events()
         elif managed_deck:
             raise CliError("Deck 托管桥未启动，请检查本地面板配置。")
-        if managed_deck:
+        if managed_deck and not desktop_mode:
             scheduler.subscribe(lambda _status: deck_stop.set() if conversation.blocked else None)
         if resume_on_open and not cancelled.is_set():
             if claimed_recovery_input is not None:
@@ -2755,8 +2873,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                 for evidence_line in await recovery.startup_evidence():
                     output(evidence_line)
             return 130 if cancelled.is_set() else 74
-        await scheduler.recover("idle" if resume_queued else conversation.foreground_state,
-                                resume_turn=bool(recovered_batches or recovered_generation))
+        if not desktop_mode:
+            await scheduler.recover("idle" if resume_queued else conversation.foreground_state,
+                                    resume_turn=bool(recovered_batches or recovered_generation))
         output(f"RuoCun · {session.model}\n会话：{selected}\n目录：{cwd}")
         if controlled_learning:
             output("受控自动积累已开启：有本轮依据才提炼，最多6次分析/本次启动，每次最多2条项目经验。")
@@ -3242,6 +3361,11 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
         first = " ".join(args.prompt)
         if managed_deck:
             await deck_stop.wait()
+            if desktop is not None and desktop.abandoned:
+                exit_code = 74
+                return exit_code
+            if desktop is not None and desktop.closing and not desktop.busy:
+                return 74 if conversation.blocked or exit_code == 74 else 0
             return 74 if conversation.blocked else exit_code
         if broker is None and not first:
             # 恢复空闲会话的已确认队列时，先处理已获信的回合，再顺序读取 stdin。
@@ -3343,7 +3467,10 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
             try:
                 try:
                     if tasks is not None:
-                        await tasks.close()
+                        if desktop_mode:
+                            await tasks.close(preserve_manual=True)
+                        else:
+                            await tasks.close()
                 finally:
                     try:
                         observer_stop.set()
@@ -3360,6 +3487,7 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                     if memory_task is not None:
                         await memory_task
                     if (lifecycle_ready and not conversation.blocked and sys.exc_info()[0] is None
+                            and not (desktop is not None and desktop.abandoned)
                             and (not args.prompt or not prompt_rejected and scheduler is not None
                                  and scheduler.lastError is None)):
                         await session_hook("SessionEnd", lifecycle_id, RunCtx(str(cwd)), threading.Event())
@@ -3378,7 +3506,9 @@ async def _run_session(args: argparse.Namespace, startup: AsyncExitStack, broker
                                     raise
                     finally:
                         try:
-                            if preserve_pause and not conversation.blocked:
+                            # 拒绝桌面接续时不把原 running 检查点覆写为 paused。
+                            if (preserve_pause and not conversation.blocked
+                                    and (not desktop_mode or desktop is not None and not desktop.abandoned)):
                                 await conversation.set_foreground_state(session, "paused")
                         finally:
                             try:

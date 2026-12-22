@@ -230,6 +230,7 @@ class McpManager:
                 return result if isinstance(result, str) else format_result(result)
             return Tool(name=f"mcp__{name}__{suffix}", description=description, schema=schema, apiParameters=api,
                         capability="network", handler=handler, persistentEffect=True,
+                        serviceCwd=None if connection.config.get("url") else str(self.cwd),
                         approvalScope=hashlib.sha256(json.dumps([connection.config, method], sort_keys=True,
                             ensure_ascii=False).encode()).hexdigest() if method.startswith("resources/") else None)
 

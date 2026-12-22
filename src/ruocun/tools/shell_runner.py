@@ -79,6 +79,8 @@ def write_signed(path: Path, payload: dict[str, Any], capability: bytes) -> None
 
 def read_document(path: Path) -> bytes:
     """有界读取，保留签名文件的原始字节，包括非规范化的空格与编码。"""
+    # 目录本身可能仍是普通路径，加上文件名后才超过 Windows 长度限制。
+    path = local_path(path)
     try:
         stream = path.open("rb", buffering=0)
     except PermissionError as error:
@@ -247,7 +249,8 @@ class Runner:
             raise ValueError("runner协议或包版本不匹配。")
         if self.manifest.get("package_files") != package_files():
             raise ValueError("runner与controller未使用同一包代码。")
-        if any((directory / name).exists() for name in ("runner-state.json", "start.claim", "terminal.json", "grant.json")):
+        previous = ("runner-state.json", "start.claim", "terminal.json", "grant.json")
+        if any(local_path(directory / name).exists() for name in previous):
             raise ValueError("旧runner材料已存在，拒绝再次启动执行器。")
         self.plan = parse_plan(self.manifest["plan"])
         validate_manifest(self.manifest, session_id=self.manifest["session_id"], run_id=self.manifest["run_id"],

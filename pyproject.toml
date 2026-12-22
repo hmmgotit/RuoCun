@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ruocun"
 dynamic = ["version"]
-description = "若存 Code（RuoCun）— Python 终端编码助手"
+description = "若存（RuoCun）桌面版与终端编码助手的 Python 引擎及命令行入口"
 readme = "README.md"
 requires-python = "==3.11.*"
 license = "MIT"

@@ -22,8 +22,11 @@ async def _handle(args: ToolArgs, ctx: ToolContext) -> str:
             parts.append(f"\n---\n附件:{Path(path).name}\n```\n{excerpt}\n```")
         except (OSError, ValueError):
             parts.append(f"\n(附件 {path} 读取失败)")
-    if args["status"] == "proactive" and ctx.notifyUser is not None:
-        ctx.notifyUser(utf16_slice(args["message"], 100))
+    if args["status"] == "proactive":
+        if ctx.onProgress is not None:
+            ctx.onProgress(args["message"], ctx.toolCallId)
+        elif ctx.notifyUser is not None:
+            ctx.notifyUser(utf16_slice(args["message"], 100))
     return "\n".join(parts)
 DESCRIPTION = (
     "发送用户可见的 Markdown 消息，可附工作区文件路径。回复当前问题用 status=normal；主动汇报进展或阻塞用 status=proactive。"

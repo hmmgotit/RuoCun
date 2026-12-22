@@ -382,6 +382,8 @@ def _nonStreamingFallback(
             raise client.ApiError(f"Responses error: {data.get('error')}", status=response.status)
         output = data.pop("output") if isinstance(data.get("output"), list) else []
         content, calls, items = responses._output(output)
+        if opts.get("desktopSummary"):
+            items = responses.without_summary(items)
         reasoning = None
         finish_str: str | None = responses.incomplete_reason(data) if data.get("status") == "incomplete" else "stop"
         if responses.has_refusal(output):
@@ -615,9 +617,13 @@ def streamChatResilient(
                         'The value of "delay" is out of range. '
                         'It must be an integer between 0 and 4294967295.'
                     )
-                fb = _nonStreamingFallback(current_options(), attempt_send, env)
+                fallback_options = current_options()
+                fb = _nonStreamingFallback(fallback_options, attempt_send, env)
                 watchdog.check()
                 if ctx.on_delta is not None:
+                    thinking = fb[1].get("reasoningContent")
+                    if client.desktop_thinking(fallback_options) and isinstance(thinking, str) and thinking:
+                        ctx.on_delta({"kind": "reasoning", "text": thinking, "displayThinking": True})
                     for delta in fb[0]:
                         ctx.on_delta(delta)
                 return emit("complete", 200, data=fb)

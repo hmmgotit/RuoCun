@@ -110,9 +110,15 @@ class SessionUsage:
         return {"costCNY": None, "cachePercent": None, "unavailable": True}
 
     def process_cost(self, fallback: Callable[[], float] | None = None) -> float:
+        return self.cost_and_summary(fallback)[0]
+
+    def cost_and_summary(self, fallback: Callable[[], float] | None = None) -> tuple[float, dict[str, Any]]:
+        """从同一份账本快照取得进程预算用量和会话累计值。"""
         report = self.summary(None)
         confirmed = self._last_total - self._opening_cost if self._opening_cost is not None else 0.0
-        return max(confirmed, fallback()) if report.get("unavailable") and fallback is not None else confirmed
+        if report.get("unavailable") and fallback is not None:
+            confirmed = max(confirmed, fallback())
+        return confirmed, report
 
     def track_task(self, task: asyncio.Task[Any], turn: str) -> None:
         self._jobs[turn] += 1

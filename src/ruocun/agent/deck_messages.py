@@ -104,6 +104,8 @@ def messageRevision(messages: Sequence[ChatMessage], *, redact: Callable[[str], 
 def messagePage(
     all_messages: Sequence[ChatMessage], before: int | None = None, limit: int = 100,
     *, redact: Callable[[str], str] | None = None,
+    project: Callable[[Sequence[ChatMessage]], list[ChatMessage]] | None = None,
+    include_input_ids: bool = False,
 ) -> dict[str, Any]:
     messages = [message for message in all_messages if message.get("role") != "system" and not isRuntimeContext(message)]
     total = len(messages)
@@ -111,8 +113,17 @@ def messagePage(
     size = 0
     page: list[dict[str, Any]] = []
     limit = min(100, max(1, limit))
+    prefix = messages
+    if project is not None:
+        # 只复核本页及修订号使用的前缀，保留原分页位置。跨页找不到调用时隐藏旧输出。
+        left = max(0, end - limit)
+        prefix = project(messages[:3])
+        messages[left:end] = project(messages[left:end])
     while start > 0 and len(page) < limit:
-        message = normalizeMessage(messages[start - 1], start - 1, redact=redact)
+        row = messages[start - 1]
+        message = normalizeMessage(row, start - 1, redact=redact)
+        if include_input_ids and row.get("role") == "user" and (input_id := row.get("ruocun_input_id")):
+            message["inputId"] = input_id
         size += len(json_bytes(message))
         if page and size > 1_200_000:
             break
@@ -121,5 +132,5 @@ def messagePage(
     page.reverse()
     return {"messages": page, "pagination": {
         "total": total, "start": start, "end": end, "hasMore": start > 0, "nextBefore": start,
-        "revision": messageRevision(messages, redact=redact),
+        "revision": messageRevision(prefix, redact=redact),
     }}

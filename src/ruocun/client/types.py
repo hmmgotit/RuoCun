@@ -35,6 +35,7 @@ class StreamChatOptions(TypedDict, total=False):
     tools: list[ApiTool]
     recoveryTail: list[ChatMessage]
     parallelToolCalls: bool
+    desktopSummary: bool
     extra: dict[str, Any]
     maxTokens: int
     idleTimeoutMs: int

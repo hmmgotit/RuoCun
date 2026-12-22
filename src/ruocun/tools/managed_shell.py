@@ -217,7 +217,7 @@ class ManagedShellManager:
         if entry.terminal is not None:
             return entry.terminal
         directory = entry.directory
-        file = directory / "terminal.json"
+        file = local_path(directory / "terminal.json")
         if not file.exists():
             return None
         source = hashlib.sha256()
@@ -438,7 +438,8 @@ class ManagedShellManager:
                 raise ToolRejected("启动前已取消，命令未执行。")
             await self._spawn(entry)
             deadline = time.monotonic() + 10
-            while not (run_dir / "runner-state.json").exists():
+            state_file = local_path(run_dir / "runner-state.json")
+            while not state_file.exists():
                 if signal.is_set():
                     raise ToolRejected("runner启动等待已取消，命令未执行。")
                 launcher = self._launchers.get(run_id)
@@ -609,6 +610,14 @@ class ManagedShellManager:
                 "timedOut": bool(entry.terminal and entry.terminal.get("timed_out")),
                 "sandboxEnabled": sandbox,
                 "stdout_cursor": entry.window[0], "stderr_cursor": entry.window[1]}
+
+    @property
+    def executors_idle(self) -> bool:
+        # 未决的 runner 不能单凭不在前台断言已停。启动器及进行中的控制调用也须退出。
+        return (self._foreground is None and not self._ports
+                and all(process.poll() is not None for process in self._launchers.values())
+                and all(run.record.status in _FINISHED or run.record.snapshot.get("resolved_by_user")
+                        for run in self._runs.values()))
 
     def background_tasks(self) -> tuple[BackgroundShellStatus, ...]:
         tasks: list[BackgroundShellStatus] = []
@@ -955,7 +964,7 @@ class ManagedShellManager:
         with PrivateDirectory(directory):
             if self._run_directory_identity(directory) != expected:
                 raise ValueError("旧Shell的运行目录已更换，保留现场。")
-            removable = [directory / name for name in _RUN_FILES if name not in pending["retained"]]
+            removable = [local_path(directory / name) for name in _RUN_FILES if name not in pending["retained"]]
             for path in removable:
                 try:
                     verify_private_file(path)
@@ -1042,7 +1051,7 @@ class ManagedShellManager:
         deadline = time.monotonic() + 35
         cancel_sent = False
         while launcher.poll() is None and time.monotonic() < deadline:
-            if not cancel_sent and (entry.directory / "runner-state.json").exists():
+            if not cancel_sent and local_path(entry.directory / "runner-state.json").exists():
                 try:
                     state = await self._port(self._state, entry)
                     current = process_identity()

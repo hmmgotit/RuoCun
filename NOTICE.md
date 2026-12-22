@@ -1,8 +1,10 @@
 # 若存 Code 发布须知
 
-若存是面向 Windows Terminal 的 Python 编码助手，支持在终端中编辑代码、运行命令和恢复会话。
+若存提供 Windows 桌面应用与 Python 终端入口，可在本机编辑代码、执行命令、审批操作和恢复会话。
 
-运行 `ruocun` 启动，进入后用 `/help` 查看命令，或用 `/doctor` 检查运行环境。
+v3.0.0 桌面便携包内含 CPython 3.11.9 和 Electron，使用 React、React DOM 和 Lucide。随附运行时和组件保留各自的许可。Git for Windows 和可选的 Microsoft MXC 1.1.0 需另行安装。
+
+桌面用户首次可运行 `首次配置.cmd`，然后用 `若存.exe` 启动。终端用户可运行 `若存终端.cmd` 或已安装的 `ruocun` 命令，用 `/help` 查看命令，用 `/doctor` 检查运行环境。
 
 若存原创内容采用 [MIT 许可证](LICENSE)。随附组件的许可见 [第三方许可证](THIRD-PARTY-LICENSES.txt)。
 

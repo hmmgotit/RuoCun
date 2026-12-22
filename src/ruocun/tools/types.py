@@ -134,6 +134,7 @@ class ToolContext:
     projectReadReceipts: dict[str, ReadReceipt] | None = None
     projectTestReceipts: dict[str, TestReceipt] | None = None
     projectSourceReadable: Callable[[str], bool] | None = None
+    onProgress: Callable[[str, str | None], None] | None = None
 
     @property
     def executionRoot(self) -> str:
@@ -156,6 +157,7 @@ class Tool:
     shouldDefer: bool = False
     persistentEffect: bool = False  # 需要独占执行并持久记录意图，原有能力标签仍用于权限判断。
     approvalScope: str | None = None  # 由本地只读适配器绑定的服务身份和操作。
+    serviceCwd: str | None = field(default=None, compare=False, repr=False)  # 本地服务启动目录，仅供桌面审批。
 
 
 ToolArgs = dict[str, Any]

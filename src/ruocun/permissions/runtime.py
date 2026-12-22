@@ -194,6 +194,7 @@ class PermissionRuntime:
         self._ceiling: PermissionMode = "bypassPermissions"
         self._yolo = yolo
         self._prompt, self._interactive = prompt, interactive
+        self.approvalCwd: Callable[[], Path] | None = None
         self._readOnlyRoots = tuple(readOnlyRoots)
         self._fileApprovals = {entry for entry in alwaysApproved if entry.startswith(("file-read:", "file-write:"))}
         self._task = TaskScope()
@@ -459,7 +460,7 @@ class PermissionRuntime:
         self._audit = createPermAuditSink(sessionDir, self.getMode, env)
 
 
-    async def _reload(self) -> None:
+    async def _reload(self, *, preview: bool = False) -> None:
         modeOwner: _Tier | None = None
         self.sourceStates.clear()
         for tier in self._tiers:
@@ -469,14 +470,20 @@ class PermissionRuntime:
                 continue
             else:
                 try:
+                    if preview and tier.path.resolve() != tier.path:
+                        raise ValueError("无法核实历史预览配置路径。")
                     raw = tier.path.read_text(encoding="utf-8")
-                except (OSError, UnicodeError):
+                except (OSError, UnicodeError) as error:
+                    if preview and not isinstance(error, FileNotFoundError):
+                        raise
                     tier.state = "缺失或不可读，未加载"
                     tier.config = emptyPermissions()
                 else:
                     try:
                         tier.config = parseSettings(raw, strict=True)
                     except ValueError:
+                        if preview:
+                            raise
                         tier.config = emptyPermissions()
                         tier.state = "坏 JSON，按来源使用空权限配置"
                     else:
@@ -489,7 +496,8 @@ class PermissionRuntime:
                 break
             if tier.active and "defaultMode" in tier.config:
                 base_mode = tier.config["defaultMode"]
-        effective = self.projectReview.update(proposed, [str(t.path) for t in project_tiers], base_mode) if project_tiers else set()
+        review = self.projectReview.preview if preview else self.projectReview.update
+        effective = review(proposed, [str(t.path) for t in project_tiers], base_mode) if project_tiers else set()
         active = [tier for tier in self._tiers if tier.active]
         for tier in active:
             if tier.isProject() and tier.path is not None:
@@ -655,6 +663,7 @@ class PermissionRuntime:
     async def authorizeBatch(self, calls: Sequence[BatchCall], *, executionCwd: Path | None = None,
                              workspaceRoot: Path | None = None) -> dict[str, bool]:
         task = self._task
+        approved_cwd = (executionCwd or self.approvalCwd()) if self.approvalCwd is not None else None
         effects: dict[str, FileEffect] = {}
         network_effects: dict[str, str] = {}
         decisions = BatchDecisions()
@@ -825,8 +834,17 @@ class PermissionRuntime:
                 "dangerous": dangerous, "noPersist": ("stdoutFile" in shell_args or credential or rememberRule(tool.name, raw, scope) is None
                     or plan is not None and (not plan.analysis.known or bool(plan.analysis.wrappers))),
             })
+            if approved_cwd is not None:
+                # 命令按计划启动，MCP 服务沿用自身启动目录，不能把当前工作树当作服务目录。
+                if tool.name.startswith("mcp__"):
+                    requests[-1]["executionCwd"] = tool.serviceCwd or ""
+                else:
+                    requests[-1]["executionCwd"] = plan.cwd if plan else str(approved_cwd)
         asked = {request["id"] for request in requests}
         def current(call_id: str) -> bool:
+            # 同批更早的工具可能切换工作树。派发前重新核对，禁止沿用原目录的批准。
+            if approved_cwd is not None and (self.approvalCwd is None or self.approvalCwd() != approved_cwd):
+                return False
             return (task is self._task and (not task.input_id or task.active)
                     and (call_id not in effects or not task.blocks(effects[call_id]))
                     and network_effects.get(call_id) not in task.network_denials and guards[call_id]())
@@ -914,6 +932,8 @@ class PermissionRuntime:
             "capability": "write" if write else "read",
             "summary": ("写入工作区外路径:" if write else "访问工作区外路径:") + absolute,
         }
+        if self.approvalCwd is not None:
+            request["executionCwd"] = str(self.approvalCwd())
         decision = (await self._prompt([request])).get(id, "deny")
         if (approvalChanged() or not task.active or task is not self._task or key != _canonical(absolute)
                 or task.decision(key, write) is False):
@@ -1017,6 +1037,8 @@ class PermissionRuntime:
             pending.append((root, {"id": request_id, "toolName": "SandboxWriteDirectory", "capability": "exec",
                                    "summary": redactSecrets(self._redact(summary)), "sensitive": True, "noPersist": True,
                                    "onceOnly": True, "argsJson": textJson(details)}))
+            if self.approvalCwd is not None:
+                pending[-1][1]["executionCwd"] = plan.cwd
         if pending:
             if not self._interactive and (mode != "auto" or force_human):
                 raise ToolRejected("本次额外目录要求人工确认，无人值守会话已停止执行。")
@@ -1135,6 +1157,7 @@ async def createPermissionRuntime(
     approvalPrompt: ApprovalPrompt | None = None,
     projectTrusted: bool | None = None,
     sandboxPolicy: SandboxPolicy | None = None,
+    preview: bool = False,
 ) -> PermissionRuntime:
     cwd, userRoot = cwd.resolve(), userRoot.resolve()
     projectSources = [source for source in compatibility.sources if source.scope == "project" and source.resource in ("settings", "settings_local")]
@@ -1159,10 +1182,10 @@ async def createPermissionRuntime(
     prompt = approvalPrompt if approvalPrompt is not None and interactive else makeApprovalPrompt(ask, interactive)
     runtime = PermissionRuntime(cwd, session, tiers, prompt, interactive,
                                 yolo or auto_approve(env), tuple(Path(root) for root in readOnlyRoots),
-                                await loadAlwaysApproved(_approval_file(cwd, userRoot)), executionEnv=executionEnv,
+                                 set() if preview else await loadAlwaysApproved(_approval_file(cwd, userRoot)), executionEnv=executionEnv,
                                 sandboxPolicy=sandboxPolicy, userRoot=userRoot)
     runtime._ruleFiles.update(path.resolve() for path in controlFiles)
-    await runtime._reload()
+    await runtime._reload(preview=preview)
     if runtime._rules.get("defaultMode") == "plan":
         session.mode = "plan"
     elif runtime._rules.get("defaultMode") == "bypassPermissions":

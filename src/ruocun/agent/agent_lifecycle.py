@@ -265,6 +265,7 @@ class _Execution(AgentJournal):
         ended = record.snapshot.get("endedAt")
         if status in {"completed", "canceled", "failed", "unknown"}:
             task.finish(status, ended, result)
+            self.owner._notify_agent(task, record)
         else:
             task.status, task.endedAt = status, ended
 

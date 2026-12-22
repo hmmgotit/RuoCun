@@ -2,9 +2,9 @@
 
 # 若存 RuoCun
 
-**Coding Agent 工程参考实现**
+**可在 Windows 桌面和终端使用的 Coding Agent**
 
-[![发布 v2.6.2](https://img.shields.io/badge/Release-v2.6.2-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.6.2)
+[![发布 v3.0.0](https://img.shields.io/badge/Release-v3.0.0-23604B)](https://github.com/hmmgotit/RuoCun/releases/tag/v3.0.0)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](docs/install-and-recovery.md)
 [![Windows x64 安装包](https://img.shields.io/badge/Windows-x64-2563A8)](docs/install-and-recovery.md)
 [![MIT 许可证](https://img.shields.io/badge/License-MIT-596575)](LICENSE)
@@ -13,18 +13,32 @@
 [![Terminal-Bench 2.1 项目自测 71/89](https://img.shields.io/badge/TB_2.1_%E8%87%AA%E6%B5%8B-71%2F89-245BA7)](docs/benchmark/README.md)
 [![v2.0.0 离线验证 1,983 项通过](https://img.shields.io/badge/v2.0.0_%E7%A6%BB%E7%BA%BF%E9%AA%8C%E8%AF%81-1983_%E9%80%9A%E8%BF%87-31734D)](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
 
-**[开始读课](https://hmmgotit.github.io/RuoCun/learning/课程学习地图.html)** · [快速安装](#快速开始) · [测评记录](docs/benchmark/README.md) · [项目主页](https://hmmgotit.github.io/RuoCun/)
+**[下载 Windows x64 桌面版](https://github.com/hmmgotit/RuoCun/releases/download/v3.0.0/RuoCun-Desktop-v3.0.0-win-x64.zip)** · [快速开始](#快速开始) · [桌面使用指南](desktop/README.md) · [中文课程](https://hmmgotit.github.io/RuoCun/learning/课程学习地图.html)
 
 </div>
+
+若存可以在你的项目中阅读代码、修改文件、运行测试，并在下次打开时接续历史会话。v3.0.0 新增 Windows 桌面窗口，和终端共用 Python 引擎、账户与会话记录。
+
+## 桌面版上手
+
+1. 安装 [Git for Windows](https://gitforwindows.org/)，下载并完整解压[桌面便携包](https://github.com/hmmgotit/RuoCun/releases/download/v3.0.0/RuoCun-Desktop-v3.0.0-win-x64.zip)。包内含 CPython 3.11.9 和 Electron。
+2. 首次使用请双击 `首次配置.cmd`，选择项目，在中文终端向导中配置模型账户、确认项目信任。已有可用配置的用户可以跳过。
+3. 双击 `若存.exe`，添加项目并发送任务。要使用终端，可双击同目录的 `若存终端.cmd`。
+
+桌面版一次执行一个主任务。运行时可以浏览其他会话、写草稿、审批或停止任务。模型提供的思考文字、分析摘要、工具和子代理进展分段显示。按 `Ctrl+Shift+G` 只读审查本轮文件变化。点击模型左侧的圆环可查看当前上下文、会话累计预估费用和缓存命中率。
+
+新项目的受管 Shell 默认在宿主机执行。需要沙箱时另装 [Microsoft MXC 1.1.0](docs/windows-sandbox.md)，再从输入框下方按项目开启。模型调用可能产生费用，桌面默认启用的受控学习也可能增加调用，可在设置中关闭。[安装与恢复](docs/install-and-recovery.md) · [v3.0.0 发布页](https://github.com/hmmgotit/RuoCun/releases/tag/v3.0.0) · [SHA256SUMS](https://github.com/hmmgotit/RuoCun/releases/download/v3.0.0/SHA256SUMS)
+
+## 终端与源码学习
 
 <p align="center">
   <img src="docs/assets/ruocun-welcome-demo.gif" alt="若存的原生欢迎形象，以及在 Windows Terminal 中验证普通价 180 元、会员价 200 元的过程">
 </p>
 <p align="center"><sub>折扣案例 · Windows Terminal 实录 · 本地模拟模型响应</sub></p>
 
-若存是一套可运行的终端编码智能体，为已经接触过 Agent 或 Harness、想读懂一套完整工程的开发者而做。
-
 这套 21 章中文学习笔记面向写过代码、调过 API、大致了解 function calling 的读者。每章结合源码和项目案例，讲清 Agent harness 的关键设计与取舍，说明为什么这样选、条件变了该怎么判断。学完能用具体例子回答相关面试题。
+
+以下评测记录保留各自的模型、版本和测试条件，未对 v3.0.0 重新跑分。
 
 ## v2.6.0 跨题记忆对照
 
@@ -103,7 +117,7 @@ Terminal-Bench 2.1 是第三方基准，通过 Harbor 在独立容器中评测 A
 
 新安装首次启动使用 Auto，受管 Shell 在当前用户的宿主环境运行。已有的用户级 Default 和受信项目的 Default 设置继续生效。`/mode` 可切换 Default（人工审批）、Auto（AI 审批）、全权放行和 Plan（只读规划）。用 `/plan` 进入规划，批准方案时会显示恢复的执行模式。工具与动作的显式 deny 在四种模式都生效。例如可用 `/permissions add deny Action(git.push)` 禁止专用推送工具和能够识别的 Shell 推送。
 
-用 `--sandbox` 启动时启用系统沙箱，或在会话中用 `/sandbox on`、`/sandbox off` 切换。`/sandbox` 查看当前状态。权限模式和沙箱开关分别保存于当前会话的运行状态。项目规则扩大免审范围后，用 `/permissions review` 查看具体变更，再输入显示的批量认可命令。[权限与沙箱规格](.scratch/tool-permissions-and-sandbox-20261207/spec.md)
+用 `--sandbox` 启动时启用系统沙箱，或在会话中用 `/sandbox on`、`/sandbox off` 切换。`/sandbox` 查看当前状态。权限模式和沙箱开关分别保存于当前会话的运行状态。项目规则扩大免审范围后，用 `/permissions review` 查看具体变更，再输入显示的批量认可命令。[权限与沙箱](docs/windows-sandbox.md)
 
 ## v2.4.0 的桌面终端
 
@@ -111,11 +125,11 @@ Terminal-Bench 2.1 是第三方基准，通过 Harbor 在独立容器中评测 A
 
 ## 快速开始
 
-当前 wheel 面向 **Windows x64 / CPython 3.11**。下载 wheel，在文件所在目录打开 PowerShell，安装到独立环境。[v2.6.2 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.6.2) · [v2.6.1 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.6.1) · [v2.6.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.6.0) · [v2.5.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.5.0) · [v2.4.3 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.3) · [v2.4.2 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.2) · [v2.4.1 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.1) · [v2.4.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.4.0) · [v2.3.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.3.0) · [v2.2.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.2.0) · [v2.1.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.1.0) · [v2.0.0 下载](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
+桌面用户请看[桌面版上手](#桌面版上手)。如需独立安装终端版，请在 Windows x64 上安装 CPython 3.11，下载 [wheel](https://github.com/hmmgotit/RuoCun/releases/download/v3.0.0/ruocun-3.0.0-py311-none-win_amd64.whl)，在文件所在目录打开 PowerShell。历史版本见[全部发布记录](https://github.com/hmmgotit/RuoCun/releases)。
 
 ```powershell
 py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .\ruocun-2.6.2-py311-none-win_amd64.whl
+.\.venv\Scripts\python.exe -m pip install .\ruocun-3.0.0-py311-none-win_amd64.whl
 .\.venv\Scripts\python.exe -m ruocun --cwd "C:\path\to\project"
 ```
 
@@ -123,7 +137,7 @@ py -3.11 -m venv .venv
 
 三个原生后端都支持前台报告导出。例如用 `stdoutFile` 指定报告的新文件路径后，若系统沙箱在生成器启动前拒绝创建该文件，可以为原命令单独申请一次宿主执行。Default 询问用户，Auto 按宿主权限重新审批，全权放行遵守硬性限制，Plan 阻止执行。下一条命令继续使用原沙箱设置。[报告导出与审批条件](docs/windows-sandbox.md#将报告直接写入新文件)
 
-需要在测试中连接自己启动的 TCP 服务时，Linux 和显式 WSL2 支持请求私有回环。Windows 原生 MXC 和 macOS Seatbelt 会在启动前说明这项能力不可用。Windows 原生 MXC 默认禁止容器内自连，依赖本机连接的 Python `asyncio` 程序即使离线也可能超时。详见 [Windows 沙箱说明](docs/windows-sandbox.md)。在 macOS 上，带额外目录授权、显式时限、输出文件的命令及 Monitor 还要接受进程组约束。依赖 `posix_spawn` 启动子程序的工具在这些调用里可能报权限错误。[原生能力与实测边界](.scratch/tool-permissions-and-sandbox-20261207/issues/04-backends.md)
+需要在测试中连接自己启动的 TCP 服务时，Linux 和显式 WSL2 支持请求私有回环。Windows 原生 MXC 和 macOS Seatbelt 会在启动前说明这项能力不可用。Windows 原生 MXC 默认禁止容器内自连，依赖本机连接的 Python `asyncio` 程序即使离线也可能超时。详见 [Windows 沙箱说明](docs/windows-sandbox.md)。在 macOS 上，带额外目录授权、显式时限、输出文件的命令及 Monitor 还要接受进程组约束。依赖 `posix_spawn` 启动子程序的工具在这些调用里可能报权限错误。
 
 第一次启动时，终端引导会设置模型服务、API 密钥和工作目录信任。想知道一条用户请求怎样经过模型、工具和结果回流，可以直接读[第 1 章的一次查价案例](https://hmmgotit.github.io/RuoCun/learning/revised/task-loop.html)。
 

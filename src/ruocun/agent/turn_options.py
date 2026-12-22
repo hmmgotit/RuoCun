@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..client.types import ChatMessage, StreamChatOptions, StreamDelta
-from ..tools.execute import Approval
+from ..tools.execute import Approval, ToolObserver
 from ..tools.tool_batch import Authorize, BatchAuthorize, CallScope
 
 if TYPE_CHECKING:
@@ -69,6 +69,7 @@ class TurnEvents:
     on_assistant_saved: Callable[[ChatMessage], None] | None = None
     on_tool_message: Callable[[ChatMessage, ChatMessage], None] | None = None
     on_tool_result: Callable[[str, str], None] | None = None
+    on_tool_status: ToolObserver | None = None
     notice: Callable[[str], None] | None = None
     on_generation: Callable[[dict[str, Any]], Awaitable[None]] | None = None
     human_input_id: Callable[[], str] | None = None

@@ -231,7 +231,7 @@ def prepareAgentRun(
                         createWorktree=None, activeWorktree=None,
                         readFiles=set(), readMeta={}, pendingUnverifiedWrites=set(), todoWriteRequired=None,
                         currentImageData=None, todos=[], skills=copy.deepcopy(parent_ctx.skills),
-                        adaptSkill=None, onFileAccessed=None, onSkillsInstalled=None, notifyUser=None,
+                        adaptSkill=None, onFileAccessed=None, onSkillsInstalled=None, notifyUser=None, onProgress=None,
                         toolHooks=None, agentHookRuntime=None, agentMcpRuntime=None,
                         subagentDepth=parent_ctx.subagentDepth + 1, runAgent=None, forkToolSnapshot=None,
                         launchAgent=None, agentRunsInBackground=None, taskManager=None,
@@ -239,6 +239,8 @@ def prepareAgentRun(
                         archiveRead=None,
                         askChoice=None, requestTaskWait=None, rollbackTaskWait=None, onShellOutput=None,
                         searchTools=lambda query: child_registry.searchTools(query, parent_ctx.lang, permit.deniedTools()))
+    if permissions.approvalCwd is not None:
+        permit.approvalCwd = lambda: Path(child_ctx.cwd or child_ctx.executionRoot)
     bind_tool_permissions(child_ctx, permit, plan_only=mode == "plan")
     child_options: StreamChatOptions = {**options, "model": model, "background": True}
     child_options.pop("onUsage", None)

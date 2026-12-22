@@ -196,11 +196,22 @@ class ResponsesDisconnected(ResponsesStreamError):
     retryableStatus = True
 
 
+class PublicSummaryFrame(dict[str, Any]):
+    """仅由 Responses 的公开摘要事件创建。普通 Chat JSON 无法伪造这个进程内标记。"""
+
+
+def without_summary(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """保留回传协议需要的推理项和密文，去掉用于本次窗口展示的公开摘要。"""
+    return [{**item, "summary": []} if "summary" in item else item for item in items]
+
+
 class ResponsesToChat:
     """把 Responses SSE 增量转为 Chat SSE 帧。字节解码、CRLF 和空行分帧复用 SSEStreamParser，输出可交给原有 Chat 累积器。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, desktop_summary: bool = False) -> None:
         self._parser = SSEStreamParser()
+        self._desktop_summary = desktop_summary
+        self._had_summary = False
         self._completed = False
         self._check_surrogates = False
         self._had_text = False
@@ -274,7 +285,11 @@ class ResponsesToChat:
             self._had_text = True
             frames.append(delta if isinstance(delta, str) else ("content", delta))
         elif etype == "response.reasoning_summary_text.delta":
-            frames.append(("reasoning_content", delta))
+            if not self._desktop_summary:
+                frames.append(("reasoning_content", delta))
+            elif isinstance(delta, str) and delta:
+                self._had_summary = True
+                frames.append(PublicSummaryFrame(text=delta))
         elif etype in ("response.completed", "response.incomplete"):
             self._completed = True
             data = _object(event.get("response"))
@@ -282,6 +297,15 @@ class ResponsesToChat:
             if not isinstance(items, list):
                 items = [self._output[i] for i in sorted(self._output)]
             content, _, reasoning = _output(items, partial(self._call, frames))
+            if self._desktop_summary:
+                if not self._had_summary:
+                    # 个别响应只在完成帧中交付摘要。仅取明示的 summary_text。
+                    for item in reasoning:
+                        for part in _objects(item.get("summary")):
+                            text = part.get("text")
+                            if part.get("type") == "summary_text" and isinstance(text, str) and text:
+                                frames.append(PublicSummaryFrame(text=text))
+                reasoning = without_summary(reasoning)
             if not self._had_text and content:
                 frames.append(content)
             final: dict[str, Any] = {"response_items": reasoning}
@@ -302,8 +326,8 @@ class ResponsesToChat:
             frames.append({"error": error})
 
 
-def iterChatEvents(chunks: Iterable[bytes]) -> Iterator[dict[str, Any]]:
-    converter = ResponsesToChat()
+def iterChatEvents(chunks: Iterable[bytes], *, desktop_summary: bool = False) -> Iterator[dict[str, Any]]:
+    converter = ResponsesToChat(desktop_summary=desktop_summary)
     for chunk in chunks:
         yield from converter.events(chunk)
     yield from converter.events(None)

@@ -13,6 +13,7 @@ class ApprovalRequest(TypedDict):
     toolName: str
     capability: str
     summary: str
+    executionCwd: NotRequired[str]
     argsJson: NotRequired[str]
     sensitive: NotRequired[bool]
     dangerous: NotRequired[bool]

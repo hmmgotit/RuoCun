@@ -88,18 +88,20 @@ class Session:
             totals["cacheMissTokens"] += miss
         return hit, cache_input
 
-    def addPrimaryUsage(self, u: Usage, model: str) -> None:
+    def addPrimaryUsage(self, u: Usage | None, model: str) -> None:
         """登记工具循环的模型调用，并更新该循环的上下文和缓存诊断。"""
+        # 已完成的请求未上报输入时，不能把前一次请求的用量当作最新值。
+        if model == self.model:
+            self.lastPromptTokens = _counter(u.get("prompt_tokens"))[0] if u else None
+        if not u:
+            return
         hit, cache_input = self._add_usage(u, model)
-        prompt = _tokens(u.get("prompt_tokens"))
-        if model == self.model and prompt:
-            self.lastPromptTokens = prompt
         if cache_input >= 4000:
             ratio = hit / cache_input
             if (self._lastCacheRatio is not None and self._lastCacheRatio >= .5
                     and self._lastCacheRatio - ratio >= .5 and self._cacheBustWarner is not None):
                 self._cacheBustWarner({
-                    "from": self._lastCacheRatio, "to": ratio, "promptTokens": prompt,
+                    "from": self._lastCacheRatio, "to": ratio, "promptTokens": _tokens(u.get("prompt_tokens")),
                     "changed": self._changedDims(),
                 })
             self._lastCacheRatio = ratio

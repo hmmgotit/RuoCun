@@ -213,6 +213,7 @@ class ChatAccumulator:
     # 此内部缓冲区不参与公开构造、比较或序列化。
     terminated: bool = False
     _parts = cast(dict[str, list[str]] | None, None)
+    _raw_usage = cast(dict[str, Any] | None, None)
 
     def process(self, payload: str | dict[str, Any]) -> list[StreamDelta]:
         if payload == "[DONE]":
@@ -232,10 +233,11 @@ class ChatAccumulator:
                     raise ApiError("服务端明确拒绝请求。", status=403)
             raise SseError(f"SSE error from API: {error}")
         if isinstance(usage, dict):
-            normalized = normalizeUsage(usage)
-            self.last_usage = normalized
+            # 先合并同一请求的原始回执，再根据最新输入量推算未命中量。
+            self._raw_usage = {**(self._raw_usage or {}), **usage}
+            self.last_usage = normalizeUsage(self._raw_usage)
             if self.on_usage is not None:
-                self.on_usage(normalized)
+                self.on_usage(normalizeUsage(usage))
         items = parsed.get("response_items")
         if isinstance(items, list):
             self.response_items = items
@@ -402,6 +404,8 @@ def sendRequest(
         chat_body.pop("stream_options", None)
     if use_responses:
         body = responses.buildResponsesRequest(chat_body)
+        if stream and opts.get("desktopSummary"):
+            body["reasoning"]["summary"] = "auto"
         url = responses.RESPONSES_ENDPOINT
     else:
         body = chat_body
@@ -425,6 +429,12 @@ def sendRequest(
     return response, body, use_responses
 
 
+def desktop_thinking(opts: StreamChatOptions) -> bool:
+    """DeepSeek 的 Chat 思考字段只在对应模型的桌面主请求中用于展示。"""
+    return (opts.get("desktopSummary") is True and opts.get("provider") == "deepseek"
+            and opts["model"].lower().startswith("deepseek-"))
+
+
 @observe_attempt()
 def runStreamAttempt(
     opts: StreamChatOptions, *,
@@ -441,11 +451,12 @@ def runStreamAttempt(
     """
     send: Transport = urllib_transport if transport is None else transport
     response, body, use_responses = sendRequest(opts, send, env, stream=True, state_out=state_out)
+    show_thinking = not use_responses and desktop_thinking(opts)
 
     def payloads() -> Iterable[str | dict[str, Any]]:
         if use_responses:
             # 每个逻辑 Chat 帧仍有一次分帧检查和一次消费检查。
-            for frame in responses.iterChatEvents(response.chunks):
+            for frame in responses.iterChatEvents(response.chunks, desktop_summary=bool(opts.get("desktopSummary"))):
                 if on_chunk is not None:
                     on_chunk()
                 yield frame
@@ -475,13 +486,24 @@ def runStreamAttempt(
         for payload in payloads():
             if on_chunk is not None:
                 on_chunk()
+            # 公开摘要只更新界面和流式空闲计时，不进入消息、重试缓冲与后续模型上下文。
+            if isinstance(payload, responses.PublicSummaryFrame):
+                if on_effective_delta is not None:
+                    on_effective_delta()
+                if on_delta is not None:
+                    on_delta({"kind": "reasoning", "text": payload["text"], "publicSummary": True})
+                continue
             produced = acc.process(payload)
             if produced and on_effective_delta is not None:
                 on_effective_delta()
             deltas.extend(produced)
             if on_delta is not None:
                 for delta in produced:
-                    on_delta(delta)
+                    # 标志只由本地适配器添加，不信任服务端同名字段，也不改变重试和历史。
+                    if show_thinking and delta["kind"] == "reasoning":
+                        on_delta({**delta, "displayThinking": True})
+                    else:
+                        on_delta(delta)
         if not acc.terminated and not acc.finish_reason and (deltas or acc.tool_acc):
             status = "partial"
     except (StreamDisconnected, http.client.IncompleteRead, UnicodeDecodeError, json.JSONDecodeError):

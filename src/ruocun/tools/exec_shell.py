@@ -25,7 +25,7 @@ from ..platform.process_tree import (
 from ..platform.sandbox_policy import SandboxPolicy
 from ..platform.shell_lifetime import ShellLease
 from ..platform.shell_plan import buildShellPlan
-from .execute import ShellToolOutput
+from .execute import ShellSubmitted, ShellToolOutput
 from .paths import classifyPath
 from .sandbox import directoryLease, prepareShellExecutionPlan
 from .schema import parameter
@@ -245,7 +245,7 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
                 sandbox_enabled=sandbox_enabled, lease=lease, prepared=True,
             )
             if isinstance(result, str):
-                return (backup_notice + "\n" if backup_notice else "") + result
+                return ShellSubmitted((backup_notice + "\n" if backup_notice else "") + result)
         else:
             execution = asyncio.create_task(asyncio.to_thread(
                 run_foreground_plan, execution_plan, execution_signal, onOutput=enqueue if output_callback is not None else None,
@@ -314,7 +314,7 @@ async def _execute(args: dict[str, Any], ctx: ToolContext, lease: ShellLease | N
         # 恢复包管理器会再次写入系统，先提示用户单独批准恢复命令。
         parts.append("[需恢复] 包管理器命令被中断；继续前请审批并执行 dpkg --configure -a 检查修复状态。")
     content = _spill_output("\n".join(parts), plan.cwd, workspace_only=True, policy=execution_plan.sandbox)
-    return ShellToolOutput(content, failed=result.aborted or result.code != 0)
+    return ShellToolOutput(content, failed=result.aborted or result.code != 0, cancelled=result.aborted and not result.timedOut)
 
 
 execShellTool = Tool(

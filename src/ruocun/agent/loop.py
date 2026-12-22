@@ -481,9 +481,9 @@ async def run_turn(
             request_error, response = exc, None
         finally:
             active_request = None
-        if response is not None and response.usage:
-            session.addPrimaryUsage(cast(Usage, response.usage), opts["model"])
-            if ctx.cacheAudit is not None:
+        if response is not None and (response.usage or response.status == "complete"):
+            session.addPrimaryUsage(cast(Usage | None, response.usage), opts["model"])
+            if response.usage and ctx.cacheAudit is not None:
                 redact = ctx.auditRedact or str
                 identity = getObsMeta()
                 record = {"agent": "sub" if ctx.subagentDepth else "main", "depth": ctx.subagentDepth,
@@ -670,6 +670,7 @@ async def run_turn(
                     calls, registry, replace(ctx, stagedWrite=staged) if staged else ctx, approve=authorization.approve, journal=journal,
                     authorize=authorization.authorize, authorize_batch=authorization.authorize_batch,
                     call_scope=authorization.call_scope, permission_mode=authorization.permission_mode,
+                    on_status=events.on_tool_status,
                 )
         except UnknownToolOutcome as exc:
             return TurnResult("outcome_unknown", str(exc))
