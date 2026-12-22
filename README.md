@@ -29,16 +29,12 @@
 
 新项目的受管 Shell 默认在宿主机执行。需要沙箱时另装 [Microsoft MXC 1.1.0](docs/windows-sandbox.md)，再从输入框下方按项目开启。模型调用可能产生费用，桌面默认启用的受控学习也可能增加调用，可在设置中关闭。[安装与恢复](docs/install-and-recovery.md) · [v3.0.0 发布页](https://github.com/hmmgotit/RuoCun/releases/tag/v3.0.0) · [SHA256SUMS](https://github.com/hmmgotit/RuoCun/releases/download/v3.0.0/SHA256SUMS)
 
-## 终端与源码学习
+## 桌面版实战演示
 
 <p align="center">
-  <img src="docs/assets/ruocun-welcome-demo.gif" alt="若存的原生欢迎形象，以及在 Windows Terminal 中验证普通价 180 元、会员价 200 元的过程">
+  <img src="docs/assets/ruocun-desktop-demo.gif" alt="若存从空目录搭建个人任务看板，运行测试、审查本轮改动，并在浏览器中操作看板">
 </p>
-<p align="center"><sub>折扣案例 · Windows Terminal 实录 · 本地模拟模型响应</sub></p>
-
-这套 21 章中文学习笔记面向写过代码、调过 API、大致了解 function calling 的读者。每章结合源码和项目案例，讲清 Agent harness 的关键设计与取舍，说明为什么这样选、条件变了该怎么判断。学完能用具体例子回答相关面试题。
-
-以下评测记录保留各自的模型、版本和测试条件，未对 v3.0.0 重新跑分。
+<p align="center"><sub>若存 v3.0.0 桌面实录 · 从空目录搭建个人任务看板 · 真实调用 DeepSeek Flash API · 任务用时 8 分 15 秒 · 无声加速播放</sub></p>
 
 ## v2.6.0 跨题记忆对照
 
@@ -80,7 +76,7 @@
 
 89 题自测使用 DeepSeek 官方模型 **DeepSeek-V4.1-Flash-1017**，API 模型名为 `deepseek-flash`，主请求配置为 `max`。五题缓存对照的双方也使用该模型，前三题的主请求配置为 `high`，后两题为 `max`。 [模型版本](https://api-docs.deepseek.com/updates/#deepseek-v41-flash-1017-update) · [五题对照条件](docs/benchmark/README.md#五道同题的缓存命中)
 
-上方的折扣案例录于 v1.0.0，使用本地模拟模型响应。89 题和五题缓存对照的历史制品与条件见[测评记录](docs/benchmark/README.md)。v2.0.0 的 **1,983 项离线验证**使用合成回包和本地对照。 [发布验收记录](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
+89 题和五题缓存对照的历史制品与条件见[测评记录](docs/benchmark/README.md)。v2.0.0 的 **1,983 项离线验证**使用合成回包和本地对照。 [发布验收记录](https://github.com/hmmgotit/RuoCun/releases/tag/v2.0.0)
 
 Terminal-Bench 2.1 是第三方基准，通过 Harbor 在独立容器中评测 Agent，任务覆盖系统管理、安全、数据科学、科学计算、调试和机器学习等领域。89 道题的最终成绩、判分来源和可公开的用量数据均可查阅。[Harbor](https://www.harborframework.com/) · [评测报告](docs/benchmark/README.md) · [逐题 CSV](docs/benchmark/results.csv) · [精简 XLSX](docs/benchmark/terminal-bench-2.1.xlsx)
 
