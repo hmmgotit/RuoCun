@@ -35,6 +35,7 @@
   <img src="docs/assets/ruocun-desktop-demo.gif" alt="若存从空目录搭建个人任务看板，运行测试、审查本轮改动，并在浏览器中操作看板">
 </p>
 <p align="center"><sub>若存 v3.0.0 桌面实录 · 从空目录搭建个人任务看板 · 真实调用 DeepSeek Flash API · 任务用时 8 分 15 秒 · 无声加速播放</sub></p>
+<p align="center"><a href="https://hmmgotit.github.io/Shiguang/">体验拾光</a> · <a href="https://github.com/hmmgotit/Shiguang">查看源码</a></p>
 
 ## v2.6.0 跨题记忆对照
 
